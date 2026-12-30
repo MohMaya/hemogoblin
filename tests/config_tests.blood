@@ -156,10 +156,10 @@ url = "https://example.com/mcp"
     assert d.unchanged == ["keep"]
 }
 
-test "expand_env_vars resolves set variables and keeps unset placeholders" {
+test "expand_env_vars_with resolves set variables and keeps unset placeholders" {
     provide { std.sys.Env.Test } {
         std.sys.Env.TestControl.set("HEMO_TOKEN", "s3cr3t")
-        assert expand_env_vars(r"Bearer ${HEMO_TOKEN} / ${MISSING_VAR}") == r"Bearer s3cr3t / ${MISSING_VAR}"
+        assert expand_env_vars_with(r"Bearer ${HEMO_TOKEN} / ${MISSING_VAR}", snapshot_env()) == r"Bearer s3cr3t / ${MISSING_VAR}"
     }
 }
 

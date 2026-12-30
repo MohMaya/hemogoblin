@@ -1,5 +1,18 @@
 namespace hemogoblin
 
+/// Registers a mock server inside `eng` (for deterministic tests and demos).
+pub fn GatewayEngine.register_mock(eng: GatewayEngine, server_id: str, move def: MockServerDef) fails { mcp.Error } {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.inventories.insert(server_id.clone(), def.inventory.clone())
+        st.mocks.insert(server_id.clone(), move def)
+        st.statuses.insert(server_id.clone(), .Connected)
+        if !st.metrics.contains(server_id) {
+            st.metrics.insert(server_id.clone(), ServerMetrics.new())
+        }
+        st.rebuild_catalog()?
+    }
+}
+
 priv fn make_test_inv(tool_names: [str], res_uri: str, prompt_name: str) -> ServerInventory {
     let inv = ServerInventory.new()
     for tn in tool_names {

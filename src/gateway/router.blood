@@ -101,16 +101,6 @@ pub fn ServerInventory.new() -> ServerInventory {
     ServerInventory {}
 }
 
-/// Clones a `ServerInventory`.
-pub fn ServerInventory.clone_val(inv: ServerInventory) -> ServerInventory {
-    ServerInventory {
-        tools: inv.tools.clone()
-        resources: inv.resources.clone()
-        resource_templates: inv.resource_templates.clone()
-        prompts: inv.prompts.clone()
-    }
-}
-
 /// Routing entry for one upstream tool (including suppressed tools for UI & context accounting).
 pub struct ToolRoute {
     pub public_name: str

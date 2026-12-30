@@ -468,12 +468,6 @@ pub fn expand_env_vars_with(value: str, env_map: Map<str, str>) -> str {
     out
 }
 
-/// Expands `${VAR}` placeholders in `value` using `std.sys.Env`. Unset variables remain literal.
-pub fn expand_env_vars(value: str) -> str needs { std.sys.Env } {
-    let env_map = snapshot_env()
-    expand_env_vars_with(value, env_map)
-}
-
 /// Expands `${VAR}` inside every value of a `Map<str, str>`.
 pub fn expand_env_map(m: Map<str, str>) -> Map<str, str> needs { std.sys.Env } {
     let env_map = snapshot_env()

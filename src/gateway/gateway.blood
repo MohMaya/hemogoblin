@@ -312,19 +312,6 @@ pub fn GatewayEngine.stop_stdio_server(eng: GatewayEngine, server_id: str) {
     }
 }
 
-/// Registers a mock server inside `eng` (for deterministic tests and demos).
-pub fn GatewayEngine.register_mock(eng: GatewayEngine, server_id: str, move def: MockServerDef) fails { mcp.Error } {
-    std.sync.Shared.with_mutex(eng.state) { mut st =>
-        st.inventories.insert(server_id.clone(), def.inventory.clone_val())
-        st.mocks.insert(server_id.clone(), move def)
-        st.statuses.insert(server_id.clone(), .Connected)
-        if !st.metrics.contains(server_id) {
-            st.metrics.insert(server_id.clone(), ServerMetrics.new())
-        }
-        st.rebuild_catalog()?
-    }
-}
-
 priv fn build_snapshot_from_state(st: GatewayState) -> GatewaySnapshot {
     let total_srv_rss: u64 = 0
     for (_, m) in st.metrics.entries() {
@@ -2595,17 +2582,17 @@ pub fn watch_config_loop(
         let count_res = try w.next_batch(mut events, 150u64)
         if count_res is .Ok(n) && n > 0 {
             let dbg_on = eng.is_debug_enabled()
-            let cur_dbg_log: Option<str> = if dbg_on {
-                std.sync.Shared.with_mutex(eng.state) { mut st => st.debug.log_path.clone() }
-            } else {
-                initial_dbg_log.clone()
-            }
             let sp = DebugSpan.begin(dbg_on)
             batch_paths.clear()
             for ev in events {
                 batch_paths.push(ev.path.clone())
             }
-            let (hit, relevant) = classify_watch_batch(batch_paths.view_of(), config_path, cur_dbg_log)
+            let (hit, relevant) = if dbg_on {
+                let current_log = std.sync.Shared.with_mutex(eng.state) { mut st => st.debug.log_path.clone() }
+                classify_watch_batch(batch_paths.view_of(), config_path, current_log)
+            } else {
+                classify_watch_batch(batch_paths.view_of(), config_path, initial_dbg_log)
+            }
             if hit {
                 let _ = eng.reload_from_disk_with_env(config_path, parent_env)
             }
