@@ -27,7 +27,7 @@ priv fn make_test_inv(tool_names: [str], res_uri: str, prompt_name: str) -> Serv
 }
 
 test "gateway routes tools, resources, prompts, filters live, and records traffic" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
         let cfg = GatewayConfig {}
         cfg.servers.push(ServerConfig {
             id: "alpha"
@@ -89,7 +89,7 @@ test "gateway routes tools, resources, prompts, filters live, and records traffi
 }
 
 test "gateway reload_from_disk applies valid TOML and preserves last-good config on bad TOML" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-reload-")?
         defer { let _ = try tmp.close() }
         let cfg_path = tmp.join("hemogoblin.toml")?
@@ -121,7 +121,7 @@ test "gateway reload_from_disk applies valid TOML and preserves last-good config
 }
 
 test "gateway connects to a real upstream stdio MCP subprocess and routes tools/call" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-stdio-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("mock_mcp.py")?
@@ -178,6 +178,11 @@ for line in sys.stdin:
 
         let snap = eng.snapshot()
         assert snap.statuses.lookup("py") == .Some(.Connected)
+        let assert .Some(gw_rss) = snap.gateway_rss_kb
+        assert gw_rss > 0u64
+        let assert .Some(py_m) = snap.metrics.get_view("py")
+        let assert .Some(py_rss) = py_m.rss_kb
+        assert py_rss > 0u64
         assert snap.routes.context.active_tools == 1u64
         assert snap.routes.context.suppressed_tools == 1u64
         assert snap.routes.tools.contains("py__hello")
@@ -189,6 +194,74 @@ for line in sys.stdin:
             _ => ""
         }
         assert txt == "hello hemogoblin from py"
+
+        eng.shutdown_stdio_all()
+    }
+}
+
+test "gateway connect_all connects multiple upstream stdio servers concurrently" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("hemo-par-")?
+        defer { let _ = try tmp.close() }
+        let script = tmp.join("mock_mcp.py")?
+        let py = r#"import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    if method == "server/discover":
+        out = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}}
+    elif method == "initialize":
+        out = {"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "py-par", "version": "1.0"}
+        }}
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        out = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+            {"name": "ping", "description": "Ping", "inputSchema": {"type": "object", "properties": {}}}
+        ]}}
+    elif method in ("resources/list", "resources/templates/list", "prompts/list"):
+        key = {"resources/list": "resources", "resources/templates/list": "resourceTemplates", "prompts/list": "prompts"}[method]
+        out = {"jsonrpc": "2.0", "id": mid, "result": {key: []}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+"#
+        std.sys.write_text(script, py)?
+
+        let cfg = GatewayConfig {}
+        cfg.servers.push(ServerConfig {
+            id: "py_a"
+            name: "Python A"
+            transport: .Stdio { command: "python3", args: [script.clone()] }
+        })
+        cfg.servers.push(ServerConfig {
+            id: "py_b"
+            name: "Python B"
+            transport: .Stdio { command: "python3", args: [script] }
+        })
+        let eng = GatewayEngine.new(move cfg, .None)?
+        defer eng.release()
+        eng.connect_all()
+
+        let snap = eng.snapshot()
+        assert snap.statuses.lookup("py_a") == .Some(.Connected)
+        assert snap.statuses.lookup("py_b") == .Some(.Connected)
+        assert snap.routes.tools.contains("py_a__ping")
+        assert snap.routes.tools.contains("py_b__ping")
+        let assert .Some(ma) = snap.metrics.get_view("py_a")
+        let assert .Some(ra) = ma.rss_kb
+        assert ra > 0u64
+        let assert .Some(mb) = snap.metrics.get_view("py_b")
+        let assert .Some(rb) = mb.rss_kb
+        assert rb > 0u64
 
         eng.shutdown_stdio_all()
     }

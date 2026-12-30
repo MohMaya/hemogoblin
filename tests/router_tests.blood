@@ -71,3 +71,32 @@ test "build_route_table namespaces, disambiguates collisions, and computes conte
     assert built.routes.tools.len() == 3u64
     let _ = built.catalog
 }
+
+test "build_route_table disambiguates duplicate resource templates like skill://{+path}" {
+    let cfg = GatewayConfig {}
+    cfg.servers.push(ServerConfig {
+        id: "srv_a"
+        name: "Server A"
+        transport: .Stdio { command: "a" }
+    })
+    cfg.servers.push(ServerConfig {
+        id: "srv_b"
+        name: "Server B"
+        transport: .Stdio { command: "b" }
+    })
+
+    let inv_a = ServerInventory.new()
+    inv_a.resource_templates.push(mcp.Resource.Template { uri_template: "skill://{+path}", name: "skill_a" })
+    let inv_b = ServerInventory.new()
+    inv_b.resource_templates.push(mcp.Resource.Template { uri_template: "skill://{+path}", name: "skill_b" })
+
+    let invs: Map<str, ServerInventory> = Map.new()
+    invs.insert("srv_a", move inv_a)
+    invs.insert("srv_b", move inv_b)
+
+    let built = build_route_table(cfg, invs)?
+    assert built.routes.resource_template_servers.len() == 2u64
+    assert built.routes.resolve_resource("skill://foo/bar") == .Some(("srv_a", "skill://foo/bar"))
+    assert built.routes.resolve_resource("hemo://srv_b/skill://foo/bar") == .Some(("srv_b", "skill://foo/bar"))
+    let _ = built.catalog
+}

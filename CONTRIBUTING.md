@@ -4,20 +4,33 @@ Thanks for your interest in contributing to Hemogoblin. Bug reports, docs improv
 
 ## Prerequisites
 
-- **[Blood `v0.0.28`](https://github.com/anomalyco/blood/releases/tag/v0.0.28)** on your `PATH`
-- **Linux:** Clang **19+** (for example `clang-20` on Ubuntu 24.04; Blood's `pkg/ui/linux/shaders_wgsl.h` uses C23 `#embed`). Set `export BLOOD_CC=clang-20`. Headless builds and tests work without desktop dev headers; install Wayland/XCB, Vulkan (`wgpu`), HarfBuzz, and FreeType development headers to run the native GPU window.
-- **macOS:** Xcode Command Line Tools 16.3+
+- **macOS on Apple Silicon (Primary):** macOS 15+ (`arm64`), Xcode Command Line Tools 16.3+, and **[Blood `v0.0.28`](https://github.com/anomalyco/blood/releases/tag/v0.0.28)** installed in `~/.blood/bin` (`curl -fsSL https://blood-lang.org/install.sh | sh`).
+- **Linux `x86_64` (Secondary):** Blood `v0.0.28` + Clang **19+** (for example `clang-20` on Ubuntu 24.04; Blood's `pkg/ui/linux/shaders_wgsl.h` uses C23 `#embed`). Set `export BLOOD_CC=clang-20`. Headless builds and tests work without desktop dev headers; install Wayland/XCB, Vulkan (`wgpu`), HarfBuzz, and FreeType development headers to run the native GPU window.
 
 ## Local Workflow
 
-```bash
-export BLOOD_CC=clang-20   # Linux (Clang 19+)
+Apple Silicon macOS (recommended):
 
-blood pkg fetch
-blood check
-blood lint
-blood test --show-output
-blood build --release -o target/hemogoblin
+```bash
+export PATH="$HOME/.blood/bin:$PATH"
+
+./scripts/build-macos.sh        # fetch, check, test, build arm64 release, package target/Hemogoblin.app
+# Or use Makefile shortcuts:
+make check
+make lint
+make test
+make dev                        # fast dev build (target/hemogoblin-dev)
+make debug                      # run UI + gateway with --debug and target/debug-trace.jsonl
+make debug-profile              # inspect GET /api/debug/profile
+make bench                      # run Blood hot-path microbenchmarks
+make profile                    # run Blood allocation/line profiler on --help
+```
+
+Linux `x86_64`:
+
+```bash
+export BLOOD_CC=clang-20
+blood pkg fetch && blood check && blood test --show-output && blood build --release -o target/hemogoblin
 ```
 
 Quick smoke checks against the built binary:
@@ -37,13 +50,16 @@ Hemogoblin separates source modules, tests, examples, and documentation cleanly:
 | --- | --- |
 | `src/main.blood` | CLI entrypoint (`ui`, `serve`, `stdio`, `import`, `inspect`, `init`) |
 | `src/config/config.blood` | TOML/JSON parsing, atomic persistence, validation, diffing, `${VAR}` expansion |
-| `src/config/importer.blood` | OpenCode, Claude Desktop, Cursor, and VS Code config parsers & discovery |
+| `src/config/importer.blood` | JSONC comment/comma stripping + OpenCode (`opencode.jsonc`/`opencode.json`), Claude Desktop, Cursor, VS Code, and Antigravity config parsers & discovery |
 | `src/gateway/router.blood` | Glob filtering, namespacing, collision disambiguation, token estimation, `mcp.Catalog` compilation |
-| `src/gateway/telemetry.blood` | Bounded redacted traffic ring, `p50`/`p95` latency percentiles, `/proc/<pid>/status` RSS reader |
+| `src/gateway/telemetry.blood` | Bounded redacted traffic ring, `p50`/`p95` latency percentiles, Darwin `proc_pid_rusage` / Linux `/proc` RSS reader |
+| `src/gateway/debug.blood` | Opt-in `DebugSpan` timing/alloc/copy instrumentation, redacted NDJSON trace ring, op profiler, `/api/debug/*` JSON builders |
 | `src/gateway/upstream.blood` | Pooled `stdio` subprocess actor threads + HTTP client configuration and discovery |
-| `src/gateway/gateway.blood` | `GatewayEngine`, Streamable HTTP server (`/mcp`, `/health`, `/api/status`), `stdio` runner, `pkg/watch` hot reload |
+| `src/gateway/gateway.blood` | `GatewayEngine`, Streamable HTTP server (`/mcp`, `/health`, `/api/status`, `/api/debug/*`), `stdio` runner, `pkg/watch` hot reload |
 | `src/ui/` | Native `anomalyco/hex`-inspired desktop UI (`pkg/ui`: `theme`, `state`, `sidebar`, `panes`, `inspector`, `modals`, `app`) |
-| `tests/*_tests.blood` | Unit, integration (including live Python `stdio` MCP subprocess), and headless `ui.FakeShell` tests |
+| `scripts/build-macos.sh` | Primary Apple Silicon build, test, `target/Hemogoblin.app` bundler & ad-hoc signer |
+| `tests/*_tests.blood` | Unit, debug, integration (including live Python `stdio` MCP subprocess), and headless `ui.FakeShell` tests |
+| `tests/bench_hotpaths.blood` | Blood `blood bench` hot-path microbenchmarks (`glob_match`, `redact_preview`, `route_table_build`, `strip_jsonc`, `ui_draw_overview`) |
 | `examples/` | Sample configuration (`hemogoblin.example.toml`) |
 
 ## Engineering Conventions

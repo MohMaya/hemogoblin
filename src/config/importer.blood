@@ -7,6 +7,7 @@ pub enum ImportSource {
     ClaudeDesktop
     Cursor
     VsCode
+    Antigravity
 }
 
 /// Display name for an `ImportSource`.
@@ -16,6 +17,7 @@ pub fn ImportSource.label(src: ImportSource) -> str {
         .ClaudeDesktop => "Claude Desktop"
         .Cursor => "Cursor"
         .VsCode => "VS Code"
+        .Antigravity => "Antigravity"
     }
 }
 
@@ -26,6 +28,7 @@ pub fn ImportSource.slug(src: ImportSource) -> str {
         .ClaudeDesktop => "claude"
         .Cursor => "cursor"
         .VsCode => "vscode"
+        .Antigravity => "antigravity"
     }
 }
 
@@ -45,6 +48,93 @@ pub struct MergeSummary {
     pub updated: Vec<str> = []
     pub skipped: Vec<str> = []
     pub warnings: Vec<str> = []
+}
+
+/// Strips JSONC comments (`//` and block comments) and trailing commas outside quoted strings.
+pub fn strip_jsonc(raw: str) -> str {
+    let n = raw.len()
+    let no_comments = std.bytes.Bytes.with_capacity(n)
+    let in_str = false
+    let escaped = false
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if in_str {
+            no_comments.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i = i + 1
+        } else if b == '"' {
+            in_str = true
+            no_comments.push_byte(b)
+            i = i + 1
+        } else if b == '/' && i + 1 < n && raw.byte(i + 1) == '/' {
+            i = i + 2
+            while i < n && raw.byte(i) != '\n' {
+                i = i + 1
+            }
+        } else if b == '/' && i + 1 < n && raw.byte(i + 1) == '*' {
+            i = i + 2
+            while i + 1 < n {
+                if raw.byte(i) == '*' && raw.byte(i + 1) == '/' {
+                    i = i + 2
+                    break
+                }
+                i = i + 1
+            }
+            if i + 1 == n {
+                i = n
+            }
+        } else {
+            no_comments.push_byte(b)
+            i = i + 1
+        }
+    }
+
+    let mid = no_comments.view_of()
+    let m = mid.len()
+    let out = std.bytes.Bytes.with_capacity(m)
+    in_str = false
+    escaped = false
+    i = 0
+    while i < m {
+        let b = mid[i]
+        if in_str {
+            out.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+            out.push_byte(b)
+        } else if b == ',' {
+            let j = i + 1
+            while j < m {
+                let nb = mid[j]
+                if nb == ' ' || nb == '\t' || nb == '\n' || nb == '\r' {
+                    j = j + 1
+                } else {
+                    break
+                }
+            }
+            if j >= m || (mid[j] != '}' && mid[j] != ']') {
+                out.push_byte(b)
+            }
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+    out.to_str() ?? raw.clone()
 }
 
 priv fn imp_str_array(node: std.json.DocNode, key: str) -> Vec<str> {
@@ -99,7 +189,10 @@ priv fn parse_generic_mcp_server(
     }
     let url_opt: Option<str> = match obj.get("url") {
         .Some(u) => u.as_str()
-        .None => .None
+        .None => match obj.get("serverUrl") {
+            .Some(u) => u.as_str()
+            .None => .None
+        }
     }
     if url_opt is .Some(url) {
         let u = url.trim()
@@ -138,10 +231,75 @@ priv fn parse_generic_mcp_server(
     .None
 }
 
-/// Parses OpenCode's `opencode.json` (`mcp.<id>`) format.
-pub fn parse_opencode_json(text: str, source_path: str = "opencode.json") -> ImportResult {
+priv fn parse_opencode_entry(id: str, entry: std.json.DocNode, mut res: ImportResult) {
+    if !entry.is_object() {
+        res.warnings.push("OpenCode: skipping '$id' (not an object)")
+        return
+    }
+    let enabled = if entry.get("enabled") is .Some(e) {
+        e.as_bool() ?? true
+    } else if entry.get("disabled") is .Some(d) {
+        !(d.as_bool() ?? false)
+    } else {
+        true
+    }
+    let kind = if entry.get("type") is .Some(t) {
+        std.text.ascii_lower_str(t.as_str() ?? "")
+    } else {
+        ""
+    }
+    let url_node: Option<std.json.DocNode> = match entry.get("url") {
+        .Some(u) => .Some(u)
+        .None => entry.get("serverUrl")
+    }
+    if kind == "remote" || (kind.is_empty() && url_node.is_some()) {
+        let url = match url_node {
+            .Some(u) => u.as_str() ?? ""
+            .None => ""
+        }
+        if url.starts_with("http://") || url.starts_with("https://") {
+            let headers = imp_str_map(entry, "headers")
+            res.servers.push(ServerConfig {
+                id: id.clone()
+                name: id.clone()
+                enabled
+                transport: .Http { url, headers, bearer_env: .None }
+            })
+        } else {
+            res.warnings.push("OpenCode: skipping '$id' (invalid remote url '$url')")
+        }
+    } else if entry.get("command") is .Some(cmd_node) && cmd_node.is_array() {
+        let parts = imp_str_array(entry, "command")
+        if parts.is_empty() || parts[0].trim().is_empty() {
+            res.warnings.push("OpenCode: skipping '$id' (empty command array)")
+            return
+        }
+        let cmd = parts[0].clone()
+        let args: Vec<str> = []
+        for i in 1..parts.len() {
+            args.push(parts[i].clone())
+        }
+        let env = imp_str_map(entry, "environment")
+        let cwd: Option<str> = match entry.get("cwd") {
+            .Some(d) => d.as_str()
+            .None => Option.None
+        }
+        res.servers.push(ServerConfig {
+            id: id.clone()
+            name: id.clone()
+            enabled
+            transport: .Stdio { command: cmd, args, cwd, env }
+        })
+    } else if parse_generic_mcp_server(id, entry, mut res.warnings, "OpenCode") is .Some(sc) {
+        res.servers.push(move sc)
+    }
+}
+
+/// Parses OpenCode's `opencode.json` / `opencode.jsonc` (`mcp.<id>` or nested `mcp.servers.<id>`) format.
+pub fn parse_opencode_json(text: str, source_path: str = "opencode.jsonc") -> ImportResult {
     let res = ImportResult { source: .OpenCode, source_path: source_path.clone() }
-    let doc = match try std.json.Doc.parse(text) {
+    let clean = strip_jsonc(text)
+    let doc = match try std.json.Doc.parse(clean) {
         .Ok(d) => d
         .Err(e) => {
             res.warnings.push("OpenCode: invalid JSON ($e)")
@@ -160,53 +318,18 @@ pub fn parse_opencode_json(text: str, source_path: str = "opencode.json") -> Imp
     while mcp_it.next(mcp_obj) is .Some(field) {
         let id = field.key_str()
         let entry = field.value
-        if !entry.is_object() {
-            res.warnings.push("OpenCode: skipping '$id' (not an object)")
-            continue
-        }
-        let enabled = if entry.get("enabled") is .Some(e) { e.as_bool() ?? true } else { true }
-        let kind = if entry.get("type") is .Some(t) {
-            std.text.ascii_lower_str(t.as_str() ?? "")
+        if id == "servers"
+            && entry.is_object()
+            && entry.get("command").is_none()
+            && entry.get("url").is_none()
+            && entry.get("serverUrl").is_none()
+        {
+            let nested_it = entry.fields()
+            while nested_it.next(entry) is .Some(nf) {
+                parse_opencode_entry(nf.key_str(), nf.value, mut res)
+            }
         } else {
-            ""
-        }
-        if kind == "remote" || (kind.is_empty() && entry.get("url").is_some()) {
-            let url = if entry.get("url") is .Some(u) { u.as_str() ?? "" } else { "" }
-            if url.starts_with("http://") || url.starts_with("https://") {
-                let headers = imp_str_map(entry, "headers")
-                res.servers.push(ServerConfig {
-                    id: id.clone()
-                    name: id.clone()
-                    enabled
-                    transport: .Http { url, headers, bearer_env: .None }
-                })
-            } else {
-                res.warnings.push("OpenCode: skipping '$id' (invalid remote url '$url')")
-            }
-        } else if entry.get("command") is .Some(cmd_node) && cmd_node.is_array() {
-            let parts = imp_str_array(entry, "command")
-            if parts.is_empty() || parts[0].trim().is_empty() {
-                res.warnings.push("OpenCode: skipping '$id' (empty command array)")
-                continue
-            }
-            let cmd = parts[0].clone()
-            let args: Vec<str> = []
-            for i in 1..parts.len() {
-                args.push(parts[i].clone())
-            }
-            let env = imp_str_map(entry, "environment")
-            let cwd: Option<str> = match entry.get("cwd") {
-                .Some(d) => d.as_str()
-                .None => Option.None
-            }
-            res.servers.push(ServerConfig {
-                id: id.clone()
-                name: id.clone()
-                enabled
-                transport: .Stdio { command: cmd, args, cwd, env }
-            })
-        } else if parse_generic_mcp_server(id, entry, mut res.warnings, "OpenCode") is .Some(sc) {
-            res.servers.push(move sc)
+            parse_opencode_entry(id, entry, mut res)
         }
     }
     res
@@ -222,10 +345,16 @@ pub fn parse_cursor_json(text: str, source_path: str = ".cursor/mcp.json") -> Im
     parse_mcp_servers_json(text, .Cursor, source_path)
 }
 
+/// Parses Antigravity's `mcp_config.json` (`mcpServers.<id>`) format.
+pub fn parse_antigravity_json(text: str, source_path: str = "mcp_config.json") -> ImportResult {
+    parse_mcp_servers_json(text, .Antigravity, source_path)
+}
+
 priv fn parse_mcp_servers_json(text: str, source: ImportSource, source_path: str) -> ImportResult {
     let label = source.label()
     let res = ImportResult { source, source_path: source_path.clone() }
-    let doc = match try std.json.Doc.parse(text) {
+    let clean = strip_jsonc(text)
+    let doc = match try std.json.Doc.parse(clean) {
         .Ok(d) => d
         .Err(e) => {
             res.warnings.push("$label: invalid JSON ($e)")
@@ -252,7 +381,8 @@ priv fn parse_mcp_servers_json(text: str, source: ImportSource, source_path: str
 /// Parses VS Code's `mcp.json` (`servers.<id>`) or `settings.json` (`mcp.servers.<id>`) format.
 pub fn parse_vscode_json(text: str, source_path: str = ".vscode/mcp.json") -> ImportResult {
     let res = ImportResult { source: .VsCode, source_path: source_path.clone() }
-    let doc = match try std.json.Doc.parse(text) {
+    let clean = strip_jsonc(text)
+    let doc = match try std.json.Doc.parse(clean) {
         .Ok(d) => d
         .Err(e) => {
             res.warnings.push("VS Code: invalid JSON ($e)")
@@ -291,6 +421,7 @@ pub fn parse_import_json(source: ImportSource, text: str, source_path: str) -> I
         .ClaudeDesktop => parse_claude_json(text, source_path)
         .Cursor => parse_cursor_json(text, source_path)
         .VsCode => parse_vscode_json(text, source_path)
+        .Antigravity => parse_antigravity_json(text, source_path)
     }
 }
 
@@ -318,13 +449,14 @@ priv fn probe_source(source: ImportSource, candidates: [str]) -> ImportResult ne
     ImportResult { source, source_path: fallback, found: false }
 }
 
-/// Scans standard macOS, Linux, and workspace config paths for OpenCode, Claude Desktop, Cursor, and VS Code.
+/// Scans standard macOS (primary), Linux, and workspace config paths for OpenCode, Claude Desktop, Cursor, VS Code, and Antigravity.
 pub fn discover_client_configs() -> Vec<ImportResult> needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? ""
     let out: Vec<ImportResult> = []
 
-    let opencode_paths: Vec<str> = ["./opencode.json"]
+    let opencode_paths: Vec<str> = ["./opencode.jsonc", "./opencode.json"]
     if !home.is_empty() {
+        opencode_paths.push("$home/.config/opencode/opencode.jsonc")
         opencode_paths.push("$home/.config/opencode/opencode.json")
     }
     out.push(probe_source(.OpenCode, opencode_paths.view_of()))
@@ -344,10 +476,17 @@ pub fn discover_client_configs() -> Vec<ImportResult> needs { std.sys.Env, std.s
 
     let vscode_paths: Vec<str> = ["./.vscode/mcp.json"]
     if !home.is_empty() {
-        vscode_paths.push("$home/.config/Code/User/mcp.json")
         vscode_paths.push("$home/Library/Application Support/Code/User/mcp.json")
+        vscode_paths.push("$home/.config/Code/User/mcp.json")
     }
     out.push(probe_source(.VsCode, vscode_paths.view_of()))
+
+    let antigravity_paths: Vec<str> = []
+    if !home.is_empty() {
+        antigravity_paths.push("$home/.gemini/config/mcp_config.json")
+        antigravity_paths.push("$home/.gemini/antigravity/mcp_config.json")
+    }
+    out.push(probe_source(.Antigravity, antigravity_paths.view_of()))
 
     out
 }
@@ -403,5 +542,7 @@ pub fn generate_client_snippet(
         (.Cursor, true) => "{\n  \"mcpServers\": {\n    \"hemogoblin\": {\n      \"command\": \"hemogoblin\",\n      \"args\": [\"stdio\"]\n    }\n  }\n}"
         (.VsCode, false) => "{\n  \"servers\": {\n    \"hemogoblin\": {\n      \"type\": \"http\",\n      \"url\": \"$url\"\n    }\n  }\n}"
         (.VsCode, true) => "{\n  \"servers\": {\n    \"hemogoblin\": {\n      \"type\": \"stdio\",\n      \"command\": \"hemogoblin\",\n      \"args\": [\"stdio\"]\n    }\n  }\n}"
+        (.Antigravity, false) => "{\n  \"mcpServers\": {\n    \"hemogoblin\": {\n      \"serverUrl\": \"$url\"\n    }\n  }\n}"
+        (.Antigravity, true) => "{\n  \"mcpServers\": {\n    \"hemogoblin\": {\n      \"command\": \"hemogoblin\",\n      \"args\": [\"stdio\"]\n    }\n  }\n}"
     }
 }

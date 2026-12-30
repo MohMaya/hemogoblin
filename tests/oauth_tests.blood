@@ -1,0 +1,395 @@
+namespace hemogoblin
+
+test "oauth token store encodes, parses, saves, loads, and isolates multiple accounts" {
+    let recs: Map<str, StoredOAuthRecord> = Map.new()
+    recs.insert("linear_work", StoredOAuthRecord {
+        access_token: "tok-work-123"
+        token_type: "Bearer"
+        refresh_token: .Some("ref-work-456")
+        expires_at_secs: .Some(1800000000i64)
+        scope: .Some("read write")
+        issuer: "https://mcp.linear.app"
+        resource: "https://mcp.linear.app/mcp"
+        token_endpoint: "https://mcp.linear.app/token"
+        client_id: "cid-work"
+        client_secret: .None
+        auth_method: "none"
+        endpoint_url: "https://mcp.linear.app/mcp"
+    })
+    recs.insert("linear_personal", StoredOAuthRecord {
+        access_token: "tok-pers-789"
+        token_type: "Bearer"
+        refresh_token: .None
+        expires_at_secs: .None
+        scope: .Some("read")
+        issuer: "https://mcp.linear.app"
+        resource: "https://mcp.linear.app/mcp"
+        token_endpoint: "https://mcp.linear.app/token"
+        client_id: "cid-pers"
+        client_secret: .Some("sec-pers")
+        auth_method: "client_secret_post"
+        endpoint_url: "https://mcp.linear.app/mcp"
+    })
+
+    let encoded = encode_oauth_store_json(recs)
+    let parsed = parse_oauth_store_json(encoded)
+    assert parsed.len() == 2u64
+    let .Some(w) = parsed.get_view("linear_work") else { assert false; return }
+    assert w.access_token == "tok-work-123"
+    assert w.refresh_token == .Some("ref-work-456")
+    assert w.scope == .Some("read write")
+    let .Some(p) = parsed.get_view("linear_personal") else { assert false; return }
+    assert p.access_token == "tok-pers-789"
+    assert p.auth_method == "client_secret_post"
+    assert p.client_secret == .Some("sec-pers")
+}
+
+test "make_account_server_id sanitizes labels and disambiguates collisions" {
+    let existing: Vec<str> = ["linear", "linear_work"]
+    assert make_account_server_id("linear", "Work", existing.view_of()) == "linear_work_2"
+    assert make_account_server_id("linear", "My Personal!", existing.view_of()) == "linear_my_personal"
+    assert make_account_server_id("linear", "   ", existing.view_of()) == "linear_account"
+    assert normalize_endpoint_key("https://MCP.Linear.app/mcp/") == "https://mcp.linear.app/mcp"
+    assert normalize_endpoint_key("https://mcp.linear.app/mcp///") == "https://mcp.linear.app/mcp"
+}
+
+test "compute_static_auth_info handles OAuth, HeaderKey, BearerEnv, and None" {
+    let env: Map<str, str> = Map.new()
+    env.insert("CONTEXT7_KEY", "abc")
+
+    let srv_key = ServerConfig {
+        id: "composio"
+        name: "Composio"
+        transport: .Http { url: "https://connect.composio.dev/mcp", headers: {
+            let m: Map<str, str> = Map.new()
+            m.insert("x-consumer-api-key", "secret")
+            m
+        } }
+    }
+    let key_info = compute_static_auth_info(srv_key, env, .None, 100i64)
+    assert key_info.kind == .HeaderKey
+    assert key_info.status == .Configured { detail: "x-consumer-api-key" }
+
+    let srv_env_ok = ServerConfig {
+        id: "c7"
+        name: "Context7"
+        transport: .Http { url: "https://mcp.context7.com/mcp", bearer_env: .Some("CONTEXT7_KEY") }
+    }
+    let env_ok_info = compute_static_auth_info(srv_env_ok, env, .None, 100i64)
+    assert env_ok_info.kind == .BearerEnv
+    assert env_ok_info.status == .Configured { detail: "CONTEXT7_KEY" }
+
+    let srv_env_missing = ServerConfig {
+        id: "c7m"
+        name: "Context7 Missing"
+        transport: .Http { url: "https://mcp.context7.com/mcp", bearer_env: .Some("MISSING_KEY") }
+    }
+    let env_miss_info = compute_static_auth_info(srv_env_missing, env, .None, 100i64)
+    assert env_miss_info.kind == .BearerEnv
+    assert env_miss_info.status is .NeedsAuth { .. }
+
+    let valid_rec = StoredOAuthRecord {
+        access_token: "tok"
+        issuer: "https://mcp.linear.app"
+        resource: "https://mcp.linear.app/mcp"
+        token_endpoint: "https://mcp.linear.app/token"
+        client_id: "cid"
+        endpoint_url: "https://mcp.linear.app/mcp"
+        expires_at_secs: .Some(1000i64)
+        refresh_token: .Some("ref")
+    }
+    let oauth_ok = compute_static_auth_info(srv_env_missing, env, .Some(valid_rec.clone_val()), 100i64)
+    assert oauth_ok.kind == .OAuth
+    assert oauth_ok.status == .Authenticated
+    assert oauth_ok.has_refresh_token
+
+    let expired_no_rt = StoredOAuthRecord {
+        access_token: "tok"
+        issuer: "https://mcp.linear.app"
+        resource: "https://mcp.linear.app/mcp"
+        token_endpoint: "https://mcp.linear.app/token"
+        client_id: "cid"
+        endpoint_url: "https://mcp.linear.app/mcp"
+        expires_at_secs: .Some(50i64)
+        refresh_token: .None
+    }
+    let oauth_exp = compute_static_auth_info(srv_env_missing, env, .Some(expired_no_rt), 100i64)
+    assert oauth_exp.kind == .OAuth
+    assert oauth_exp.status is .Expired { .. }
+}
+
+test "TOML and JSON config round-trip account and OAuth override fields" {
+    let cfg = GatewayConfig {}
+    cfg.servers.push(ServerConfig {
+        id: "linear_work"
+        name: "Linear (work)"
+        account: .Some("work")
+        transport: .Http {
+            url: "https://mcp.linear.app/mcp"
+            oauth_client_id: .Some("my-client-id")
+            oauth_client_secret_env: .Some("LINEAR_CLIENT_SECRET")
+            oauth_scopes: ["read", "write"]
+        }
+    })
+    let toml_txt = encode_toml(cfg)
+    let parsed_toml = parse_toml(toml_txt)?
+    assert parsed_toml.servers.len() == 1u64
+    assert parsed_toml.servers[0].account == .Some("work")
+    let .Http { oauth_client_id, oauth_client_secret_env, oauth_scopes, .. } = parsed_toml.servers[0].transport else {
+        assert false
+        return
+    }
+    assert oauth_client_id == .Some("my-client-id")
+    assert oauth_client_secret_env == .Some("LINEAR_CLIENT_SECRET")
+    assert oauth_scopes.len() == 2u64
+
+    let json_txt = encode_json(cfg)
+    let parsed_json = parse_json(json_txt)?
+    assert parsed_json.servers[0].account == .Some("work")
+}
+
+test "mcp.oauth parses real-world Datadog and Linear metadata payloads and validates PKCE callback" {
+    let dd_prm = r#"{"resource":"https://mcp.datadoghq.com/v1/mcp","authorization_servers":["https://mcp.datadoghq.com/v1/mcp"],"bearer_methods_supported":["header"]}"#
+    let prm = mcp.oauth.parse_protected_resource_metadata(dd_prm, "https://mcp.datadoghq.com/v1/mcp")?
+    assert prm.authorization_servers[0] == "https://mcp.datadoghq.com/v1/mcp"
+
+    let dd_as = r#"{"issuer":"https://mcp.datadoghq.com/v1/mcp","authorization_endpoint":"https://app.datadoghq.com/oauth2/v1/authorize","token_endpoint":"https://app.datadoghq.com/api/v2/oauth2/token","registration_endpoint":"https://app.datadoghq.com/api/v2/oauth2/register","code_challenge_methods_supported":["S256"],"scopes_supported":["mcp_all"],"token_endpoint_auth_methods_supported":["none"]}"#
+    let as_meta = mcp.oauth.parse_auth_server_metadata(dd_as, "https://mcp.datadoghq.com/v1/mcp")?
+    assert as_meta.authorization_endpoint == "https://app.datadoghq.com/oauth2/v1/authorize"
+
+    let lin_as = r#"{"issuer":"https://mcp.linear.app","authorization_endpoint":"https://mcp.linear.app/authorize","token_endpoint":"https://mcp.linear.app/token","registration_endpoint":"https://mcp.linear.app/register","code_challenge_methods_supported":["S256"],"authorization_response_iss_parameter_supported":true,"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","none"]}"#
+    let lin_meta = mcp.oauth.parse_auth_server_metadata(lin_as, "https://mcp.linear.app")?
+    assert lin_meta.authorization_response_iss_parameter_supported
+
+    let pkce = mcp.oauth.Pkce.from_entropy([7u8; 32])
+    let auth_url = mcp.oauth.build_authorization_url(mcp.oauth.AuthorizationRequest {
+        authorization_endpoint: lin_meta.authorization_endpoint.clone()
+        client_id: "cid-1"
+        redirect_uri: "http://127.0.0.1:12345/callback"
+        code_challenge: pkce.challenge
+        state: "state-xyz"
+        resource: "https://mcp.linear.app/mcp"
+        scope: .Some("read write")
+    })?
+    assert auth_url.starts_with("https://mcp.linear.app/authorize?")
+    let cb = mcp.oauth.validate_callback(
+        "/callback?code=abc123&state=state-xyz&iss=https%3A%2F%2Fmcp.linear.app",
+        "state-xyz",
+        "https://mcp.linear.app",
+        true
+    )?
+    assert cb is .Authorized { code: "abc123", .. }
+}
+
+priv fn run_oauth_cb_client(
+    url: str,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys } {
+    std.sys.Clock.sleep(std.time.millis(250))
+    provide {
+        tls.awslc.Live,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let res = try http.Client.get(url)
+        match move res {
+            .Ok(resp) => {
+                let body = match try resp.text() { .Ok(b) => b, .Err(_) => "" }
+                resp.status == 200u16 && body.contains("Signed in to Linear")
+            }
+            .Err(_) => false
+        }
+    }
+}
+
+test "wait_oauth_callback stays alive past first tick and accepts real HTTP /callback" {
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let listener = http.listen_on(http.LOOPBACK, 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) ?? 0u16
+        assert port > 0u16
+
+        let gens: Map<str, u64> = Map.new()
+        gens.insert("linear", 1u64)
+        let auth_gens = std.sync.Shared.new_mutex(move gens)
+        defer std.sync.Shared.release_mutex(move auth_gens)
+        let stop_flag = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+
+        let cb_url = "http://127.0.0.1:$port/callback?code=real-auth-code&state=state-123&iss=https%3A%2F%2Fmcp.linear.app"
+        let client_thr = std.sys.Thread.spawn(cb_url) { move url =>
+            // Sleep past the first 100ms on_tick that previously killed the callback server immediately.
+            run_oauth_cb_client(url)
+        }
+
+        let got_res = try wait_oauth_callback(
+            listener,
+            "linear",
+            "Linear",
+            "state-123",
+            "https://mcp.linear.app",
+            true,
+            5_000u64,
+            auth_gens,
+            1u64,
+            stop_flag
+        )
+        let client_ok = match move client_thr {
+            .Ok(t) => std.sys.Thread.join(move t)
+            .Err(_) => false
+        }
+        assert client_ok
+        let got_code = got_res?
+        assert got_code == "real-auth-code"
+    }
+}
+
+priv layer LegacyFallbackMockApp(): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/mcp", 1u32)?
+        b.add(.Get, "/mcp", 2u32)?
+        b.add(.Delete, "/mcp", 3u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(ans) {
+            return ans
+        }
+        let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+        if req.method() == .Delete {
+            return http.Response.status(204u16)
+        }
+        if body.contains("\"server/discover\"") {
+            return http.Response.text(
+                400u16,
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32022,"message":"unsupported protocol version","data":{"supported":["2025-11-25"]}}}"#
+            ).with_content_type("application/json")
+        }
+        if body.contains("\"initialize\"") {
+            return http.Response {
+                status: 200u16
+                content_type: "application/json"
+                headers: "Mcp-Session-Id: sess-dd-1\r\n"
+                body: http.Body.Text(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"mock-dd","version":"1.0"}}}"#)
+            }
+        }
+        if body.contains("\"notifications/initialized\"") {
+            return http.Response.status(202u16)
+        }
+        if body.contains("\"tools/list\"") {
+            return http.Response.ok(
+                r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"dd_query","description":"Query Datadog","inputSchema":{"type":"object"}}]}}"#
+            ).with_content_type("application/json")
+        }
+        http.Response.status(200u16)
+    }
+}
+
+priv fn run_legacy_fallback_server(
+    move listener: std.os.Fd,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move listener)
+    let opts = http.ServeOptions {
+        addr: http.LOOPBACK
+        config: http.Config {}
+        max_conns: 8u64
+        tick_ms: .Some(50u64)
+        drain_ms: 200u64
+    }
+    let _res: Option<()> = try {
+        provide { LegacyFallbackMockApp() } {
+            http.serve_on(listener, opts) { _ =>
+                if (stop_flag.with { a => a.load(.Acquire) }) { .Stop } else { .Continue }
+            }?
+        }
+    }
+}
+
+test "build_http_client_config_with_env supports Legacy protocol mode and HTTP connect falls back on VersionMismatch" {
+    let empty_env: Map<str, str> = Map.new()
+    let hdrs: Map<str, str> = Map.new()
+    let legacy_cfg = build_http_client_config_with_env(
+        "http://127.0.0.1:19999/mcp",
+        hdrs,
+        .None,
+        5_000u64,
+        5_000u64,
+        1_048_576u64,
+        empty_env,
+        .None,
+        .Legacy
+    )?
+    assert legacy_cfg.client.mode == .Legacy
+
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        ProcessMetricsSys,
+    } {
+        let listener = http.listen_on(http.LOOPBACK, 0u16)?
+        let port = std.sys.Net.local_port(listener) ?? 0u16
+        assert port > 0u16
+
+        let stop_flag = std.sync.Shared.new_atomic(false)
+        let srv_stop = stop_flag.share()
+        let srv_thr = std.sys.Thread.spawn((move listener, move srv_stop)) { move pair =>
+            let (l, sf) = move pair
+            run_legacy_fallback_server(move l, sf)
+            std.sync.Shared.release_atomic(move sf)
+        }
+
+        let cfg = GatewayConfig {}
+        cfg.servers.push(ServerConfig {
+            id: "mock_dd"
+            name: "Mock Datadog"
+            transport: .Http { url: "http://127.0.0.1:$port/mcp" }
+        })
+        let eng_res = try GatewayEngine.new(move cfg, .None)
+        if move eng_res is .Ok(eng) {
+            eng.connect_server("mock_dd")
+            let snap = eng.snapshot()
+            stop_flag.with { a => a.store(true, .Release) }
+            std.sync.Shared.release_atomic(move stop_flag)
+            match move srv_thr {
+                .Ok(t) => std.sys.Thread.join(move t)
+                .Err(err) => {
+                    let std.sys.Thread.SpawnError { arg: (l, sf), .. } = move err
+                    std.sys.Net.close_quiet(move l)
+                    std.sync.Shared.release_atomic(move sf)
+                }
+            }
+            let status_ok = snap.statuses.get_view("mock_dd") is .Some(.Connected)
+            let has_tool = snap.routes.tools.contains("mock_dd__dd_query")
+            eng.shutdown_stdio_all()
+            eng.release()
+            assert status_ok
+            assert has_tool
+        } else {
+            stop_flag.with { a => a.store(true, .Release) }
+            std.sync.Shared.release_atomic(move stop_flag)
+            match move srv_thr {
+                .Ok(t) => std.sys.Thread.join(move t)
+                .Err(err) => {
+                    let std.sys.Thread.SpawnError { arg: (l, sf), .. } = move err
+                    std.sys.Net.close_quiet(move l)
+                    std.sync.Shared.release_atomic(move sf)
+                }
+            }
+            assert false
+        }
+    }
+}

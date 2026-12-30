@@ -140,20 +140,22 @@ pub fn draw_overview_pane(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
                     v.text("stdio_cmd", "hemogoblin stdio", mono_st)
                 }
                 hemo_divider_h(mut v, "ep_div", p)
-                let labels: [str; 4] = ["OpenCode", "Claude", "Cursor", "VS Code"]
+                let labels: [str; 5] = ["OpenCode", "Claude", "Cursor", "VS Code", "Antigravity"]
                 let active_idx: u64 = match s.snippet_client {
                     .OpenCode => 0
                     .ClaudeDesktop => 1
                     .Cursor => 2
                     .VsCode => 3
+                    .Antigravity => 4
                 }
                 v.row("snip_bar", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
-                    ui.kit.segments(mut v, "snip_client", labels, active_idx, 300.0, p.theme) { idx =>
+                    ui.kit.segments(mut v, "snip_client", labels, active_idx, 390.0, p.theme) { idx =>
                         match idx {
                             0 => .SelectSnippetClient { source: .OpenCode }
                             1 => .SelectSnippetClient { source: .ClaudeDesktop }
                             2 => .SelectSnippetClient { source: .Cursor }
-                            _ => .SelectSnippetClient { source: .VsCode }
+                            3 => .SelectSnippetClient { source: .VsCode }
+                            _ => .SelectSnippetClient { source: .Antigravity }
                         }
                     }
                     v.space()
@@ -182,7 +184,7 @@ pub fn draw_overview_pane(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
                 if s.snapshot.config.servers.is_empty() {
                     v.col("empty_srv", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.all(20.0) }) { mut v =>
                         v.text("empty_t", "No MCP servers configured yet", row_title_st)
-                        v.text("empty_d", "Add a local stdio or remote HTTP server, or import from OpenCode, Claude Desktop, Cursor, or VS Code.", muted_st)
+                        v.text("empty_d", "Add a local stdio or remote HTTP server, or import from OpenCode, Claude Desktop, Cursor, VS Code, or Antigravity.", muted_st)
                     }
                 } else {
                     for i in 0..s.snapshot.config.servers.len() {
@@ -267,11 +269,19 @@ pub fn draw_servers_pane(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
                         .Some(vs) => vs.to_owned()
                         .None => ServerStatus.Stopped
                     }
+                    let auth_info = match s.snapshot.auth.get_view(srv.id) {
+                        .Some(ai) => ai.to_owned()
+                        .None => ServerAuthInfo {}
+                    }
                     let rss: Option<u64> = match s.snapshot.metrics.get_view(srv.id) {
                         .Some(m) => m.rss_kb
                         .None => Option.None
                     }
                     let kind_s = match srv.transport { .Stdio { .. } => "stdio", .Http { .. } => "http" }
+                    let id_lbl = match srv.account {
+                        .Some(acc) => "${srv.id} · $acc"
+                        .None => srv.id.clone()
+                    }
                     v.col("srow_$i", ui.Box { w: .Fill, h: .Fixed(52.0), gap: 3.0, style: row_st }) { mut v =>
                         v.on_click(.SelectServer { id: srv.id.clone() })
                         v.row("top", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
@@ -281,9 +291,15 @@ pub fn draw_servers_pane(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
                             hemo_pill(mut v, "k", kind_s, p.text_muted, p.surface_raised)
                         }
                         v.row("bot", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-                            v.text("id", srv.id, meta_st)
+                            v.text("id", id_lbl, meta_st)
                             v.space()
-                            v.text("r", format_rss_kb(rss), meta_st)
+                            match st {
+                                .NeedsAuth { .. } => hemo_pill(mut v, "au", "Needs auth", p.warn, p.warn.with_alpha(0.14))
+                                .Authorizing => hemo_pill(mut v, "au", "Auth…", p.warn, p.warn.with_alpha(0.14))
+                                .Connected if auth_info.kind == .OAuth => hemo_pill(mut v, "au", "OAuth", p.ok, p.ok.with_alpha(0.14))
+                                .Connected if auth_info.kind == .HeaderKey || auth_info.kind == .BearerEnv => hemo_pill(mut v, "au", "Key", p.ok, p.ok.with_alpha(0.14))
+                                _ => v.text("r", format_rss_kb(rss), meta_st)
+                            }
                         }
                     }
                 }
@@ -312,20 +328,30 @@ pub fn draw_servers_pane(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
                 .Some(vs) => vs.to_owned()
                 .None => ServerStatus.Stopped
             }
+            let auth = match s.snapshot.auth.get_view(srv.id) {
+                .Some(ai) => ai.to_owned()
+                .None => ServerAuthInfo {}
+            }
             let m = match s.snapshot.metrics.get_view(srv.id) {
                 .Some(mm) => mm.clone_val()
                 .None => ServerMetrics.new()
             }
+            let sub_status = match (st, auth.kind) {
+                (.Connected, .OAuth) => "Connected · Authenticated (OAuth)"
+                (.Connected, .HeaderKey) => "Connected · Authenticated (API Key)"
+                (.Connected, .BearerEnv) => "Connected · Authenticated (Bearer Env)"
+                _ => st.label()
+            }
 
-            // Detail header: name, status, enable switch, restart, two-step delete
+            // Detail header: name, status, enable switch (unclipped), restart, two-step delete
             v.row("det_hdr", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
                 hemo_status_dot(mut v, "det_dot", status_color(st, p), 9.0)
                 v.col("det_names", ui.Box { gap: 2.0 }) { mut v =>
                     v.text("det_title", srv.name, title_st)
-                    v.text("det_st", st.label(), meta_st)
+                    v.text("det_st", sub_status, meta_st)
                 }
                 v.space()
-                ui.kit.switch(mut v, "srv_en", "Enabled", srv.enabled, .ToggleServer { id: srv.id.clone() }, p.theme)
+                ui.kit.switch(mut v, "srv_en", "", srv.enabled, .ToggleServer { id: srv.id.clone() }, p.theme)
                 ui.kit.button(mut v, "srv_rst", "Restart", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, p.theme, .RestartServer { id: srv.id.clone() })
                 if s.armed_delete_server == .Some(srv.id.clone()) {
                     ui.kit.button(mut v, "srv_del_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, p.theme, .CancelDeleteServer)
@@ -335,11 +361,200 @@ pub fn draw_servers_pane(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
                 }
             }
 
+            // Actionable auth / error callout banner
+            match st {
+                .NeedsAuth { message } => {
+                    let b_st = v.style(
+                        ui.Style.plain()
+                            .with_bg(p.warn.with_alpha(0.11))
+                            .with_border(1.0, p.warn.with_alpha(0.35))
+                            .with_radius(R_MD)
+                            .with_corners(.Rounded)
+                            .with_pad(ui.Insets.xy(14.0, 10.0))
+                    )
+                    let bt_st = v.style(ui.Style.plain().with_font(font_desc()).with_color(p.warn))
+                    v.row("auth_banner", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: b_st }) { mut v =>
+                        v.text("msg", message, bt_st)
+                        v.space()
+                        ui.kit.button(mut v, "bn_auth", "Authenticate", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, p.theme, .AuthenticateServer { id: srv.id.clone() })
+                    }
+                }
+                .Authorizing => {
+                    let b_st = v.style(
+                        ui.Style.plain()
+                            .with_bg(p.warn.with_alpha(0.11))
+                            .with_border(1.0, p.warn.with_alpha(0.35))
+                            .with_radius(R_MD)
+                            .with_corners(.Rounded)
+                            .with_pad(ui.Insets.xy(14.0, 10.0))
+                    )
+                    let bt_st = v.style(ui.Style.plain().with_font(font_desc()).with_color(p.warn))
+                    v.row("auth_banner", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: b_st }) { mut v =>
+                        v.text("msg", "Waiting for sign-in in your browser…", bt_st)
+                        v.space()
+                        if auth.status is .Authorizing { auth_url } && !auth_url.is_empty() {
+                            ui.kit.button(mut v, "bn_reopen", "Reopen browser", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, p.theme, .ReopenAuthUrl { url: auth_url.clone() })
+                        }
+                        ui.kit.button(mut v, "bn_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, p.theme, .CancelAuth { id: srv.id.clone() })
+                    }
+                }
+                .Error { message } => {
+                    let b_st = v.style(
+                        ui.Style.plain()
+                            .with_bg(p.danger.with_alpha(0.11))
+                            .with_border(1.0, p.danger.with_alpha(0.35))
+                            .with_radius(R_MD)
+                            .with_corners(.Rounded)
+                            .with_pad(ui.Insets.xy(14.0, 10.0))
+                    )
+                    let bt_st = v.style(ui.Style.plain().with_font(font_desc()).with_color(p.danger))
+                    v.row("err_banner", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: b_st }) { mut v =>
+                        v.text("msg", message, bt_st)
+                        v.space()
+                        ui.kit.button(mut v, "bn_retry", "Retry", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, p.theme, .RestartServer { id: srv.id.clone() })
+                    }
+                }
+                _ => ()
+            }
+
             // Telemetry KPI strip
             v.row("srv_kpis", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
                 kpi_card(mut v, "sk_rss", "RSS Memory", format_rss_kb(m.rss_kb), match m.pid { .Some(pid) => "PID $pid", .None => "Remote / idle" }, p, p.text_muted)
                 kpi_card(mut v, "sk_lat", "p50 / p95", format_latency_us(m.p50_us()), "p95 ${format_latency_us(m.p95_us())}", p, p.text_muted)
                 kpi_card(mut v, "sk_calls", "Calls", "${m.total_calls}", "${m.error_calls} errors", p, if m.error_calls > 0 { p.danger } else { p.text_muted })
+            }
+
+            // Authentication & Multi-Account Connectors Card (HTTP servers)
+            if srv.transport is .Http { url: srv_url, .. } {
+                let target_ep = normalize_endpoint_key(srv_url)
+                let sibling_indices: Vec<u64> = []
+                for j in 0..s.snapshot.config.servers.len() {
+                    if s.snapshot.config.servers[j].transport is .Http { url: other_url, .. } {
+                        if normalize_endpoint_key(other_url) == target_ep {
+                            sibling_indices.push(j)
+                        }
+                    }
+                }
+
+                hemo_card(mut v, "srv_auth_card", p, 14.0, 10.0) { mut v =>
+                    v.row("auth_hdr", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("k", "Authentication", title_st)
+                        let (pill_fg, pill_bg) = match auth.status {
+                            .Authenticated | .Configured { .. } => (p.ok, p.ok.with_alpha(0.14))
+                            .NeedsAuth { .. } | .Authorizing { .. } | .Expired { .. } => (p.warn, p.warn.with_alpha(0.14))
+                            .NotRequired => (p.text_muted, p.surface_raised)
+                        }
+                        hemo_pill(mut v, "auth_pill", auth.status.label(), pill_fg, pill_bg)
+                        v.space()
+                        match auth.status {
+                            .Authorizing { auth_url } => {
+                                if !auth_url.is_empty() {
+                                    ui.kit.button(mut v, "ac_reopen", "Reopen browser", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, p.theme, .ReopenAuthUrl { url: auth_url.clone() })
+                                }
+                                ui.kit.button(mut v, "ac_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, p.theme, .CancelAuth { id: srv.id.clone() })
+                            }
+                            .Authenticated if auth.kind == .OAuth => {
+                                ui.kit.button(mut v, "ac_reauth", "Re-authenticate", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, p.theme, .AuthenticateServer { id: srv.id.clone() })
+                                ui.kit.button(mut v, "ac_disc", "Disconnect", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, p.theme, .DisconnectAuth { id: srv.id.clone() })
+                            }
+                            .NeedsAuth { .. } | .Expired { .. } => {
+                                ui.kit.button(mut v, "ac_auth", "Authenticate", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, p.theme, .AuthenticateServer { id: srv.id.clone() })
+                            }
+                            _ => {
+                                ui.kit.button(mut v, "ac_auth_opt", "Authenticate", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, p.theme, .AuthenticateServer { id: srv.id.clone() })
+                            }
+                        }
+                    }
+
+                    v.row("auth_method", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.text("k", "Method", muted_st)
+                        v.space()
+                        v.text("v", auth.kind.label(), meta_st)
+                    }
+                    match auth.status {
+                        .Configured { detail } => {
+                            v.row("auth_det", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                                v.text("k", if auth.kind == .HeaderKey { "Credential header" } else { "Environment var" }, muted_st)
+                                v.space()
+                                v.text("v", detail, mono_st)
+                            }
+                        }
+                        _ => ()
+                    }
+                    if auth.scope is .Some(sc) && !sc.is_empty() {
+                        v.row("auth_scope", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                            v.text("k", "Scope", muted_st)
+                            v.space()
+                            v.text("v", sc, mono_st)
+                        }
+                    }
+                    if auth.kind == .OAuth {
+                        v.row("auth_refresh", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                            v.text("k", "Token refresh", muted_st)
+                            v.space()
+                            v.text("v", if auth.has_refresh_token { "Auto-refresh enabled" } else { "Manual re-auth" }, meta_st)
+                        }
+                    }
+                    if auth.issuer is .Some(iss) && !iss.is_empty() {
+                        v.row("auth_issuer", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                            v.text("k", "Issuer", muted_st)
+                            v.space()
+                            v.text("v", iss, mono_st)
+                        }
+                    }
+
+                    hemo_divider_h(mut v, "acc_div", p)
+
+                    v.row("acc_hdr", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("k", "Accounts", title_st)
+                        hemo_pill(mut v, "acc_cnt", "${sibling_indices.len()}", p.text_muted, p.surface_raised)
+                        v.space()
+                        ui.kit.button(mut v, "acc_add", "+ Add Another Account", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, p.theme, .OpenAddAccount { base_server_id: srv.id.clone() })
+                    }
+
+                    for si in 0..sibling_indices.len() {
+                        let sidx = sibling_indices[si]
+                        let sib = s.snapshot.config.servers[sidx]
+                        let sib_st = match s.snapshot.statuses.get_view(sib.id) {
+                            .Some(vs) => vs.to_owned()
+                            .None => ServerStatus.Stopped
+                        }
+                        let sib_auth = match s.snapshot.auth.get_view(sib.id) {
+                            .Some(ai) => ai.to_owned()
+                            .None => ServerAuthInfo {}
+                        }
+                        let is_cur = sib.id == srv.id
+                        let acc_bg = if is_cur { p.surface_selected } else { p.surface_raised.with_alpha(0.5) }
+                        let acc_row_st = v.style(
+                            ui.Style.plain()
+                                .with_bg(acc_bg)
+                                .with_radius(R_MD)
+                                .with_corners(.Rounded)
+                                .with_pad(ui.Insets.xy(10.0, 8.0))
+                        )
+                        let acc_name = sib.account ?? "default"
+                        let (ap_fg, ap_bg) = match sib_auth.status {
+                            .Authenticated | .Configured { .. } => (p.ok, p.ok.with_alpha(0.14))
+                            .NeedsAuth { .. } | .Authorizing { .. } | .Expired { .. } => (p.warn, p.warn.with_alpha(0.14))
+                            .NotRequired => (p.text_muted, p.surface_raised)
+                        }
+                        v.row("acc_row_$si", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: acc_row_st }) { mut v =>
+                            v.on_click(.SelectServer { id: sib.id.clone() })
+                            hemo_status_dot(mut v, "ad", status_color(sib_st, p), 7.0)
+                            v.col("an", ui.Box { gap: 1.0 }) { mut v =>
+                                v.text("lbl", acc_name, title_st)
+                                v.text("pfx", "${sib.effective_prefix()}${s.snapshot.config.gateway.separator}*", mono_st)
+                            }
+                            v.space()
+                            hemo_pill(mut v, "ap", sib_auth.status.label(), ap_fg, ap_bg)
+                            match sib_st {
+                                .NeedsAuth { .. } => ui.kit.button(mut v, "ab_auth", "Authenticate", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, p.theme, .AuthenticateServer { id: sib.id.clone() })
+                                .Connected if sib_auth.kind == .OAuth => ui.kit.button(mut v, "ab_re", "Re-auth", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, p.theme, .AuthenticateServer { id: sib.id.clone() })
+                                _ => ()
+                            }
+                        }
+                    }
+                }
             }
 
             // Configuration card with hairlines
@@ -381,7 +596,7 @@ pub fn draw_servers_pane(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
                             }
                         }
                     }
-                    .Http { url, headers, bearer_env } => {
+                    .Http { url, headers, bearer_env, .. } => {
                         v.row("r_tr", ui.Box { w: .Fill, align: .Center }) { mut v =>
                             v.text("k", "Transport", muted_st)
                             v.space()
@@ -548,7 +763,7 @@ pub fn draw_import_pane(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
         if s.import_previews.is_empty() {
             hemo_card(mut v, "imp_empty", p, 20.0, 6.0) { mut v =>
                 v.text("ie_t", "No client configs scanned yet", title_st)
-                v.text("ie_d", "Click 'Scan again' to detect OpenCode, Claude Desktop, Cursor, and VS Code configurations.", muted_st)
+                v.text("ie_d", "Click 'Scan again' to detect OpenCode, Claude Desktop, Cursor, VS Code, and Antigravity configurations.", muted_st)
             }
         } else {
             for i in 0..s.import_previews.len() {

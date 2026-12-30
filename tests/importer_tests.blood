@@ -107,8 +107,107 @@ test "merge_imported_servers respects overwrite flag" {
     assert cfg.servers[0].name == "Updated"
 }
 
+test "strip_jsonc removes comments and trailing commas while preserving strings" {
+    let raw = r#"{
+  // top comment
+  "url": "https://example.com//v1",
+  "note": "keep /* not a comment */ and \"quote\",",
+  /* block
+     comment */
+  "items": [1, 2, /* inner */ ],
+}"#
+    let clean = strip_jsonc(raw)
+    assert clean.contains("https://example.com//v1")
+    assert clean.contains("keep /* not a comment */")
+    assert (try std.json.Doc.parse(clean)).is_ok()
+}
+
+test "parse_opencode_json handles JSONC comments and trailing commas" {
+    let raw = r#"{
+  // OpenCode config
+  "mcp": {
+    "remote_docs": {
+      "type": "remote",
+      "url": "https://mcp.context7.com/mcp", // inline comment
+    },
+  },
+}"#
+    let res = parse_opencode_json(raw, "opencode.jsonc")
+    assert res.warnings.is_empty()
+    assert res.servers.len() == 1
+    assert res.servers[0].id == "remote_docs"
+}
+
+test "parse_opencode_json handles nested mcp.servers wrapper in JSONC" {
+    let raw = r#"{
+  // OpenCode nested mcp.servers format
+  "mcp": {
+    "servers": {
+      "docs": {
+        "type": "remote",
+        "url": "https://mcp.context7.com/mcp",
+      },
+      "paper": {
+        "type": "local",
+        "command": ["paper-mcp", "--stdio"],
+        "environment": { "LOG": "warn" },
+      },
+    },
+  },
+}"#
+    let res = parse_opencode_json(raw, "opencode.jsonc")
+    assert res.warnings.is_empty()
+    assert res.servers.len() == 2
+    assert res.servers[0].id == "docs"
+    match res.servers[0].transport {
+        .Http { url, .. } => assert url == "https://mcp.context7.com/mcp"
+        .Stdio { .. } => assert false
+    }
+    assert res.servers[1].id == "paper"
+    match res.servers[1].transport {
+        .Stdio { command, args, env, .. } => {
+            assert command == "paper-mcp"
+            assert args == ["--stdio"]
+            assert env.lookup("LOG") == .Some("warn")
+        }
+        .Http { .. } => assert false
+    }
+}
+
+test "parse_antigravity_json imports serverUrl, disabled, and stdio entries" {
+    let raw = r#"{
+  "mcpServers": {
+    "exa": {
+      "serverUrl": "https://mcp.exa.ai/mcp"
+    },
+    "slack": {
+      "serverUrl": "https://mcp.slack.com/mcp",
+      "disabled": true
+    },
+    "paper": {
+      "type": "stdio",
+      "command": "paper-mcp",
+      "args": ["--stdio"]
+    }
+  }
+}"#
+    let res = parse_antigravity_json(raw)
+    assert res.source == .Antigravity
+    assert res.warnings.is_empty()
+    assert res.servers.len() == 3
+    assert res.servers[0].id == "exa"
+    assert res.servers[0].enabled
+    match res.servers[0].transport {
+        .Http { url, .. } => assert url == "https://mcp.exa.ai/mcp"
+        .Stdio { .. } => assert false
+    }
+    assert res.servers[1].id == "slack"
+    assert !res.servers[1].enabled
+    assert res.servers[2].id == "paper"
+}
+
 test "generate_client_snippet emits valid JSON for all clients" {
-    let sources: [ImportSource; 4] = [.OpenCode, .ClaudeDesktop, .Cursor, .VsCode]
+    let sources: [ImportSource; 5] = [.OpenCode, .ClaudeDesktop, .Cursor, .VsCode, .Antigravity]
     for src in sources {
         let http_snip = generate_client_snippet(src, "127.0.0.1", 7420u16, "/mcp", false)
         assert (try std.json.Doc.parse(http_snip)).is_ok()

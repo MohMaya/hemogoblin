@@ -13,6 +13,7 @@ Package {
         Dep { name: "mcp", source: .Blood }
         Dep { name: "mcp.client", source: .Blood }
         Dep { name: "mcp.http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp.oauth", source: .Blood }
         Dep { name: "mcp.process", source: .Blood, caps: [.Clock, .Process] }
         Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
         Dep { name: "motion", source: .Blood }
@@ -32,5 +33,12 @@ Package {
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
         Grant { via: ["watch", "walk"], source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
     ]
-    ffi: .Some { value: Ffi {} }
+    ffi: .Some { value: Ffi {
+        symbols: ["proc_pid_rusage", "getpid", "hemo_macos_set_app_icon", "hemo_macos_open_url", "hemo_macos_chmod_0600"]
+        macos: Link {
+            c_sources: ["native/macos_icon.m"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["AppKit", "CoreGraphics"]
+        }
+    } }
 }

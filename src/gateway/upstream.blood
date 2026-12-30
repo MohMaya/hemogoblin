@@ -5,6 +5,8 @@ namespace hemogoblin
 pub enum ServerStatus {
     Stopped
     Starting
+    Authorizing
+    NeedsAuth { message: str }
     Connected
     Error { message: str }
 }
@@ -14,6 +16,8 @@ pub fn ServerStatus.label(st: ServerStatus) -> str {
     match st {
         .Stopped => "Stopped"
         .Starting => "Starting"
+        .Authorizing => "Authorizing…"
+        .NeedsAuth { .. } => "Needs auth"
         .Connected => "Connected"
         .Error { .. } => "Error"
     }
@@ -155,6 +159,7 @@ pub fn build_stdio_command(
 }
 
 /// Builds an `mcp.http.Client.Config` from HTTP transport config with `${VAR}` expansion from an explicit env snapshot.
+/// When `oauth_bearer` is `.Some(token)`, it takes precedence over `bearer_env`.
 pub fn build_http_client_config_with_env(
     url: str,
     headers: Map<str, str>,
@@ -163,20 +168,26 @@ pub fn build_http_client_config_with_env(
     call_timeout_ms: u64,
     max_message_bytes: u64,
     parent_env: Map<str, str>,
+    oauth_bearer: Option<str> = .None,
+    protocol_mode: mcp.client.ProtocolMode = .Auto,
 ) -> mcp.http.Client.Config fails { mcp.http.Error } {
     let client_cfg = mcp.client.Client.Config.new("hemogoblin", "0.1.0")
     client_cfg.max_message_bytes = max_message_bytes
+    client_cfg.mode = protocol_mode
     let hdrs: Vec<mcp.http.Header> = []
     for (k, v) in headers.entries() {
         let expanded = expand_env_vars_with(v, parent_env)
         hdrs.push(mcp.http.Header.new(k.clone(), expanded)?)
     }
-    let bearer: Option<str> = match bearer_env {
-        .Some(var_name) if !var_name.trim().is_empty() => match parent_env.get_view(var_name.trim()) {
-            .Some(tok) => Option.Some(tok.to_owned())
-            .None => Option.None
+    let bearer: Option<str> = match oauth_bearer {
+        .Some(tok) if !tok.is_empty() => Option.Some(tok.clone())
+        _ => match bearer_env {
+            .Some(var_name) if !var_name.trim().is_empty() => match parent_env.get_view(var_name.trim()) {
+                .Some(tok) => Option.Some(tok.to_owned())
+                .None => Option.None
+            }
+            _ => Option.None
         }
-        _ => Option.None
     }
     let call_dur = std.time.millis(call_timeout_ms.to_i64())
     mcp.http.Client.Config {
@@ -372,6 +383,38 @@ pub fn discover_http_inventory(
     }
 }
 
+priv fn open_stdio_upstream_with_mode(
+    command: str,
+    args: [str],
+    cwd: Option<str>,
+    env: Map<str, str>,
+    startup_timeout_ms: u64,
+    call_timeout_ms: u64,
+    max_message_bytes: u64,
+    parent_env: Map<str, str>,
+    mode: mcp.client.ProtocolMode,
+) -> (mcp.process.Child, mcp.client.Client, UpstreamDiscovery)
+    needs { std.sys.Process, std.sys.Clock }
+    fails { mcp.client.Error, UpstreamError }
+{
+    let cmd = build_stdio_command_with_env(command, args, cwd, env, parent_env)
+    let client_cfg = mcp.client.Client.Config.new("hemogoblin", "0.1.0")
+    client_cfg.max_message_bytes = max_message_bytes
+    client_cfg.mode = mode
+    let proc_cfg = mcp.process.Config {
+        startup_timeout: std.time.millis(startup_timeout_ms.to_i64())
+        read_timeout: std.time.millis(call_timeout_ms.to_i64())
+    }
+    let (child, client) = mcp.process.connect(cmd, move client_cfg, proc_cfg)?
+    let disc = try { discover_stdio_inventory(mut child, mut client, std.time.millis(startup_timeout_ms.to_i64()))? } catch {
+        ue => {
+            let _ = child.close(mut client)
+            fail ue
+        }
+    }
+    (move child, move client, disc)
+}
+
 /// Opens a live stdio upstream MCP subprocess using an explicit env snapshot and completes discovery.
 pub fn open_stdio_upstream_with_env(
     command: str,
@@ -386,23 +429,23 @@ pub fn open_stdio_upstream_with_env(
     needs { std.sys.Process, std.sys.Clock }
     fails { UpstreamError }
 {
-    let cmd = build_stdio_command_with_env(command, args, cwd, env, parent_env)
-    let client_cfg = mcp.client.Client.Config.new("hemogoblin", "0.1.0")
-    client_cfg.max_message_bytes = max_message_bytes
-    let proc_cfg = mcp.process.Config {
-        startup_timeout: std.time.millis(startup_timeout_ms.to_i64())
-        read_timeout: std.time.millis(call_timeout_ms.to_i64())
-    }
-    let (child, client) = try { mcp.process.connect(cmd, move client_cfg, proc_cfg)? } catch {
-        e => fail UpstreamError { message: "failed to connect stdio server '$command': $e" }
-    }
-    let disc = try { discover_stdio_inventory(mut child, mut client, std.time.millis(startup_timeout_ms.to_i64()))? } catch {
-        ue => {
-            let _ = child.close(mut client)
-            fail ue
+    try {
+        open_stdio_upstream_with_mode(command, args, cwd, env, startup_timeout_ms, call_timeout_ms, max_message_bytes, parent_env, .Auto)?
+    } catch {
+        mcp.client.Error { kind, message, .. } => {
+            if kind is .VersionMismatch { .. } {
+                try {
+                    open_stdio_upstream_with_mode(command, args, cwd, env, startup_timeout_ms, call_timeout_ms, max_message_bytes, parent_env, .Legacy)?
+                } catch {
+                    mcp.client.Error { message: msg2, .. } => fail UpstreamError { message: "failed to connect stdio server '$command': $msg2" }
+                    ue2 => fail ue2
+                }
+            } else {
+                fail UpstreamError { message: "failed to connect stdio server '$command': $message" }
+            }
         }
+        ue => fail ue
     }
-    (move child, move client, disc)
 }
 
 /// Opens a live stdio upstream MCP subprocess and completes discovery.

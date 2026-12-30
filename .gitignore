@@ -5,6 +5,8 @@ target/
 
 # Local runtime config
 hemogoblin.toml
+oauth-tokens.json
+docs/work/
 
 # OS metadata
 .DS_Store

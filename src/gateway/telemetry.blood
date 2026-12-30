@@ -64,37 +64,60 @@ pub fn truncate_utf8(text: str, max_bytes: u64) -> str {
     out
 }
 
-/// Redacts common bearer/token/key patterns in a JSON-RPC preview string.
+priv fn find_bearer_ascii(bytes: [u8], from: u64) -> Option<u64> {
+    let n = bytes.len()
+    if n < 7u64 || from + 7u64 > n {
+        return .None
+    }
+    let limit = n - 7u64
+    let i = from
+    while i <= limit {
+        if (bytes[i] | 0x20u8) == 'b'
+            && (bytes[i + 1u64] | 0x20u8) == 'e'
+            && (bytes[i + 2u64] | 0x20u8) == 'a'
+            && (bytes[i + 3u64] | 0x20u8) == 'r'
+            && (bytes[i + 4u64] | 0x20u8) == 'e'
+            && (bytes[i + 5u64] | 0x20u8) == 'r'
+            && bytes[i + 6u64] == ' '
+        {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Redacts bearer tokens in a JSON-RPC preview string with a zero-allocation fast path.
 pub fn redact_preview(raw: str) -> str {
     let bounded = truncate_utf8(raw, MAX_TRAFFIC_PREVIEW_BYTES)
-    let lower = std.text.ascii_lower_str(bounded)
-    if !lower.contains("bearer ") && !lower.contains("authorization") && !lower.contains("api_key") && !lower.contains("secret") {
+    let raw_b: [u8] = bounded
+    let .Some(first_hit) = find_bearer_ascii(raw_b, 0u64) else {
         return bounded
     }
-    let out = ""
-    let i: u64 = 0
-    while i < bounded.len() {
-        let rest_lower = std.text.ascii_lower_str(bounded[i..bounded.len()].clone())
-        if rest_lower.starts_with("bearer ") {
-            out.push("Bearer ••••••••")
-            let j = i + 7
-            while j < bounded.len() {
-                let b = bounded.byte(j)
-                if b == '"' || b == ' ' || b == '\n' || b == '\r' || b == ',' || b == '}' {
-                    break
-                }
-                j = j + 1
+    let out = std.bytes.Bytes.with_capacity(raw_b.len() + 16u64)
+    let pos: u64 = 0u64
+    let hit = first_hit
+    loop {
+        out.push_bytes(raw_b[pos..hit])
+        out.push_str("Bearer ••••••••")
+        let j = hit + 7u64
+        while j < raw_b.len() {
+            let b = raw_b[j]
+            if b == '"' || b == ' ' || b == '\n' || b == '\r' || b == ',' || b == '}' {
+                break
             }
-            i = j
-        } else {
-            let b = bounded.byte(i)
-            let step: u64 = if b < 0x80u8 { 1 } else if b < 0xE0u8 { 2 } else if b < 0xF0u8 { 3 } else { 4 }
-            let hi = if i + step <= bounded.len() { i + step } else { bounded.len() }
-            out.push(bounded[i..hi])
-            i = hi
+            j = j + 1u64
+        }
+        pos = j
+        match find_bearer_ascii(raw_b, pos) {
+            .Some(next_hit) => hit = next_hit
+            .None => {
+                out.push_bytes(raw_b[pos..raw_b.len()])
+                break
+            }
         }
     }
-    out
+    out.to_str() ?? bounded
 }
 
 /// Appends a `TrafficEntry`, redacting and bounding previews and evicting the oldest entry when full.
@@ -252,18 +275,123 @@ pub fn parse_proc_status_rss_kb(content: str) -> Option<u64> {
     .None
 }
 
-/// Reads resident set size (RSS) in KiB for the current process (`.None`) or `pid` (`.Some(pid)`).
-/// Uses zero-subprocess `/proc/<pid>/status` on Linux; returns `.None` if unreadable.
-pub fn read_process_rss_kb(pid: Option<i32>) -> Option<u64> needs { std.sys.Fs } {
-    let path = match pid {
-        .None => "/proc/self/status"
-        .Some(p) if p > 0 => "/proc/$p/status"
-        .Some(_) => return .None
+/// Darwin `struct rusage_info_v4` (`296` bytes, 37 `u64` words).
+@repr(C)
+priv struct DarwinRusageInfoV4 {
+    words: [u64; 37]
+}
+
+priv const DARWIN_RUSAGE_INFO_V4: i32 = 4i32
+priv const DARWIN_RI_RESIDENT_SIZE_WORD: u64 = 8u64
+
+/// Platform process-memory and macOS desktop FFI seam (`proc_pid_rusage`, `hemo_macos_*` on macOS, `getpid` on Linux).
+pub shareable extern service ProcessMetricsSys {
+    @target(os: "macos")
+    fn proc_pid_rusage(pid: i32, flavor: i32, mut out: DarwinRusageInfoV4) -> i32 = "proc_pid_rusage"
+    @target(os: "macos")
+    fn set_app_icon() = "hemo_macos_set_app_icon"
+    @target(os: "macos")
+    fn open_url(url: [u8]) -> i32 = "hemo_macos_open_url"
+    @target(os: "macos")
+    fn chmod_0600(path: [u8]) -> i32 = "hemo_macos_chmod_0600"
+    @target(os: "linux")
+    fn getpid() -> i32 = "getpid"
+}
+
+/// Installs the Hemogoblin vector app icon on the running macOS Dock/switcher tile (no-op on other OSes).
+pub fn apply_macos_app_icon() needs { ProcessMetricsSys } {
+    if std.os.target() is .MacOs {
+        ProcessMetricsSys.set_app_icon()
     }
-    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+}
+
+/// Opens an `http://` or `https://` URL in the user's default browser.
+pub fn open_external_url(url: str) -> bool needs { std.sys.Process, ProcessMetricsSys } {
+    let u = url.trim()
+    if !u.starts_with("https://") && !u.starts_with("http://") {
+        return false
+    }
+    if std.os.target() is .MacOs {
+        let bytes: [u8] = u
+        ProcessMetricsSys.open_url(bytes) == 0i32
+    } else {
+        let cmd = std.sys.command("xdg-open")
+        cmd.args.push(u)
+        match try std.sys.Process.run_status(cmd) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    }
+}
+
+/// Tightens a credential/token file to owner-only read/write (`0600`) on macOS.
+pub fn harden_private_file(path: str) needs { ProcessMetricsSys } {
+    if std.os.target() is .MacOs {
+        let bytes: [u8] = path
+        let _ = ProcessMetricsSys.chmod_0600(bytes)
+    }
+}
+
+/// Converts a byte count to KiB for RSS display, rounding positive sub-KiB values up to `1 KB`.
+pub fn bytes_to_rss_kb(bytes: u64) -> Option<u64> {
+    if bytes == 0u64 {
+        .None
+    } else if bytes < 1024u64 {
+        .Some(1u64)
+    } else {
+        .Some(bytes / 1024u64)
+    }
+}
+
+/// Reads resident set size (RSS) in KiB for the current process without requiring `ProcessMetricsSys`.
+/// Uses `std.perf.rss_bytes()` (Darwin `proc_pid_rusage`, Linux `/proc/self/statm`, Windows working set),
+/// falling back to `/proc/self/status` when unavailable.
+pub fn read_self_rss_kb() -> Option<u64> needs { std.sys.Fs } {
+    if std.perf.rss_bytes() is .Some(bytes) {
+        if bytes_to_rss_kb(bytes) is .Some(kb) {
+            return .Some(kb)
+        }
+    }
+    let text_opt: Option<str> = try std.sys.Fs.read_text("/proc/self/status")
     match text_opt {
         .Some(text) => parse_proc_status_rss_kb(text)
         .None => .None
+    }
+}
+
+/// Reads peak resident set size (high-water RSS) in KiB for the current process.
+pub fn read_peak_rss_kb() -> Option<u64> {
+    match std.perf.peak_rss_bytes() {
+        .Some(bytes) => bytes_to_rss_kb(bytes)
+        .None => .None
+    }
+}
+
+/// Reads resident set size (RSS) in KiB for the current process (`.None`) or `pid` (`.Some(pid)`).
+/// Uses native zero-subprocess APIs: `std.perf.rss_bytes()` for self (Darwin `proc_pid_rusage`,
+/// Linux `/proc/self/statm`, Windows working set), `proc_pid_rusage` (`RUSAGE_INFO_V4`) for child
+/// PIDs on macOS, and `/proc/<pid>/status` on Linux. Returns `.None` if unreadable.
+pub fn read_process_rss_kb(pid: Option<i32>) -> Option<u64> needs { std.sys.Fs, ProcessMetricsSys } {
+    match pid {
+        .None => read_self_rss_kb()
+        .Some(p) if p <= 0i32 => .None
+        .Some(p) => {
+            if std.os.target() is .MacOs {
+                let info = DarwinRusageInfoV4 { words: [0u64; 37] }
+                let rc = ProcessMetricsSys.proc_pid_rusage(p, DARWIN_RUSAGE_INFO_V4, mut info)
+                if rc == 0i32 {
+                    bytes_to_rss_kb(info.words[DARWIN_RI_RESIDENT_SIZE_WORD])
+                } else {
+                    .None
+                }
+            } else {
+                let text_opt: Option<str> = try std.sys.Fs.read_text("/proc/$p/status")
+                match text_opt {
+                    .Some(text) => parse_proc_status_rss_kb(text)
+                    .None => .None
+                }
+            }
+        }
     }
 }
 

@@ -29,8 +29,8 @@ body:
     id: versions
     attributes:
       label: Environment
-      description: OS, architecture, Hemogoblin version, Blood version, and C compiler (e.g. clang-20).
-      placeholder: Ubuntu 24.04 x86_64 · hemogoblin 0.1.0 · blood v0.0.28 · clang-20
+      description: OS, architecture, Hemogoblin version, Blood version, and C compiler (primary target is macOS 15+ arm64).
+      placeholder: macOS 15 arm64 (Apple Silicon) · hemogoblin 0.1.0 · blood v0.0.28 · Apple clang
     validations:
       required: true
   - type: textarea
@@ -47,6 +47,6 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Logs / stderr output
-      description: Paste any relevant stderr or `/api/status` output (redacted).
+      label: Logs / debug trace (stderr or NDJSON)
+      description: Paste any relevant stderr, `/api/status`, `/api/debug/profile`, or `--debug-log` output (redacted).
       render: text

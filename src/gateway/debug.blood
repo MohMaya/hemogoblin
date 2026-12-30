@@ -1,0 +1,574 @@
+namespace hemogoblin
+
+/// Fixed per-operation latency ring size for debug profiling histograms.
+pub const DEBUG_SAMPLE_CAP: u64 = 64u64
+
+/// Measured delta from a single `DebugSpan`.
+@derive(Copy, Eq, Show)
+pub struct DebugSample {
+    pub dur_us: u64 = 0u64
+    pub allocs: u64 = 0u64
+    pub alloc_bytes: u64 = 0u64
+    pub buf_copies: u64 = 0u64
+}
+
+/// Zero-overhead span timer capturing monotonic time, heap allocs, bytes, and buffer copies.
+/// Safe inside any function or `layer` because all counters are pure `@intrinsic` ops.
+@derive(Copy, Eq)
+pub struct DebugSpan {
+    pub enabled: bool = false
+    pub start_ns: u64 = 0u64
+    pub start_allocs: u64 = 0u64
+    pub start_bytes: u64 = 0u64
+    pub start_copies: u64 = 0u64
+}
+
+/// Begins a `DebugSpan`; when `enabled` is `false`, returns immediately without reading counters.
+pub fn DebugSpan.begin(enabled: bool) -> DebugSpan {
+    if !enabled {
+        return DebugSpan {}
+    }
+    DebugSpan {
+        enabled: true
+        start_ns: std.perf.now_ns()
+        start_allocs: std.perf.heap_allocs()
+        start_bytes: std.perf.heap_bytes()
+        start_copies: std.perf.buffer_copies()
+    }
+}
+
+/// Finishes a `DebugSpan`, returning elapsed microseconds and per-thread allocation deltas.
+pub fn DebugSpan.finish(sp: DebugSpan) -> DebugSample {
+    if !sp.enabled {
+        return DebugSample {}
+    }
+    DebugSample {
+        dur_us: std.perf.now_ns().saturating_sub(sp.start_ns) / 1000u64
+        allocs: std.perf.heap_allocs().saturating_sub(sp.start_allocs)
+        alloc_bytes: std.perf.heap_bytes().saturating_sub(sp.start_bytes)
+        buf_copies: std.perf.buffer_copies().saturating_sub(sp.start_copies)
+    }
+}
+
+/// One structured debug trace event recorded in memory, stderr, and/or NDJSON log file.
+@derive(Eq)
+pub struct DebugEvent {
+    pub seq: u64
+    pub uptime_us: u64
+    pub category: str
+    pub op: str
+    pub target: str
+    pub status: str
+    pub dur_us: u64
+    pub allocs: u64
+    pub alloc_bytes: u64
+    pub buf_copies: u64
+    pub detail: str
+}
+
+/// Clones a `DebugEvent`.
+pub fn DebugEvent.clone_val(ev: DebugEvent) -> DebugEvent {
+    DebugEvent {
+        seq: ev.seq
+        uptime_us: ev.uptime_us
+        category: ev.category.clone()
+        op: ev.op.clone()
+        target: ev.target.clone()
+        status: ev.status.clone()
+        dur_us: ev.dur_us
+        allocs: ev.allocs
+        alloc_bytes: ev.alloc_bytes
+        buf_copies: ev.buf_copies
+        detail: ev.detail.clone()
+    }
+}
+
+/// Aggregated latency, allocation, and buffer-copy stats for one named operation.
+pub struct OpProfileStats {
+    pub op: str
+    pub category: str
+    pub count: u64 = 0u64
+    pub errors: u64 = 0u64
+    pub total_us: u64 = 0u64
+    pub max_us: u64 = 0u64
+    pub last_us: u64 = 0u64
+    pub total_allocs: u64 = 0u64
+    pub total_alloc_bytes: u64 = 0u64
+    pub total_buf_copies: u64 = 0u64
+    priv samples_us: Vec<u64> = []
+    priv write_idx: u64 = 0u64
+}
+
+/// Clones `OpProfileStats`.
+pub fn OpProfileStats.clone_val(s: OpProfileStats) -> OpProfileStats {
+    OpProfileStats {
+        op: s.op.clone()
+        category: s.category.clone()
+        count: s.count
+        errors: s.errors
+        total_us: s.total_us
+        max_us: s.max_us
+        last_us: s.last_us
+        total_allocs: s.total_allocs
+        total_alloc_bytes: s.total_alloc_bytes
+        total_buf_copies: s.total_buf_copies
+        samples_us: s.samples_us.clone()
+        write_idx: s.write_idx
+    }
+}
+
+/// Records one measured sample into `OpProfileStats`.
+pub fn OpProfileStats.record_sample(mut s: OpProfileStats, sample: DebugSample, is_error: bool) {
+    s.count = s.count + 1u64
+    if is_error {
+        s.errors = s.errors + 1u64
+    }
+    s.total_us = s.total_us + sample.dur_us
+    s.last_us = sample.dur_us
+    if sample.dur_us > s.max_us {
+        s.max_us = sample.dur_us
+    }
+    s.total_allocs = s.total_allocs + sample.allocs
+    s.total_alloc_bytes = s.total_alloc_bytes + sample.alloc_bytes
+    s.total_buf_copies = s.total_buf_copies + sample.buf_copies
+    if s.samples_us.len() < DEBUG_SAMPLE_CAP {
+        s.samples_us.push(sample.dur_us)
+    } else {
+        let idx = s.write_idx % DEBUG_SAMPLE_CAP
+        s.samples_us[idx] = sample.dur_us
+        s.write_idx = (idx + 1u64) % DEBUG_SAMPLE_CAP
+    }
+}
+
+/// Mean duration in microseconds.
+pub fn OpProfileStats.avg_us(s: OpProfileStats) -> u64 {
+    if s.count == 0u64 { 0u64 } else { s.total_us / s.count }
+}
+
+/// Mean heap allocations per call.
+pub fn OpProfileStats.avg_allocs(s: OpProfileStats) -> u64 {
+    if s.count == 0u64 { 0u64 } else { s.total_allocs / s.count }
+}
+
+/// Percentile duration (`pct` in `0..=100`) over the recent sample ring.
+pub fn OpProfileStats.percentile_us(s: OpProfileStats, pct: u64) -> u64 {
+    if s.samples_us.is_empty() {
+        return 0u64
+    }
+    let sorted = s.samples_us.clone()
+    sorted.sort()
+    let clamped = if pct > 100u64 { 100u64 } else { pct }
+    let rank = ((sorted.len() - 1u64) * clamped) / 100u64
+    sorted[rank]
+}
+
+/// Median duration (p50) in microseconds.
+pub fn OpProfileStats.p50_us(s: OpProfileStats) -> u64 {
+    s.percentile_us(50u64)
+}
+
+/// 95th-percentile duration (p95) in microseconds.
+pub fn OpProfileStats.p95_us(s: OpProfileStats) -> u64 {
+    s.percentile_us(95u64)
+}
+
+/// Bounded ring buffer and per-op profiler for Hemogoblin debug mode.
+pub struct DebugRing {
+    pub enabled: bool = false
+    pub log_path: Option<str> = .None
+    pub started_ns: u64 = 0u64
+    pub capacity: u64 = 1_000u64
+    pub next_seq: u64 = 1u64
+    pub flushed_seq: u64 = 0u64
+    pub total_events: u64 = 0u64
+    priv events: Vec<DebugEvent> = []
+    priv ops: Map<str, OpProfileStats> = Map.new()
+}
+
+/// Creates a `DebugRing` with capacity coerced to at least `1`.
+pub fn DebugRing.new(enabled: bool, log_path: Option<str>, capacity: u64) -> DebugRing {
+    let cap = if capacity == 0u64 { 1u64 } else { capacity }
+    DebugRing {
+        enabled
+        log_path: log_path.clone()
+        started_ns: if enabled { std.perf.now_ns() } else { 0u64 }
+        capacity: cap
+    }
+}
+
+/// Reconfigures debug mode settings live (preserves `started_ns` if already started).
+pub fn DebugRing.configure(mut r: DebugRing, enabled: bool, log_path: Option<str>, capacity: u64) {
+    r.enabled = enabled
+    r.log_path = log_path.clone()
+    r.capacity = if capacity == 0u64 { 1u64 } else { capacity }
+    if enabled && r.started_ns == 0u64 {
+        r.started_ns = std.perf.now_ns()
+    }
+    while r.events.len() > r.capacity {
+        match try r.events.remove(0) {
+            .Ok(_) => ()
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn is_error_status(status: str) -> bool {
+    let low = std.text.ascii_lower_str(status)
+    low == "error" || low == "timeout" || low == "err" || low == "fail"
+}
+
+priv fn bump_op_stats(mut r: DebugRing, category: str, op: str, status: str, sample: DebugSample) {
+    let is_err = is_error_status(status)
+    let updated = match r.ops.get_view(op) {
+        .Some(existing) => existing.clone_val()
+        .None => OpProfileStats { op: op.clone(), category: category.clone() }
+    }
+    updated.record_sample(sample, is_err)
+    r.ops.insert(op.clone(), move updated)
+}
+
+/// Updates per-op stats without appending an event (for high-frequency `ui.draw` frames).
+pub fn DebugRing.record_metric_only(
+    mut r: DebugRing,
+    category: str,
+    op: str,
+    status: str,
+    sample: DebugSample,
+) {
+    if !r.enabled {
+        return
+    }
+    bump_op_stats(mut r, category, op, status, sample)
+}
+
+/// Records a full redacted `DebugEvent` and updates aggregated per-op stats.
+pub fn DebugRing.record(
+    mut r: DebugRing,
+    category: str,
+    op: str,
+    target: str,
+    status: str,
+    sample: DebugSample,
+    detail: str,
+) -> Option<DebugEvent> {
+    if !r.enabled {
+        return .None
+    }
+    if r.started_ns == 0u64 {
+        r.started_ns = std.perf.now_ns()
+    }
+    let seq = r.next_seq
+    r.next_seq = r.next_seq + 1u64
+    r.total_events = r.total_events + 1u64
+    let uptime_us = std.perf.now_ns().saturating_sub(r.started_ns) / 1000u64
+    let ev = DebugEvent {
+        seq
+        uptime_us
+        category: category.clone()
+        op: op.clone()
+        target: redact_preview(target)
+        status: status.clone()
+        dur_us: sample.dur_us
+        allocs: sample.allocs
+        alloc_bytes: sample.alloc_bytes
+        buf_copies: sample.buf_copies
+        detail: redact_preview(detail)
+    }
+    bump_op_stats(mut r, category, op, status, sample)
+    if r.events.len() >= r.capacity {
+        match try r.events.remove(0) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+    }
+    r.events.push(ev.clone_val())
+    .Some(ev)
+}
+
+/// Drains newly recorded events (ascending `seq`) for streaming to `stderr` / NDJSON log.
+pub fn DebugRing.drain_unflushed(mut r: DebugRing) -> Vec<DebugEvent> {
+    let out: Vec<DebugEvent> = []
+    if !r.enabled || r.events.is_empty() {
+        return out
+    }
+    let max_seq = r.flushed_seq
+    for ev in r.events {
+        if ev.seq > r.flushed_seq {
+            out.push(ev.clone_val())
+            if ev.seq > max_seq {
+                max_seq = ev.seq
+            }
+        }
+    }
+    r.flushed_seq = max_seq
+    out
+}
+
+/// Clears buffered events and aggregated op stats (preserves `enabled` and `log_path`).
+pub fn DebugRing.reset(mut r: DebugRing) {
+    r.events.clear()
+    r.ops = Map.new()
+    r.total_events = 0u64
+    r.flushed_seq = r.next_seq.saturating_sub(1u64)
+}
+
+/// Returns a cloned snapshot of buffered events ordered newest-first.
+pub fn DebugRing.snapshot_events_newest_first(r: DebugRing) -> Vec<DebugEvent> {
+    let out: Vec<DebugEvent> = Vec.with_capacity(r.events.len())
+    let i = r.events.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push(r.events[i].clone_val())
+    }
+    out
+}
+
+/// Returns aggregated per-op stats sorted descending by `total_us` (hottest first).
+pub fn DebugRing.snapshot_ops_by_total_us(r: DebugRing) -> Vec<OpProfileStats> {
+    let out: Vec<OpProfileStats> = []
+    for (_, s) in r.ops.entries() {
+        out.push(s.clone_val())
+    }
+    out.sort_by { a, b =>
+        if a.total_us > b.total_us {
+            .Less
+        } else if a.total_us < b.total_us {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+/// Point-in-time server profiling row emitted inside `/api/debug/profile`.
+pub struct DebugServerProfile {
+    pub id: str
+    pub status: str
+    pub pid: Option<i32>
+    pub rss_kb: Option<u64>
+    pub total_calls: u64
+    pub error_calls: u64
+    pub p50_us: u64
+    pub p95_us: u64
+    pub bytes_in: u64
+    pub bytes_out: u64
+    pub restarts: u64
+}
+
+/// Full structured debug snapshot powering `/api/debug/profile` and `/api/debug/events`.
+pub struct DebugSnapshot {
+    pub debug_enabled: bool
+    pub uptime_ms: u64
+    pub log_path: Option<str>
+    pub gateway_rss_kb: Option<u64>
+    pub peak_rss_kb: Option<u64>
+    pub total_server_rss_kb: u64
+    pub revision: u64
+    pub context: ContextReport
+    pub servers: Vec<DebugServerProfile>
+    pub total_events: u64
+    pub ops: Vec<OpProfileStats>
+    pub events: Vec<DebugEvent>
+}
+
+priv fn push_debug_event_json(mut buf: std.bytes.Bytes, ev: DebugEvent) {
+    buf.push_str("{\"seq\":")
+    buf.push_u64(ev.seq)
+    buf.push_str(",\"uptime_us\":")
+    buf.push_u64(ev.uptime_us)
+    buf.push_str(",\"category\":")
+    std.json.push_str(mut buf, ev.category)
+    buf.push_str(",\"op\":")
+    std.json.push_str(mut buf, ev.op)
+    buf.push_str(",\"target\":")
+    std.json.push_str(mut buf, ev.target)
+    buf.push_str(",\"status\":")
+    std.json.push_str(mut buf, ev.status)
+    buf.push_str(",\"dur_us\":")
+    buf.push_u64(ev.dur_us)
+    buf.push_str(",\"allocs\":")
+    buf.push_u64(ev.allocs)
+    buf.push_str(",\"alloc_bytes\":")
+    buf.push_u64(ev.alloc_bytes)
+    buf.push_str(",\"buf_copies\":")
+    buf.push_u64(ev.buf_copies)
+    buf.push_str(",\"detail\":")
+    std.json.push_str(mut buf, ev.detail)
+    buf.push_byte('}')
+}
+
+/// Encodes one `DebugEvent` as compact single-line JSON (suitable for NDJSON).
+pub fn encode_debug_event_json(ev: DebugEvent) -> str {
+    let buf = std.bytes.Bytes.new()
+    push_debug_event_json(mut buf, ev)
+    buf.to_str() ?? "{}"
+}
+
+/// Builds JSON payload for `GET /api/debug/profile`.
+pub fn build_debug_profile_json(snap: DebugSnapshot) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"debug_enabled\":")
+    buf.push_str(if snap.debug_enabled { "true" } else { "false" })
+    buf.push_str(",\"uptime_ms\":")
+    buf.push_u64(snap.uptime_ms)
+    buf.push_str(",\"debug_log_path\":")
+    match snap.log_path {
+        .Some(p) => std.json.push_str(mut buf, p)
+        .None => buf.push_str("null")
+    }
+    buf.push_str(",\"revision\":")
+    buf.push_u64(snap.revision)
+    buf.push_str(",\"rss\":{\"gateway_rss_kb\":")
+    buf.push_u64(snap.gateway_rss_kb ?? 0u64)
+    buf.push_str(",\"peak_rss_kb\":")
+    buf.push_u64(snap.peak_rss_kb ?? 0u64)
+    buf.push_str(",\"total_server_rss_kb\":")
+    buf.push_u64(snap.total_server_rss_kb)
+    buf.push_str("},\"catalog\":{\"active_tools\":")
+    buf.push_u64(snap.context.active_tools)
+    buf.push_str(",\"suppressed_tools\":")
+    buf.push_u64(snap.context.suppressed_tools)
+    buf.push_str(",\"active_tokens\":")
+    buf.push_u64(snap.context.total_active_tokens)
+    buf.push_str(",\"saved_tokens\":")
+    buf.push_u64(snap.context.total_saved_tokens)
+    buf.push_str("},\"total_events\":")
+    buf.push_u64(snap.total_events)
+    buf.push_str(",\"buffered_events\":")
+    buf.push_u64(snap.events.len())
+    buf.push_str(",\"ops\":[")
+    for i in 0..snap.ops.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let s = snap.ops[i]
+        buf.push_str("{\"op\":")
+        std.json.push_str(mut buf, s.op)
+        buf.push_str(",\"category\":")
+        std.json.push_str(mut buf, s.category)
+        buf.push_str(",\"count\":")
+        buf.push_u64(s.count)
+        buf.push_str(",\"errors\":")
+        buf.push_u64(s.errors)
+        buf.push_str(",\"total_us\":")
+        buf.push_u64(s.total_us)
+        buf.push_str(",\"avg_us\":")
+        buf.push_u64(s.avg_us())
+        buf.push_str(",\"p50_us\":")
+        buf.push_u64(s.p50_us())
+        buf.push_str(",\"p95_us\":")
+        buf.push_u64(s.p95_us())
+        buf.push_str(",\"max_us\":")
+        buf.push_u64(s.max_us)
+        buf.push_str(",\"last_us\":")
+        buf.push_u64(s.last_us)
+        buf.push_str(",\"total_allocs\":")
+        buf.push_u64(s.total_allocs)
+        buf.push_str(",\"avg_allocs\":")
+        buf.push_u64(s.avg_allocs())
+        buf.push_str(",\"total_alloc_bytes\":")
+        buf.push_u64(s.total_alloc_bytes)
+        buf.push_str(",\"total_buf_copies\":")
+        buf.push_u64(s.total_buf_copies)
+        buf.push_byte('}')
+    }
+    buf.push_str("],\"servers\":[")
+    for i in 0..snap.servers.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let sv = snap.servers[i]
+        buf.push_str("{\"id\":")
+        std.json.push_str(mut buf, sv.id)
+        buf.push_str(",\"status\":")
+        std.json.push_str(mut buf, sv.status)
+        buf.push_str(",\"pid\":")
+        match sv.pid {
+            .Some(pid) => buf.push_i64(pid.to_i64())
+            .None => buf.push_str("null")
+        }
+        buf.push_str(",\"rss_kb\":")
+        buf.push_u64(sv.rss_kb ?? 0u64)
+        buf.push_str(",\"total_calls\":")
+        buf.push_u64(sv.total_calls)
+        buf.push_str(",\"error_calls\":")
+        buf.push_u64(sv.error_calls)
+        buf.push_str(",\"p50_us\":")
+        buf.push_u64(sv.p50_us)
+        buf.push_str(",\"p95_us\":")
+        buf.push_u64(sv.p95_us)
+        buf.push_str(",\"bytes_in\":")
+        buf.push_u64(sv.bytes_in)
+        buf.push_str(",\"bytes_out\":")
+        buf.push_u64(sv.bytes_out)
+        buf.push_str(",\"restarts\":")
+        buf.push_u64(sv.restarts)
+        buf.push_byte('}')
+    }
+    buf.push_str("]}")
+    buf.to_str() ?? "{}"
+}
+
+/// Builds JSON payload for `GET /api/debug/events`.
+pub fn build_debug_events_json(snap: DebugSnapshot) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"debug_enabled\":")
+    buf.push_str(if snap.debug_enabled { "true" } else { "false" })
+    buf.push_str(",\"total_events\":")
+    buf.push_u64(snap.total_events)
+    buf.push_str(",\"count\":")
+    buf.push_u64(snap.events.len())
+    buf.push_str(",\"events\":[")
+    for i in 0..snap.events.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        push_debug_event_json(mut buf, snap.events[i])
+    }
+    buf.push_str("]}")
+    buf.to_str() ?? "{}"
+}
+
+/// Appends NDJSON lines to `path`, creating parent directories when needed.
+pub fn append_debug_lines_to_file(path: str, lines: [str]) needs { std.sys.Fs } {
+    if lines.is_empty() {
+        return
+    }
+    let payload = std.bytes.Bytes.new()
+    for line in lines {
+        payload.push_str(line)
+        payload.push_byte('\n')
+    }
+    let write_res = try {
+        if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, payload.view_of())?
+    }
+    match write_res {
+        .Ok(()) => ()
+        .Err(_) => ()
+    }
+}
+
+/// Emits debug events to `stderr` (`[hemo:debug] <json>`) and/or appends raw NDJSON to `log_path`.
+/// Never writes to `stdout`, keeping `hemogoblin stdio` framing strictly clean.
+pub fn emit_debug_events(
+    events: [DebugEvent],
+    log_path: Option<str>,
+    to_stderr: bool,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if events.is_empty() {
+        return
+    }
+    let lines: Vec<str> = Vec.with_capacity(events.len())
+    for ev in events {
+        let json = encode_debug_event_json(ev)
+        if to_stderr {
+            std.sys.Stdio.eprintln("[hemo:debug] $json")
+        }
+        if log_path.is_some() {
+            lines.push(json)
+        }
+    }
+    if log_path is .Some(p) && !lines.is_empty() {
+        append_debug_lines_to_file(p, lines.view_of())
+    }
+}

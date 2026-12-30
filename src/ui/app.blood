@@ -4,12 +4,15 @@ namespace hemogoblin
 pub fn flush_ui_actions(
     mut s: UiState,
     eng: GatewayEngine,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
     if !s.pending_actions.is_empty() {
+        let dbg_on = s.snapshot.debug_enabled || eng.is_debug_enabled()
+        let sp = DebugSpan.begin(dbg_on)
         let actions: Vec<UiAction> = []
         for a in s.pending_actions {
             actions.push(a.clone())
         }
+        let act_count = actions.len()
         s.pending_actions.clear()
         for act in actions {
             match act.clone() {
@@ -19,6 +22,18 @@ pub fn flush_ui_actions(
                 .AddServer { server } => {
                     match try eng.add_server(move server) {
                         .Ok(()) => ()
+                        .Err(e) => s.toast = .Some(ToastNote { message: e.message, is_error: true })
+                    }
+                }
+                .AuthenticateServer { id } => eng.start_oauth_login(id)
+                .ReopenAuthUrl { url } => {
+                    let _ = open_external_url(url)
+                }
+                .CancelAuth { id } => eng.cancel_oauth_login(id)
+                .DisconnectAuth { id } => eng.disconnect_oauth(id)
+                .AddServerAccount { base_server_id, account_label, prefix } => {
+                    match try eng.add_server_account(base_server_id, account_label, prefix) {
+                        .Ok(new_id) => s.selected_server_id = .Some(new_id)
                         .Err(e) => s.toast = .Some(ToastNote { message: e.message, is_error: true })
                     }
                 }
@@ -59,11 +74,21 @@ pub fn flush_ui_actions(
             }
         }
         s.snapshot = eng.snapshot()
+        if dbg_on {
+            eng.record_debug("ui", "ui.flush_actions", "batch", "ok", sp.finish(), "count=$act_count")
+            eng.flush_debug_sink()
+        }
         return
     }
     let cur_rev = std.sync.Shared.with_mutex(eng.state) { mut st => st.revision }
     if cur_rev != s.snapshot.revision {
+        let dbg_on = s.snapshot.debug_enabled || eng.is_debug_enabled()
+        let sp = DebugSpan.begin(dbg_on)
         s.snapshot = eng.snapshot()
+        if dbg_on {
+            eng.record_debug("ui", "ui.flush_actions", "rev=$cur_rev", "ok", sp.finish(), "snapshot_sync")
+            eng.flush_debug_sink()
+        }
     }
 }
 
@@ -72,7 +97,7 @@ pub fn flush_ui_actions(
 pub fn run_desktop_ui(
     eng: GatewayEngine,
     config_path: Option<str>,
-) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys } {
+) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
     let initial_snap = eng.snapshot()
     let imports = discover_client_configs()
     let ui_state = UiState.new(move initial_snap, move imports)
@@ -108,6 +133,8 @@ pub fn run_desktop_ui(
     let runner = ui.app.Runner.open<ui.app.Main, UiMsg>()
     defer runner.close()
 
+    let icon_applied = false
+    let rss_ticks: u64 = 0u64
     while runner.next(
         mut ui_state,
         { _st, mut sh =>
@@ -119,12 +146,41 @@ pub fn run_desktop_ui(
             )
             sh.every("sync", std.time.millis(250), .Noop)
         },
-        { _, st, mut v => draw_app(st, mut v) },
+        { _, st, mut v =>
+            let dbg_on = st.snapshot.debug_enabled
+            let sp = DebugSpan.begin(dbg_on)
+            draw_app(st, mut v)
+            if dbg_on {
+                let smp = sp.finish()
+                eng.record_debug_metric("ui", "ui.draw", "ok", smp)
+                if smp.dur_us >= 2_000u64 {
+                    eng.record_debug("ui", "ui.draw.slow", st.pane.label(), "ok", smp, "frame>=2ms")
+                }
+            }
+        },
         { mut st, move msg, mut cmds =>
+            let dbg_on = st.snapshot.debug_enabled
+            let is_noop = msg is .Noop
+            let msg_lbl = if dbg_on && !is_noop { msg.label() } else { "" }
+            let sp = DebugSpan.begin(dbg_on && !is_noop)
             ui_update(mut st, move msg, mut cmds)
+            if dbg_on && !is_noop {
+                eng.record_debug("ui", "ui.update", msg_lbl, "ok", sp.finish(), "pane=${st.pane.label()}")
+            }
         }
     ) {
+        if !icon_applied {
+            apply_macos_app_icon()
+            icon_applied = true
+        }
         flush_ui_actions(mut ui_state, eng)
+        rss_ticks = rss_ticks + 1u64
+        if rss_ticks % 8u64 == 0u64 {
+            ui_state.snapshot = eng.snapshot()
+            if ui_state.snapshot.debug_enabled {
+                eng.flush_debug_sink()
+            }
+        }
     }
 
     eng.request_stop()

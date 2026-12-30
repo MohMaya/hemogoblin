@@ -1,0 +1,116 @@
+namespace hemogoblin
+
+pub fn bench_glob_match(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let pat = "fs__read_*_file"
+    let t1 = "fs__read_text_file"
+    let t2 = "context7__query_docs"
+    while b.step() {
+        if glob_match(pat, t1) { acc = acc.wrapping_add(1u64) }
+        if glob_match(pat, t2) { acc = acc.wrapping_add(2u64) }
+    }
+    acc
+}
+
+pub fn bench_route_table_build(mut b: std.perf.Bencher) -> u64 {
+    let cfg = GatewayConfig {}
+    cfg.servers.push(ServerConfig {
+        id: "fs"
+        name: "Filesystem"
+        transport: .Stdio { command: "npx" }
+        filters: FilterConfig { deny_tools: ["write_*", "delete_*", "append_*"] }
+    })
+    let inv = ServerInventory.new()
+    let schema_json = r#"{"type":"object","properties":{"path":{"type":"string"}}}"#
+    for i in 0..16u64 {
+        let sc = match try mcp.Schema.parse(schema_json) {
+            .Ok(s) => s
+            .Err(_) => mcp.Schema.empty_object()
+        }
+        let name = if i % 4u64 == 0u64 { "write_$i" } else { "read_$i" }
+        inv.tools.push(mcp.Tool.new(name, "Tool $i", move sc))
+    }
+    let invs: Map<str, ServerInventory> = Map.new()
+    invs.insert("fs", inv)
+
+    let acc: u64 = 0u64
+    while b.step() {
+        match try build_route_table(cfg, invs) {
+            .Ok(built) => acc = acc.wrapping_add(built.routes.context.active_tools)
+            .Err(_) => ()
+        }
+    }
+    acc
+}
+
+pub fn bench_redact_preview(mut b: std.perf.Bencher) -> u64 {
+    let sample = r#"{"headers":{"Authorization":"Bearer sk-live-secret1234567890"},"payload":"hello world"}"#
+    let acc: u64 = 0u64
+    while b.step() {
+        let out = redact_preview(sample)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_strip_jsonc(mut b: std.perf.Bencher) -> u64 {
+    let raw = r#"{
+  // OpenCode config with comments and trailing commas
+  "mcp": {
+    "docs": {
+      "type": "remote",
+      "url": "https://mcp.context7.com/mcp", // keep URL intact
+    },
+  },
+}"#
+    let acc: u64 = 0u64
+    while b.step() {
+        let out = strip_jsonc(raw)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_ui_draw_overview(mut b: std.perf.Bencher) -> u64 {
+    let cfg = GatewayConfig {}
+    cfg.servers.push(ServerConfig {
+        id: "fs"
+        name: "Filesystem"
+        transport: .Stdio { command: "npx" }
+    })
+    let statuses: Map<str, ServerStatus> = Map.new()
+    statuses.insert("fs", .Connected)
+    let metrics: Map<str, ServerMetrics> = Map.new()
+    let m1 = ServerMetrics.new()
+    m1.pid = .Some(1234i32)
+    m1.rss_kb = .Some(48_200u64)
+    metrics.insert("fs", move m1)
+    let snap = GatewaySnapshot {
+        config: cfg
+        config_path: .Some("hemogoblin.toml")
+        statuses
+        metrics
+        routes: RouteTable {}
+        traffic: []
+        stderr_tails: Map.new()
+        protocol_versions: Map.new()
+        gateway_rss_kb: .Some(6_400u64)
+        peak_rss_kb: .Some(6_800u64)
+        total_server_rss_kb: 48_200u64
+        debug_enabled: false
+        revision: 1u64
+        last_reload_error: .None
+        listening: true
+        bound_port: 7420u16
+        started_at_ms: 0u64
+    }
+    let s = UiState.new(move snap, [])
+    let w = ui.Scene.open<UiMsg>(512, 1120.0, 720.0)
+    let sh = ui.FakeShell {}
+    let acc: u64 = 0u64
+    while b.step() {
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+        acc = acc.wrapping_add(w.slab.v.decl.len())
+    }
+    acc
+}

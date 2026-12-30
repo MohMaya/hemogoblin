@@ -1,5 +1,155 @@
 namespace hemogoblin
 
+priv fn draw_hemogoblin_logo(mut v: ui.View<UiMsg>, key: str, size_pt: f32) {
+    let tile_st = v.style(
+        ui.Style.plain()
+            .with_bg(ui.Color.from_rgb(0x080808u32, 1.0))
+            .with_border(1.0, ui.Color.from_rgb(0xffffffu32, 0.14))
+            .with_radius(size_pt * (7.0 / 28.0))
+            .with_corners(.Rounded)
+    )
+    let s = size_pt / 64.0
+    v.canvas_static_styled(key, ui.Size { w: size_pt, h: size_pt }, tile_st) { mut c =>
+        let coral = ui.Color.from_rgb(0xe5615bu32, 1.0)
+        let dark_crimson = ui.Color.from_rgb(0x451b1au32, 1.0)
+        let horn_stroke = ui.canvas.StrokeStyle {
+            width: 2.5 * s
+            ink: coral
+            caps: ui.CAP_ROUND
+        }
+        let drop_stroke = ui.canvas.StrokeStyle {
+            width: 2.6 * s
+            ink: coral
+            caps: ui.CAP_ROUND
+        }
+
+        // Inner dark crimson drop fill (16-triangle fan around (32, 38))
+        let fc = ui.canvas.Pt.new(32.0 * s, 38.0 * s)
+        let inner_pts: [ui.canvas.Pt; 16] = [
+            ui.canvas.Pt.new(32.0 * s, 16.4 * s),
+            ui.canvas.Pt.new(37.4 * s, 25.7 * s),
+            ui.canvas.Pt.new(42.74 * s, 35.0 * s),
+            ui.canvas.Pt.new(44.4 * s, 41.2 * s),
+            ui.canvas.Pt.new(43.45 * s, 45.95 * s),
+            ui.canvas.Pt.new(40.77 * s, 49.97 * s),
+            ui.canvas.Pt.new(36.75 * s, 52.65 * s),
+            ui.canvas.Pt.new(32.0 * s, 53.6 * s),
+            ui.canvas.Pt.new(27.25 * s, 52.65 * s),
+            ui.canvas.Pt.new(23.23 * s, 49.97 * s),
+            ui.canvas.Pt.new(20.55 * s, 45.95 * s),
+            ui.canvas.Pt.new(19.6 * s, 41.2 * s),
+            ui.canvas.Pt.new(20.0 * s, 38.0 * s),
+            ui.canvas.Pt.new(21.26 * s, 35.0 * s),
+            ui.canvas.Pt.new(24.0 * s, 30.2 * s),
+            ui.canvas.Pt.new(28.0 * s, 23.3 * s),
+        ]
+        let pi: u64 = 0u64
+        while pi < 16u64 {
+            let next_i = if pi + 1u64 < 16u64 { pi + 1u64 } else { 0u64 }
+            c.tri_solid(fc, inner_pts[pi], inner_pts[next_i], dark_crimson, 0u32)
+            pi = pi + 1u64
+        }
+
+        // Inner left coral rim highlight crescent (8-quad strip = 16 tris)
+        let rim_out: [ui.canvas.Pt; 9] = [
+            ui.canvas.Pt.new(32.0 * s, 16.4 * s),
+            ui.canvas.Pt.new(26.6 * s, 25.7 * s),
+            ui.canvas.Pt.new(21.26 * s, 35.0 * s),
+            ui.canvas.Pt.new(20.02 * s, 38.0 * s),
+            ui.canvas.Pt.new(19.6 * s, 41.2 * s),
+            ui.canvas.Pt.new(19.95 * s, 44.3 * s),
+            ui.canvas.Pt.new(20.95 * s, 46.9 * s),
+            ui.canvas.Pt.new(22.45 * s, 49.2 * s),
+            ui.canvas.Pt.new(24.4 * s, 51.0 * s),
+        ]
+        let rim_in: [ui.canvas.Pt; 9] = [
+            ui.canvas.Pt.new(32.0 * s, 20.2 * s),
+            ui.canvas.Pt.new(27.5 * s, 28.0 * s),
+            ui.canvas.Pt.new(23.05 * s, 35.85 * s),
+            ui.canvas.Pt.new(21.95 * s, 38.4 * s),
+            ui.canvas.Pt.new(21.6 * s, 41.2 * s),
+            ui.canvas.Pt.new(21.85 * s, 43.9 * s),
+            ui.canvas.Pt.new(22.55 * s, 46.4 * s),
+            ui.canvas.Pt.new(23.45 * s, 48.7 * s),
+            ui.canvas.Pt.new(24.4 * s, 51.0 * s),
+        ]
+        let ri: u64 = 0u64
+        while ri < 8u64 {
+            c.tri_solid(rim_out[ri], rim_out[ri + 1u64], rim_in[ri + 1u64], coral, 0u32)
+            c.tri_solid(rim_out[ri], rim_in[ri + 1u64], rim_in[ri], coral, 0u32)
+            ri = ri + 1u64
+        }
+
+        // Inner bottom-right specular glint crescent (4-quad strip = 8 tris)
+        let gl_out: [ui.canvas.Pt; 5] = [
+            ui.canvas.Pt.new(40.1 * s, 38.2 * s),
+            ui.canvas.Pt.new(40.35 * s, 42.1 * s),
+            ui.canvas.Pt.new(39.05 * s, 45.6 * s),
+            ui.canvas.Pt.new(36.3 * s, 48.1 * s),
+            ui.canvas.Pt.new(32.4 * s, 49.4 * s),
+        ]
+        let gl_in: [ui.canvas.Pt; 5] = [
+            ui.canvas.Pt.new(40.1 * s, 38.2 * s),
+            ui.canvas.Pt.new(38.9 * s, 41.6 * s),
+            ui.canvas.Pt.new(37.45 * s, 44.8 * s),
+            ui.canvas.Pt.new(35.2 * s, 47.4 * s),
+            ui.canvas.Pt.new(32.4 * s, 49.4 * s),
+        ]
+        let gi: u64 = 0u64
+        while gi < 4u64 {
+            c.tri_solid(gl_out[gi], gl_out[gi + 1u64], gl_in[gi + 1u64], coral, 0u32)
+            c.tri_solid(gl_out[gi], gl_in[gi + 1u64], gl_in[gi], coral, 0u32)
+            gi = gi + 1u64
+        }
+
+        // Left goblin horn
+        c.line(ui.canvas.Pt.new(23.8 * s, 20.6 * s), ui.canvas.Pt.new(18.0 * s, 16.5 * s), horn_stroke)
+        c.line(ui.canvas.Pt.new(18.0 * s, 16.5 * s), ui.canvas.Pt.new(15.5 * s, 8.2 * s), horn_stroke)
+        c.line(ui.canvas.Pt.new(15.5 * s, 8.2 * s), ui.canvas.Pt.new(12.6 * s, 16.4 * s), horn_stroke)
+        c.line(ui.canvas.Pt.new(12.6 * s, 16.4 * s), ui.canvas.Pt.new(14.8 * s, 23.5 * s), horn_stroke)
+        c.line(ui.canvas.Pt.new(14.8 * s, 23.5 * s), ui.canvas.Pt.new(19.0 * s, 28.8 * s), horn_stroke)
+
+        // Right goblin horn
+        c.line(ui.canvas.Pt.new(40.2 * s, 20.6 * s), ui.canvas.Pt.new(46.0 * s, 16.5 * s), horn_stroke)
+        c.line(ui.canvas.Pt.new(46.0 * s, 16.5 * s), ui.canvas.Pt.new(48.5 * s, 8.2 * s), horn_stroke)
+        c.line(ui.canvas.Pt.new(48.5 * s, 8.2 * s), ui.canvas.Pt.new(51.4 * s, 16.4 * s), horn_stroke)
+        c.line(ui.canvas.Pt.new(51.4 * s, 16.4 * s), ui.canvas.Pt.new(49.2 * s, 23.5 * s), horn_stroke)
+        c.line(ui.canvas.Pt.new(49.2 * s, 23.5 * s), ui.canvas.Pt.new(45.0 * s, 28.8 * s), horn_stroke)
+
+        // Outer blood-drop outline
+        c.line(ui.canvas.Pt.new(32.0 * s, 6.8 * s), ui.canvas.Pt.new(47.07 * s, 32.30 * s), drop_stroke)
+        c.cubic_bezier(
+            ui.canvas.Pt.new(47.07 * s, 32.30 * s),
+            ui.canvas.Pt.new(48.65 * s, 34.97 * s),
+            ui.canvas.Pt.new(49.5 * s, 38.01 * s),
+            ui.canvas.Pt.new(49.5 * s, 41.2 * s),
+            drop_stroke
+        )
+        c.cubic_bezier(
+            ui.canvas.Pt.new(49.5 * s, 41.2 * s),
+            ui.canvas.Pt.new(49.5 * s, 50.865 * s),
+            ui.canvas.Pt.new(41.665 * s, 58.7 * s),
+            ui.canvas.Pt.new(32.0 * s, 58.7 * s),
+            drop_stroke
+        )
+        c.cubic_bezier(
+            ui.canvas.Pt.new(32.0 * s, 58.7 * s),
+            ui.canvas.Pt.new(22.335 * s, 58.7 * s),
+            ui.canvas.Pt.new(14.5 * s, 50.865 * s),
+            ui.canvas.Pt.new(14.5 * s, 41.2 * s),
+            drop_stroke
+        )
+        c.cubic_bezier(
+            ui.canvas.Pt.new(14.5 * s, 41.2 * s),
+            ui.canvas.Pt.new(14.5 * s, 38.01 * s),
+            ui.canvas.Pt.new(15.35 * s, 34.97 * s),
+            ui.canvas.Pt.new(16.93 * s, 32.30 * s),
+            drop_stroke
+        )
+        c.line(ui.canvas.Pt.new(16.93 * s, 32.30 * s), ui.canvas.Pt.new(32.0 * s, 6.8 * s), drop_stroke)
+    }
+}
+
 priv fn sidebar_item(
     mut v: ui.View<UiMsg>,
     key: str,
@@ -37,10 +187,11 @@ priv fn sidebar_item(
 
 /// Renders the deep-background `216 pt` Hex/OpenCode navigation sidebar.
 pub fn draw_sidebar(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
+    let side_pad_top: f32 = if std.os.target() is .MacOs { 30.0 } else { 10.0 }
     let side_st = v.style(
         ui.Style.plain()
             .with_bg(p.bg_deep)
-            .with_pad(ui.Insets.xy(8.0, 10.0))
+            .with_pad(ui.Insets { top: side_pad_top, right: 8.0, bottom: 10.0, left: 8.0 })
     )
     let brand_st = v.style(ui.Style.plain().with_font(ui.Font.sized(14.0, ui.FACE_SEMIBOLD)).with_color(p.text_base))
     let tagline_st = v.style(ui.Style.plain().with_font(font_meta()).with_color(p.text_faint))
@@ -94,8 +245,8 @@ pub fn draw_sidebar(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
 
     v.col("sidebar", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill, gap: 10.0, style: side_st }) { mut v =>
         // Brand header
-        v.row("brand", ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
-            hemo_status_dot(mut v, "logo_dot", p.accent, 10.0)
+        v.row("brand", ui.Box { w: .Fill, align: .Center, gap: 9.0, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
+            draw_hemogoblin_logo(mut v, "brand_logo", 28.0)
             v.col("brand_text", ui.Box { gap: 1.0 }) { mut v =>
                 v.text("name", "Hemogoblin", brand_st)
                 v.text("tag", "MCP Gateway", tagline_st)

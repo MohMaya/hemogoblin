@@ -39,6 +39,14 @@ test "TrafficRing redacts bearer tokens and bounds huge previews" {
     let redacted = redact_preview("{\"auth\":\"Bearer sk-live-secret12345\",\"ok\":true}")
     assert !redacted.contains("sk-live-secret12345")
     assert redacted.contains("Bearer ••••••••")
+
+    let mixed = redact_preview("first bEaReR tok-one, second bearer tok-two}")
+    assert !mixed.contains("tok-one")
+    assert !mixed.contains("tok-two")
+    assert mixed == "first Bearer ••••••••, second Bearer ••••••••}"
+
+    let clean = "{\"status\":\"ok\",\"value\":42}"
+    assert redact_preview(clean) == clean
 }
 
 test "ServerMetrics computes p50 and p95 latency" {
@@ -61,9 +69,15 @@ test "parse_proc_status_rss_kb extracts VmRSS KiB" {
     assert parse_proc_status_rss_kb("Name:\tother\n") == .None
 }
 
-test "read_process_rss_kb returns non-zero RSS for self on Linux" {
-    provide { std.sys.SystemFs } {
+test "read_process_rss_kb returns non-zero RSS for self and current pid" {
+    assert bytes_to_rss_kb(0u64) == .None
+    assert bytes_to_rss_kb(512u64) == .Some(1u64)
+    assert bytes_to_rss_kb(4_194_304u64) == .Some(4096u64)
+    provide { std.sys.SystemFs, ProcessMetricsSys } {
         let assert .Some(kb) = read_process_rss_kb(.None)
         assert kb > 0u64
+        let assert .Some(pid_kb) = read_process_rss_kb(.Some(std.os.current_pid().to_i32()))
+        assert pid_kb > 0u64
+        assert read_process_rss_kb(.Some(-1i32)) == .None
     }
 }

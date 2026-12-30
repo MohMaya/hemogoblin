@@ -211,7 +211,7 @@ pub fn hemo_section_label<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: Hex
 pub fn status_color(st: ServerStatus, p: HexPalette) -> ui.Color {
     match st {
         .Connected => p.ok
-        .Starting => p.warn
+        .Starting | .Authorizing | .NeedsAuth { .. } => p.warn
         .Error { .. } => p.danger
         .Stopped => p.text_faint
     }

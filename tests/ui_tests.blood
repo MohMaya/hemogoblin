@@ -100,7 +100,9 @@ priv fn sample_ui_state() -> UiState {
         stderr_tails
         protocol_versions: Map.new()
         gateway_rss_kb: .Some(3_890u64)
+        peak_rss_kb: .Some(4_200u64)
         total_server_rss_kb: 48_200u64
+        debug_enabled: false
         revision: 1u64
         last_reload_error: .None
         listening: true
@@ -192,4 +194,72 @@ test "UI interactions drive pane navigation, tool context savings, two-step dele
     let cmds5 = ui.Cmds.new<UiMsg>()
     let _ = ui_on(mut s, .SetTheme { theme: .Light }, move cmds5)
     assert s.theme == .Light
+}
+
+test "Connectors auth states, multi-account Linear, and Add Account modal render in Dark and Light" {
+    let themes: [ThemeMode; 2] = [.Dark, .Light]
+    for theme in themes {
+        let s = sample_ui_state()
+        s.theme = theme
+        s.pane = .Servers
+        s.snapshot.config.servers.push(ServerConfig {
+            id: "datadog"
+            name: "datadog"
+            transport: .Http { url: "https://mcp.datadoghq.com/v1/mcp" }
+        })
+        s.snapshot.config.servers.push(ServerConfig {
+            id: "linear"
+            name: "Linear"
+            account: .Some("personal")
+            transport: .Http { url: "https://mcp.linear.app/mcp" }
+        })
+        s.snapshot.config.servers.push(ServerConfig {
+            id: "linear_work"
+            name: "Linear (work)"
+            account: .Some("work")
+            transport: .Http { url: "https://mcp.linear.app/mcp" }
+        })
+        s.snapshot.statuses.insert("datadog", .NeedsAuth { message: "Sign in required (HTTP 401)" })
+        s.snapshot.auth.insert("datadog", ServerAuthInfo {
+            kind: .OAuth
+            status: .NeedsAuth { reason: "Sign in required (HTTP 401)" }
+        })
+        s.snapshot.statuses.insert("linear", .Connected)
+        s.snapshot.auth.insert("linear", ServerAuthInfo {
+            kind: .OAuth
+            status: .Authenticated
+            account_label: .Some("personal")
+            scope: .Some("read write")
+            has_refresh_token: true
+            issuer: .Some("https://mcp.linear.app")
+        })
+        s.snapshot.statuses.insert("linear_work", .Authorizing)
+        s.snapshot.auth.insert("linear_work", ServerAuthInfo {
+            kind: .OAuth
+            status: .Authorizing { auth_url: "https://mcp.linear.app/authorize?state=1" }
+            account_label: .Some("work")
+        })
+
+        // Inspect datadog (NeedsAuth banner)
+        s.selected_server_id = .Some("datadog")
+        let w1 = ui.Scene.open<UiMsg>(512, 1120.0, 720.0)
+        let sh1 = ui.FakeShell {}
+        let _ = w1.step_with(s, mut sh1, ui.OutlineText {}, draw_app)
+        assert w1.slab.v.decl.len() > 10u64
+
+        // Inspect linear (Authenticated OAuth + multi-account list)
+        s.selected_server_id = .Some("linear")
+        let w2 = ui.Scene.open<UiMsg>(512, 1120.0, 720.0)
+        let sh2 = ui.FakeShell {}
+        let _ = w2.step_with(s, mut sh2, ui.OutlineText {}, draw_app)
+        assert w2.slab.v.decl.len() > 10u64
+
+        // Inspect Add Account modal
+        s.add_account_base_id = .Some("linear")
+        s.draft_account_label = "work"
+        let w3 = ui.Scene.open<UiMsg>(512, 1120.0, 720.0)
+        let sh3 = ui.FakeShell {}
+        let _ = w3.step_with(s, mut sh3, ui.OutlineText {}, draw_app)
+        assert w3.slab.v.decl.len() > 10u64
+    }
 }

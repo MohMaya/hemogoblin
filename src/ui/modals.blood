@@ -121,6 +121,79 @@ pub fn draw_add_server_modal(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
     }
 }
 
+/// Renders the Add Another Account modal dialog for multi-account HTTP connectors.
+pub fn draw_add_account_modal(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
+    let .Some(base_id) = s.add_account_base_id else { return }
+    let base_name = base_id.clone()
+    let base_url = ""
+    let existing_ids: Vec<str> = []
+    for srv in s.snapshot.config.servers {
+        existing_ids.push(srv.id.clone())
+        if srv.id == base_id {
+            base_name = srv.name.clone()
+            if srv.transport is .Http { url, .. } {
+                base_url = url.clone()
+            }
+        }
+    }
+    let preview_label = if s.draft_account_label.trim().is_empty() {
+        "work"
+    } else {
+        s.draft_account_label.trim().clone()
+    }
+    let preview_id = make_account_server_id(base_id, preview_label, existing_ids.view_of())
+    let preview_pref = if s.draft_account_prefix.trim().is_empty() {
+        preview_id.clone()
+    } else {
+        s.draft_account_prefix.trim().clone()
+    }
+
+    let base_bg = ui.Style.plain().with_bg(ui.Color.from_rgb(0x000000u32, 0.45))
+    let backdrop_st = v.style(ui.Style { overlay: true, blocks_input: true, ..base_bg })
+    let panel_st = v.style(
+        ui.Style.plain()
+            .with_bg(p.surface_card)
+            .with_border(1.0, p.border_base)
+            .with_radius(R_XL)
+            .with_corners(.Rounded)
+            .with_pad_all(20.0)
+    )
+    let title_st = v.style(ui.Style.plain().with_font(font_pane_title()).with_color(p.text_base))
+    let lbl_st = v.style(ui.Style.plain().with_font(font_meta_medium()).with_color(p.text_muted))
+    let desc_st = v.style(ui.Style.plain().with_font(font_desc()).with_color(p.text_muted))
+    let mono_st = v.style(ui.Style.plain().with_font(font_mono()).with_color(p.text_muted))
+    let err_st = v.style(ui.Style.plain().with_font(font_desc()).with_color(p.danger))
+    let f_st = hemo_field_style(mut v, p)
+
+    v.stack("acc_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("acc_modal", ui.Box { w: .Fixed(480.0), h: .Hug, gap: 12.0, style: panel_st }) { mut v =>
+            v.col("acc_hdr", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                v.text("t", "Add Another Account", title_st)
+                v.text("sub", "Connect another account for $base_name", desc_st)
+                if !base_url.is_empty() {
+                    v.text("url", base_url, mono_st)
+                }
+            }
+            v.col("f_acc_lbl", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("l", "Account label", lbl_st)
+                v.field("acc_lbl_in", "e.g. work, personal", s.draft_account_label, ui.FieldSpec { style: f_st, h: .Fixed(34.0) }) { move t => .SetAccountLabel { text: t } }
+            }
+            v.col("f_acc_pref", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("l", "Namespace prefix (optional)", lbl_st)
+                v.field("acc_pref_in", "Defaults to $preview_id", s.draft_account_prefix, ui.FieldSpec { style: f_st, h: .Fixed(34.0) }) { move t => .SetAccountPrefix { text: t } }
+            }
+            v.text("acc_preview", "Server ID: $preview_id  ·  Tools: ${preview_pref}${s.snapshot.config.gateway.separator}*", mono_st)
+            if s.draft_account_error is .Some(err) {
+                v.text("acc_err", err, err_st)
+            }
+            v.row("acc_btns", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+                ui.kit.button(mut v, "acc_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, p.theme, .CloseOverlays)
+                ui.kit.button(mut v, "acc_submit", "Add & Authenticate", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, p.theme, .SubmitAddAccount)
+            }
+        }
+    }
+}
+
 /// Top-level draw function composing the sidebar, raised content panel, toast, and modals.
 pub fn draw_app(s: UiState, mut v: ui.View<UiMsg>) {
     let p = hex_palette(s.theme)
@@ -161,6 +234,8 @@ pub fn draw_app(s: UiState, mut v: ui.View<UiMsg>) {
             draw_quick_find_modal(mut v, s, p)
         } else if s.add_server_open {
             draw_add_server_modal(mut v, s, p)
+        } else if s.add_account_base_id.is_some() {
+            draw_add_account_modal(mut v, s, p)
         }
     }
 }

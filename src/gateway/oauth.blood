@@ -1,0 +1,965 @@
+namespace hemogoblin
+
+/// Error returned by MCP OAuth 2.1 discovery, registration, callback, or token exchange.
+/// Never includes secret tokens, refresh tokens, or client secrets.
+@derive(Eq, Show)
+pub struct OAuthError {
+    pub message: str
+}
+
+/// Authentication mechanism configured or detected for an upstream server.
+@derive(Copy, Eq, Show)
+pub enum AuthKind {
+    None
+    HeaderKey
+    BearerEnv
+    OAuth
+}
+
+/// Human-readable label for `AuthKind`.
+pub fn AuthKind.label(k: AuthKind) -> str {
+    match k {
+        .None => "None"
+        .HeaderKey => "API Key Header"
+        .BearerEnv => "Bearer Env"
+        .OAuth => "OAuth 2.1"
+    }
+}
+
+/// Live authentication status displayed in the Connectors/Servers UI and CLI.
+@derive(Eq, Show)
+pub enum AuthStatus {
+    NotRequired
+    Configured { detail: str }
+    NeedsAuth { reason: str }
+    Authorizing { auth_url: str }
+    Authenticated
+    Expired { reason: str }
+}
+
+/// Short display label for `AuthStatus`.
+pub fn AuthStatus.label(s: AuthStatus) -> str {
+    match s {
+        .NotRequired => "No auth required"
+        .Configured { .. } => "Authenticated"
+        .NeedsAuth { .. } => "Needs auth"
+        .Authorizing { .. } => "Authorizing…"
+        .Authenticated => "Authenticated"
+        .Expired { .. } => "Expired"
+    }
+}
+
+/// Complete non-secret authentication state snapshot for one server.
+@derive(Eq, Show)
+pub struct ServerAuthInfo {
+    pub kind: AuthKind = .None
+    pub status: AuthStatus = .NotRequired
+    pub account_label: Option<str> = .None
+    pub scope: Option<str> = .None
+    pub expires_at_secs: Option<i64> = .None
+    pub has_refresh_token: bool = false
+    pub issuer: Option<str> = .None
+    pub www_authenticate: Option<str> = .None
+    pub last_error: Option<str> = .None
+}
+
+/// Persisted OAuth 2.1 token and client registration record stored in `oauth-tokens.json` (`0600`).
+pub struct StoredOAuthRecord {
+    pub access_token: str
+    pub token_type: str = "Bearer"
+    pub refresh_token: Option<str> = .None
+    pub expires_at_secs: Option<i64> = .None
+    pub scope: Option<str> = .None
+    pub issuer: str
+    pub resource: str
+    pub token_endpoint: str
+    pub client_id: str
+    pub client_secret: Option<str> = .None
+    pub auth_method: str = "none"
+    pub endpoint_url: str
+}
+
+/// Clones a `StoredOAuthRecord`.
+pub fn StoredOAuthRecord.clone_val(r: StoredOAuthRecord) -> StoredOAuthRecord {
+    StoredOAuthRecord {
+        access_token: r.access_token.clone()
+        token_type: r.token_type.clone()
+        refresh_token: r.refresh_token.clone()
+        expires_at_secs: r.expires_at_secs
+        scope: r.scope.clone()
+        issuer: r.issuer.clone()
+        resource: r.resource.clone()
+        token_endpoint: r.token_endpoint.clone()
+        client_id: r.client_id.clone()
+        client_secret: r.client_secret.clone()
+        auth_method: r.auth_method.clone()
+        endpoint_url: r.endpoint_url.clone()
+    }
+}
+
+/// Converts a `StoredOAuthRecord` into an `mcp.oauth.TokenSet` for lifecycle checks.
+pub fn StoredOAuthRecord.to_token_set(r: StoredOAuthRecord) -> mcp.oauth.TokenSet {
+    mcp.oauth.TokenSet {
+        access_token: r.access_token.clone()
+        token_type: r.token_type.clone()
+        expires_at_secs: r.expires_at_secs
+        refresh_token: r.refresh_token.clone()
+        scope: r.scope.clone()
+    }
+}
+
+/// Returns current wall-clock Unix time in seconds.
+pub fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+/// Returns the default path to the owner-only OAuth token store JSON file.
+/// Honors `HEMOGOBLIN_TOKEN_FILE` when set (used for isolated tests and custom profiles).
+pub fn default_oauth_store_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HEMOGOBLIN_TOKEN_FILE") is .Some(p) && !p.trim().is_empty() {
+        return p.trim().clone()
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() {
+        return "oauth-tokens.json"
+    }
+    if std.os.target() is .MacOs {
+        "$home/Library/Application Support/Hemogoblin/oauth-tokens.json"
+    } else {
+        "$home/.config/hemogoblin/oauth-tokens.json"
+    }
+}
+
+/// Encodes an OAuth token map as JSON (never logged or returned in API responses).
+pub fn encode_oauth_store_json(records: Map<str, StoredOAuthRecord>) -> str {
+    let keys: Vec<str> = []
+    for k in records.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"tokens\":{")
+    for i in 0..keys.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let k = keys[i]
+        std.json.push_str(mut buf, k)
+        buf.push_byte(':')
+        if records.get_view(k) is .Some(r) {
+            buf.push_str("{\"access_token\":")
+            std.json.push_str(mut buf, r.access_token)
+            buf.push_str(",\"token_type\":")
+            std.json.push_str(mut buf, r.token_type)
+            if r.refresh_token is .Some(rt) {
+                buf.push_str(",\"refresh_token\":")
+                std.json.push_str(mut buf, rt)
+            }
+            if r.expires_at_secs is .Some(exp) {
+                buf.push_str(",\"expires_at_secs\":")
+                buf.push_i64(exp)
+            }
+            if r.scope is .Some(sc) {
+                buf.push_str(",\"scope\":")
+                std.json.push_str(mut buf, sc)
+            }
+            buf.push_str(",\"issuer\":")
+            std.json.push_str(mut buf, r.issuer)
+            buf.push_str(",\"resource\":")
+            std.json.push_str(mut buf, r.resource)
+            buf.push_str(",\"token_endpoint\":")
+            std.json.push_str(mut buf, r.token_endpoint)
+            buf.push_str(",\"client_id\":")
+            std.json.push_str(mut buf, r.client_id)
+            if r.client_secret is .Some(cs) {
+                buf.push_str(",\"client_secret\":")
+                std.json.push_str(mut buf, cs)
+            }
+            buf.push_str(",\"auth_method\":")
+            std.json.push_str(mut buf, r.auth_method)
+            buf.push_str(",\"endpoint_url\":")
+            std.json.push_str(mut buf, r.endpoint_url)
+            buf.push_byte('}')
+        } else {
+            buf.push_str("{}")
+        }
+    }
+    buf.push_str("}}")
+    buf.to_str() ?? "{\"tokens\":{}}"
+}
+
+/// Parses an OAuth token map from JSON text.
+pub fn parse_oauth_store_json(text: str) -> Map<str, StoredOAuthRecord> {
+    let out: Map<str, StoredOAuthRecord> = Map.new()
+    let doc_res = try std.json.Doc.parse(text)
+    let .Ok(doc) = move doc_res else { return out }
+    let root = doc.root()
+    if !root.is_object() { return out }
+    let .Some(toks) = root.get("tokens") else { return out }
+    if !toks.is_object() { return out }
+
+    let it = toks.fields()
+    while it.next(toks) is .Some(f) {
+        if !f.value.is_object() { continue }
+        let obj = f.value
+        let access_token = match obj.get("access_token") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let issuer = match obj.get("issuer") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let resource = match obj.get("resource") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let token_endpoint = match obj.get("token_endpoint") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let client_id = match obj.get("client_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if access_token.is_empty() || token_endpoint.is_empty() || client_id.is_empty() {
+            continue
+        }
+        let token_type = match obj.get("token_type") { .Some(v) => v.as_str() ?? "Bearer", .None => "Bearer" }
+        let refresh_token: Option<str> = match obj.get("refresh_token") { .Some(v) => v.as_str(), .None => .None }
+        let expires_at_secs: Option<i64> = match obj.get("expires_at_secs") { .Some(v) => v.as_i64(), .None => .None }
+        let scope: Option<str> = match obj.get("scope") { .Some(v) => v.as_str(), .None => .None }
+        let client_secret: Option<str> = match obj.get("client_secret") { .Some(v) => v.as_str(), .None => .None }
+        let auth_method = match obj.get("auth_method") { .Some(v) => v.as_str() ?? "none", .None => "none" }
+        let endpoint_url = match obj.get("endpoint_url") { .Some(v) => v.as_str() ?? resource.clone(), .None => resource.clone() }
+        out.insert(f.key_str(), StoredOAuthRecord {
+            access_token
+            token_type
+            refresh_token
+            expires_at_secs
+            scope
+            issuer
+            resource
+            token_endpoint
+            client_id
+            client_secret
+            auth_method
+            endpoint_url
+        })
+    }
+    out
+}
+
+/// Loads all stored OAuth records from disk, returning an empty map if absent or unreadable.
+pub fn load_oauth_store(path: str) -> Map<str, StoredOAuthRecord> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return Map.new()
+    }
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(path)
+    match txt_opt {
+        .Some(txt) => parse_oauth_store_json(txt)
+        .None => Map.new()
+    }
+}
+
+/// Atomically writes the OAuth token store and locks file permissions to `0600` on macOS.
+pub fn save_oauth_store(
+    path: str,
+    records: Map<str, StoredOAuthRecord>,
+) needs { std.sys.Fs, ProcessMetricsSys } fails { ConfigError } {
+    let encoded = encode_oauth_store_json(records)
+    let bytes: [u8] = encoded
+    try {
+        if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        e => fail ConfigError { message: "failed to write oauth token store '$path': ${e.kind}" }
+    }
+    harden_private_file(path)
+}
+
+/// Inserts or updates a single server's OAuth record in the private store.
+pub fn upsert_oauth_record(
+    path: str,
+    server_id: str,
+    rec: StoredOAuthRecord,
+) needs { std.sys.Fs, ProcessMetricsSys } fails { ConfigError } {
+    let records = load_oauth_store(path)
+    records.insert(server_id.clone(), rec.clone_val())
+    save_oauth_store(path, records)?
+}
+
+/// Removes a single server's OAuth record from the private store.
+pub fn delete_oauth_record(
+    path: str,
+    server_id: str,
+) needs { std.sys.Fs, ProcessMetricsSys } fails { ConfigError } {
+    let records = load_oauth_store(path)
+    if records.contains(server_id) {
+        records.remove(server_id)
+        save_oauth_store(path, records)?
+    }
+}
+
+/// Finds the first header name that appears to carry an API key or auth credential.
+pub fn find_auth_header_name(headers: Map<str, str>) -> Option<str> {
+    let keys = sorted_map_keys(headers)
+    for k in keys {
+        if is_secret_header_name(k) {
+            return .Some(k.clone())
+        }
+    }
+    .None
+}
+
+/// Computes non-secret `ServerAuthInfo` from server config, env snapshot, stored OAuth record, and clock.
+pub fn compute_static_auth_info(
+    srv: ServerConfig,
+    parent_env: Map<str, str>,
+    stored: Option<StoredOAuthRecord>,
+    now_secs: i64,
+) -> ServerAuthInfo {
+    match srv.transport {
+        .Stdio { .. } => ServerAuthInfo {
+            kind: .None
+            status: .NotRequired
+            account_label: srv.account.clone()
+        }
+        .Http { headers, bearer_env, .. } => {
+            if stored is .Some(rec) {
+                let action = try mcp.oauth.token_action(
+                    .Some(rec.to_token_set()),
+                    now_secs,
+                    false,
+                    mcp.oauth.TokenPolicy {}
+                )
+                let status: AuthStatus = match action {
+                    .Ok(.Use) | .Ok(.Refresh) => .Authenticated
+                    .Ok(.Reauthorize) => .Expired { reason: "Token expired — re-authenticate" }
+                    .Err(_) => .Expired { reason: "Token state invalid — re-authenticate" }
+                }
+                return ServerAuthInfo {
+                    kind: .OAuth
+                    status
+                    account_label: srv.account.clone()
+                    scope: rec.scope.clone()
+                    expires_at_secs: rec.expires_at_secs
+                    has_refresh_token: rec.refresh_token.is_some()
+                    issuer: .Some(rec.issuer.clone())
+                }
+            }
+            if bearer_env is .Some(var_name) && !var_name.trim().is_empty() {
+                let vn = var_name.trim().clone()
+                if parent_env.get_view(vn) is .Some(val) && !val.is_empty() {
+                    return ServerAuthInfo {
+                        kind: .BearerEnv
+                        status: .Configured { detail: vn }
+                        account_label: srv.account.clone()
+                    }
+                } else {
+                    return ServerAuthInfo {
+                        kind: .BearerEnv
+                        status: .NeedsAuth { reason: "Env var '$vn' is not set" }
+                        account_label: srv.account.clone()
+                    }
+                }
+            }
+            if find_auth_header_name(headers) is .Some(hk) {
+                return ServerAuthInfo {
+                    kind: .HeaderKey
+                    status: .Configured { detail: hk }
+                    account_label: srv.account.clone()
+                }
+            }
+            ServerAuthInfo {
+                kind: .None
+                status: .NotRequired
+                account_label: srv.account.clone()
+            }
+        }
+    }
+}
+
+priv fn oauth_err(message: str) -> OAuthError {
+    OAuthError { message: message.clone() }
+}
+
+priv fn join_spaces(items: [str]) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn origin_of_url(url: str) -> Option<str> {
+    let scheme_end = if url.starts_with("https://") {
+        8u64
+    } else if url.starts_with("http://") {
+        7u64
+    } else {
+        return .None
+    }
+    match try url.find_from("/", scheme_end) {
+        .Ok(idx) => .Some(url[0..idx].clone())
+        .Err(_) => .Some(url.clone())
+    }
+}
+
+priv fn hex_encode(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let hi = (b >> 4u8).to_u64()
+        let lo = (b & 0x0Fu8).to_u64()
+        out.push(digits[hi..hi + 1u64])
+        out.push(digits[lo..lo + 1u64])
+    }
+    out
+}
+
+priv fn pick_token_auth_method(as_meta: mcp.oauth.AuthServerMetadata) -> mcp.oauth.TokenAuthMethod {
+    match as_meta.token_endpoint_auth_methods_supported {
+        .None => .Public
+        .Some(methods) if methods.is_empty() => .Public
+        .Some(methods) => {
+            for m in methods {
+                if m == "none" { return .Public }
+            }
+            for m in methods {
+                if m == "client_secret_post" { return .ClientSecretPost }
+            }
+            for m in methods {
+                if m == "client_secret_basic" { return .ClientSecretBasic }
+            }
+            .Public
+        }
+    }
+}
+
+priv fn build_token_headers(creds: mcp.oauth.ClientCredentials) -> Vec<(str, str)> fails { OAuthError } {
+    let hdrs: Vec<(str, str)> = [
+        ("Content-Type", "application/x-www-form-urlencoded"),
+        ("Accept", "application/json"),
+    ]
+    if creds.auth_method == .ClientSecretBasic {
+        if creds.client_secret is .Some(secret) {
+            let auth_val = try { mcp.oauth.encode_basic_auth_header(creds.client_id, secret)? } catch {
+                e => fail oauth_err("failed to encode basic auth header: ${e.message}")
+            }
+            hdrs.push(("Authorization", auth_val))
+        }
+    }
+    hdrs
+}
+
+/// Discovers Protected Resource Metadata (RFC 9728) and Authorization Server Metadata (RFC 8414).
+/// Returns `(auth_server_metadata, canonical_resource_uri, selected_scope)`.
+pub fn discover_oauth_metadata(
+    endpoint_url: str,
+    www_authenticate: Option<str>,
+    extra_scopes: [str] = [],
+) -> (mcp.oauth.AuthServerMetadata, str, Option<str>) needs { http.Client } fails { OAuthError } {
+    let challenge_prm_url: Option<str> = .None
+    let challenge_scope: Option<str> = .None
+    if www_authenticate is .Some(hdr) && !hdr.trim().is_empty() {
+        if (try mcp.oauth.parse_www_authenticate(hdr)) is .Ok(challenges) {
+            for ch in challenges {
+                if ch.resource_metadata is .Some(rm) && challenge_prm_url.is_none() {
+                    challenge_prm_url = .Some(rm.clone())
+                }
+                if ch.scope is .Some(sc) && challenge_scope.is_none() {
+                    challenge_scope = .Some(sc.clone())
+                }
+            }
+        }
+    }
+
+    let canonical_res = try { mcp.oauth.canonical_resource_uri(endpoint_url)? } catch {
+        e => fail oauth_err("invalid MCP endpoint URL: ${e.message}")
+    }
+
+    let prm_opt: Option<mcp.oauth.ProtectedResourceMetadata> = .None
+    if challenge_prm_url is .Some(rm_url) {
+        if (try http.Client.get(rm_url)) is .Ok(resp) && resp.status >= 200u16 && resp.status < 300u16 {
+            if (try resp.text()) is .Ok(body) {
+                if (try mcp.oauth.parse_protected_resource_metadata(body, canonical_res)) is .Ok(parsed) {
+                    prm_opt = .Some(parsed)
+                }
+            }
+        }
+    }
+    if prm_opt.is_none() {
+        if (try mcp.oauth.protected_resource_metadata_candidates(endpoint_url)) is .Ok(cands) {
+            for cand in cands {
+                if (try http.Client.get(cand.url)) is .Ok(resp) && resp.status >= 200u16 && resp.status < 300u16 {
+                    if (try resp.text()) is .Ok(body) {
+                        if (try mcp.oauth.parse_protected_resource_metadata(body, cand.expected_resource)) is .Ok(parsed) {
+                            prm_opt = .Some(parsed)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let issuer_opt: Option<str> = match prm_opt {
+        .Some(prm) if !prm.authorization_servers.is_empty() => .Some(prm.authorization_servers[0].clone())
+        _ => origin_of_url(endpoint_url)
+    }
+    let .Some(issuer) = issuer_opt else {
+        fail oauth_err("could not determine OAuth authorization server issuer for $endpoint_url")
+    }
+
+    let as_meta_opt: Option<mcp.oauth.AuthServerMetadata> = .None
+    let as_urls = try { mcp.oauth.auth_server_metadata_urls(issuer)? } catch {
+        e => fail oauth_err("invalid authorization server issuer '$issuer': ${e.message}")
+    }
+    for u in as_urls {
+        if (try http.Client.get(u)) is .Ok(resp) && resp.status >= 200u16 && resp.status < 300u16 {
+            if (try resp.text()) is .Ok(body) {
+                if (try mcp.oauth.parse_auth_server_metadata(body, issuer)) is .Ok(parsed) {
+                    as_meta_opt = .Some(parsed)
+                    break
+                }
+            }
+        }
+    }
+    let .Some(as_meta) = as_meta_opt else {
+        fail oauth_err("server did not advertise OAuth 2.1 authorization server metadata at $issuer")
+    }
+
+    let resource_uri = match prm_opt {
+        .Some(prm) => prm.resource.clone()
+        .None => canonical_res
+    }
+    let prm_scopes: Option<Vec<str>> = match prm_opt {
+        .Some(prm) => prm.scopes_supported.clone()
+        .None => .None
+    }
+    let scope: Option<str> = if extra_scopes.len() > 0u64 {
+        .Some(join_spaces(extra_scopes))
+    } else {
+        match mcp.oauth.select_scope(challenge_scope, prm_scopes) {
+            .Some(sc) => .Some(sc)
+            .None => match as_meta.scopes_supported {
+                .Some(as_sc) if !as_sc.is_empty() => .Some(join_spaces(as_sc.view_of()))
+                _ => .None
+            }
+        }
+    }
+
+    (as_meta, resource_uri, scope)
+}
+
+/// Resolves pre-registered client credentials or performs OAuth 2.0 Dynamic Client Registration (RFC 7591).
+pub fn register_oauth_client(
+    as_meta: mcp.oauth.AuthServerMetadata,
+    redirect_uri: str,
+    scope: Option<str>,
+    pre_client_id: Option<str>,
+    pre_client_secret: Option<str>,
+) -> mcp.oauth.ClientCredentials needs { http.Client } fails { OAuthError } {
+    let pre_reg: Option<mcp.oauth.ClientCredentials> = match pre_client_id {
+        .Some(cid) if !cid.trim().is_empty() => {
+            let auth_m: mcp.oauth.TokenAuthMethod = if pre_client_secret.is_some() {
+                .ClientSecretPost
+            } else {
+                .Public
+            }
+            .Some(mcp.oauth.ClientCredentials {
+                client_id: cid.trim().clone()
+                client_secret: pre_client_secret.clone()
+                auth_method: auth_m
+            })
+        }
+        _ => .None
+    }
+
+    let reg = try {
+        mcp.oauth.select_client_registration(as_meta, mcp.oauth.ClientConfig {
+            pre_registered: pre_reg
+            allow_dcr: true
+        })?
+    } catch {
+        e => fail oauth_err("OAuth client registration unavailable: ${e.message}")
+    }
+
+    match reg {
+        .PreRegistered { credentials } => credentials
+        .Cimd { .. } => fail oauth_err("CIMD-only OAuth servers require a pre-registered client_id")
+        .Dynamic { registration_endpoint } => {
+            let method = pick_token_auth_method(as_meta)
+            let dcr_req = mcp.oauth.DcrRequest {
+                client_name: "Hemogoblin MCP Gateway"
+                redirect_uris: [redirect_uri.clone()]
+                application_type: .Native
+                token_endpoint_auth_method: method
+                scope: scope.clone()
+            }
+            let payload = try { mcp.oauth.encode_dcr_request(dcr_req)? } catch {
+                e => fail oauth_err("failed to encode client registration request: ${e.message}")
+            }
+            let resp = try {
+                http.Client.post(
+                    registration_endpoint,
+                    http.ClientBody.Json { data: payload },
+                    http.RequestOptions { headers: [("Accept", "application/json")] }
+                )?
+            } catch {
+                e => fail oauth_err("OAuth client registration failed: $e")
+            }
+            let body = try { resp.text()? } catch {
+                e => fail oauth_err("OAuth client registration unreadable response: $e")
+            }
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                fail oauth_err("OAuth client registration rejected (HTTP ${resp.status})")
+            }
+            let dcr = try { mcp.oauth.parse_dcr_response(body)? } catch {
+                e => fail oauth_err("invalid OAuth client registration response: ${e.message}")
+            }
+            let chosen_method = match dcr.token_endpoint_auth_method {
+                .Some(raw) => mcp.oauth.TokenAuthMethod.parse(raw) ?? method
+                .None => method
+            }
+            mcp.oauth.ClientCredentials {
+                client_id: dcr.client_id
+                client_secret: dcr.client_secret
+                auth_method: chosen_method
+            }
+        }
+    }
+}
+
+/// Refreshes an expired or near-expiry OAuth token silently using `refresh_token`.
+pub fn refresh_oauth_token(
+    rec: StoredOAuthRecord,
+) -> StoredOAuthRecord needs { http.Client, std.sys.Clock } fails { OAuthError } {
+    let .Some(rt) = rec.refresh_token else {
+        fail oauth_err("no refresh token stored; please re-authenticate")
+    }
+    let auth_m = mcp.oauth.TokenAuthMethod.parse(rec.auth_method) ?? .Public
+    let creds = mcp.oauth.ClientCredentials {
+        client_id: rec.client_id.clone()
+        client_secret: rec.client_secret.clone()
+        auth_method: auth_m
+    }
+    let form = try {
+        mcp.oauth.encode_refresh_form(mcp.oauth.RefreshRequest {
+            refresh_token: rt.clone()
+            resource: rec.resource.clone()
+            client: creds.clone()
+            scope: rec.scope.clone()
+        })?
+    } catch {
+        e => fail oauth_err("failed to build token refresh request: ${e.message}")
+    }
+    let hdrs = build_token_headers(creds)?
+    let resp = try {
+        http.Client.post(
+            rec.token_endpoint,
+            http.ClientBody.Text { data: form },
+            http.RequestOptions { headers: hdrs }
+        )?
+    } catch {
+        e => fail oauth_err("token refresh request failed: $e")
+    }
+    let body = try { resp.text()? } catch {
+        e => fail oauth_err("token refresh response unreadable: $e")
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail oauth_err("token refresh failed (HTTP ${resp.status})")
+    }
+    let ts = try { mcp.oauth.parse_token_response(body, now_unix_secs())? } catch {
+        e => fail oauth_err("invalid token refresh response: ${e.message}")
+    }
+    let next_rt: Option<str> = match ts.refresh_token {
+        .Some(new_rt) => .Some(new_rt)
+        .None => .Some(rt.clone())
+    }
+    let next_scope: Option<str> = match ts.scope {
+        .Some(ns) => .Some(ns)
+        .None => rec.scope.clone()
+    }
+    StoredOAuthRecord {
+        access_token: ts.access_token
+        token_type: ts.token_type
+        refresh_token: next_rt
+        expires_at_secs: ts.expires_at_secs
+        scope: next_scope
+        issuer: rec.issuer.clone()
+        resource: rec.resource.clone()
+        token_endpoint: rec.token_endpoint.clone()
+        client_id: rec.client_id.clone()
+        client_secret: rec.client_secret.clone()
+        auth_method: rec.auth_method.clone()
+        endpoint_url: rec.endpoint_url.clone()
+    }
+}
+
+priv struct OAuthCallbackState {
+    pub expected_state: str
+    pub expected_issuer: str
+    pub require_iss: bool
+    pub server_name: str
+    pub result: Option<Result<str, str>> = .None
+}
+
+priv fn callback_html(title: str, detail: str, ok: bool) -> str {
+    let badge_color = if ok { "#4ade80" } else { "#e5615b" }
+    let badge_text = if ok { "Connected" } else { "Sign-in failed" }
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>Hemogoblin — $title</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0a0c;color:#f5f5f5;font-family:-apple-system,BlinkMacSystemFont,sans-serif}.card{max-width:420px;padding:28px 32px;border:1px solid rgba(255,255,255,.12);border-radius:14px;background:#141417}.pill{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;color:$badge_color;background:rgba(255,255,255,.06);margin-bottom:12px}h1{margin:0 0 8px;font-size:20px}p{margin:0;color:#a1a1aa;font-size:14px;line-height:1.5}</style></head><body><div class=\"card\"><div class=\"pill\">$badge_text</div><h1>$title</h1><p>$detail</p></div></body></html>"
+}
+
+priv layer OAuthCallbackApp(
+    cb_state: std.sync.Shared<std.sync.Mutex<OAuthCallbackState>>,
+    done_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/callback", 1u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(ans) {
+            return ans
+        }
+        let query_str = std.text.from_utf8_slice(req.query()) ?? ""
+        let raw_cb = if query_str.is_empty() { "/callback" } else { "/callback?$query_str" }
+        let (ok, sname, err_txt) = std.sync.Shared.with_mutex(cb_state) { mut st =>
+            let val_res = try {
+                mcp.oauth.validate_callback(raw_cb, st.expected_state, st.expected_issuer, st.require_iss)?
+            }
+            match val_res {
+                .Ok(.Authorized { code, .. }) => {
+                    st.result = .Some(.Ok(code))
+                    (true, st.server_name.clone(), "")
+                }
+                .Ok(.Denied { error, .. }) => {
+                    let msg = error.error_description ?? error.error
+                    st.result = .Some(.Err(msg.clone()))
+                    (false, st.server_name.clone(), msg)
+                }
+                .Err(e) => {
+                    st.result = .Some(.Err(e.message.clone()))
+                    (false, st.server_name.clone(), e.message)
+                }
+            }
+        }
+        done_flag.with { a => a.store(true, .Release) }
+        if ok {
+            http.Response.ok(callback_html(
+                "Signed in to $sname",
+                "Authentication succeeded. You can close this browser tab and return to Hemogoblin.",
+                true
+            )).with_content_type("text/html; charset=utf-8")
+        } else {
+            http.Response.text(400u16, callback_html(
+                "Could not sign in to $sname",
+                err_txt,
+                false
+            )).with_content_type("text/html; charset=utf-8")
+        }
+    }
+}
+
+/// Serves the loopback OAuth callback endpoint until the authorization code arrives,
+/// the flow is cancelled/stopped, or `timeout_ms` elapses on the monotonic clock.
+pub fn wait_oauth_callback(
+    listener: std.os.Fd,
+    server_id: str,
+    server_name: str,
+    expected_state: str,
+    expected_issuer: str,
+    require_iss: bool,
+    timeout_ms: u64,
+    auth_gens: std.sync.Shared<std.sync.Mutex<Map<str, u64>>>,
+    my_gen: u64,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OAuthError } {
+    let cb_state = std.sync.Shared.new_mutex(OAuthCallbackState {
+        expected_state: expected_state.clone()
+        expected_issuer: expected_issuer.clone()
+        require_iss
+        server_name: server_name.clone()
+    })
+    defer std.sync.Shared.release_mutex(move cb_state)
+    let done_flag = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move done_flag)
+
+    let app_cb = cb_state.share()
+    defer std.sync.Shared.release_mutex(move app_cb)
+    let app_done = done_flag.share()
+    defer std.sync.Shared.release_atomic(move app_done)
+
+    let tick_stop = stop_flag.share()
+    defer std.sync.Shared.release_atomic(move tick_stop)
+    let tick_gens = auth_gens.share()
+    defer std.sync.Shared.release_mutex(move tick_gens)
+    let tick_sid = server_id.clone()
+
+    let start_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    let deadline_ms: u64 = start_ms + timeout_ms
+
+    let opts = http.ServeOptions {
+        addr: http.LOOPBACK
+        config: http.Config {}
+        max_conns: 8u64
+        tick_ms: .Some(100u64)
+        drain_ms: 1_000u64
+    }
+    let _serve_res: Option<()> = try {
+        provide { OAuthCallbackApp(app_cb, app_done) } {
+            // `http.serve_on` passes monotonic clock milliseconds (`now_ms`), not a tick count.
+            http.serve_on(listener, opts) { now_ms =>
+                let is_done = done_flag.with { a => a.load(.Acquire) }
+                let is_stopped = tick_stop.with { a => a.load(.Acquire) }
+                let is_cancelled = std.sync.Shared.with_mutex(tick_gens) { mut gm =>
+                    match gm.get_view(tick_sid) {
+                        .Some(cur) => cur != my_gen
+                        .None => false
+                    }
+                }
+                let timed_out = now_ms >= deadline_ms
+                if is_done || is_stopped || is_cancelled || timed_out {
+                    .Stop
+                } else {
+                    .Continue
+                }
+            }?
+        }
+    }
+
+    let cb_res: Option<Result<str, str>> = std.sync.Shared.with_mutex(cb_state) { mut st =>
+        st.result.clone()
+    }
+    match cb_res {
+        .Some(.Ok(c)) => c
+        .Some(.Err(msg)) => fail oauth_err("authorization failed: $msg")
+        .None => {
+            let cancelled = std.sync.Shared.with_mutex(auth_gens) { mut gm =>
+                match gm.get_view(server_id) {
+                    .Some(cur) => cur != my_gen
+                    .None => false
+                }
+            }
+            if cancelled {
+                fail oauth_err("authorization cancelled")
+            } else {
+                fail oauth_err("authorization timed out waiting for browser sign-in")
+            }
+        }
+    }
+}
+
+/// Runs the complete interactive MCP OAuth 2.1 flow (discovery -> DCR -> PKCE -> browser ->
+/// loopback callback -> token exchange). Calls `on_auth_url` right before opening the browser.
+pub fn run_interactive_oauth_flow(
+    server_id: str,
+    server_name: str,
+    endpoint_url: str,
+    www_authenticate: Option<str>,
+    pre_client_id: Option<str>,
+    pre_client_secret: Option<str>,
+    extra_scopes: [str],
+    auth_gens: std.sync.Shared<std.sync.Mutex<Map<str, u64>>>,
+    my_gen: u64,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    on_auth_url: |str| -> (),
+) -> StoredOAuthRecord
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, ProcessMetricsSys }
+    fails { OAuthError }
+{
+    let (as_meta, resource_uri, scope) = discover_oauth_metadata(endpoint_url, www_authenticate, extra_scopes)?
+
+    let listener = try { http.listen_on(http.LOOPBACK, 0u16)? } catch {
+        e => fail oauth_err("failed to bind loopback OAuth callback port: $e")
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let cb_port = std.sys.Net.local_port(listener) ?? 0u16
+    if cb_port == 0u16 {
+        fail oauth_err("failed to read loopback OAuth callback port")
+    }
+    let redirect_uri = "http://127.0.0.1:$cb_port/callback"
+
+    let creds = register_oauth_client(as_meta, redirect_uri, scope, pre_client_id, pre_client_secret)?
+
+    let entropy_vec = try { std.sys.Random.bytes(32u64)? } catch {
+        e => fail oauth_err("failed to generate PKCE randomness: $e")
+    }
+    if entropy_vec.len() < 32u64 {
+        fail oauth_err("insufficient PKCE randomness")
+    }
+    let entropy: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        entropy[i] = entropy_vec[i]
+    }
+    let pkce = mcp.oauth.Pkce.from_entropy(entropy)
+
+    let state_bytes = try { std.sys.Random.bytes(16u64)? } catch {
+        e => fail oauth_err("failed to generate OAuth state: $e")
+    }
+    let state_val = hex_encode(state_bytes.view_of())
+
+    let auth_url = try {
+        mcp.oauth.build_authorization_url(mcp.oauth.AuthorizationRequest {
+            authorization_endpoint: as_meta.authorization_endpoint.clone()
+            client_id: creds.client_id.clone()
+            redirect_uri: redirect_uri.clone()
+            code_challenge: pkce.challenge.clone()
+            state: state_val.clone()
+            resource: resource_uri.clone()
+            scope: scope.clone()
+        })?
+    } catch {
+        e => fail oauth_err("failed to build authorization URL: ${e.message}")
+    }
+
+    on_auth_url(auth_url.clone())
+    let _ = open_external_url(auth_url)
+
+    let code = wait_oauth_callback(
+        listener,
+        server_id,
+        server_name,
+        state_val,
+        as_meta.issuer,
+        as_meta.authorization_response_iss_parameter_supported,
+        600_000u64,
+        auth_gens,
+        my_gen,
+        stop_flag
+    )?
+
+    let form = try {
+        mcp.oauth.encode_code_exchange_form(mcp.oauth.CodeExchangeRequest {
+            code
+            redirect_uri
+            code_verifier: pkce.verifier
+            resource: resource_uri.clone()
+            client: creds.clone()
+        })?
+    } catch {
+        e => fail oauth_err("failed to build token exchange request: ${e.message}")
+    }
+    let hdrs = build_token_headers(creds)?
+    let resp = try {
+        http.Client.post(
+            as_meta.token_endpoint,
+            http.ClientBody.Text { data: form },
+            http.RequestOptions { headers: hdrs }
+        )?
+    } catch {
+        e => fail oauth_err("token exchange request failed: $e")
+    }
+    let body = try { resp.text()? } catch {
+        e => fail oauth_err("token exchange response unreadable: $e")
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail oauth_err("token exchange failed (HTTP ${resp.status})")
+    }
+    let ts = try { mcp.oauth.parse_token_response(body, now_unix_secs())? } catch {
+        e => fail oauth_err("invalid token exchange response: ${e.message}")
+    }
+    StoredOAuthRecord {
+        access_token: ts.access_token
+        token_type: ts.token_type
+        refresh_token: ts.refresh_token
+        expires_at_secs: ts.expires_at_secs
+        scope: match ts.scope { .Some(sc) => .Some(sc), .None => scope }
+        issuer: as_meta.issuer
+        resource: resource_uri
+        token_endpoint: as_meta.token_endpoint
+        client_id: creds.client_id
+        client_secret: creds.client_secret
+        auth_method: creds.auth_method.to_str()
+        endpoint_url: endpoint_url.clone()
+    }
+}

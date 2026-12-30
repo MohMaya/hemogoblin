@@ -43,6 +43,11 @@ pub enum UiAction {
     RestartServer { id: str }
     DeleteServer { id: str }
     AddServer { server: ServerConfig }
+    AuthenticateServer { id: str }
+    ReopenAuthUrl { url: str }
+    CancelAuth { id: str }
+    DisconnectAuth { id: str }
+    AddServerAccount { base_server_id: str, account_label: str, prefix: Option<str> }
     ToggleTool { server_id: str, upstream_name: str }
     ClearTraffic
     RescanImports
@@ -79,6 +84,10 @@ pub struct UiState {
     pub draft_args: str = ""
     pub draft_prefix: str = ""
     pub draft_error: Option<str> = .None
+    pub add_account_base_id: Option<str> = .None
+    pub draft_account_label: str = ""
+    pub draft_account_prefix: str = ""
+    pub draft_account_error: Option<str> = .None
     pub armed_delete_server: Option<str> = .None
     pub import_previews: Vec<ImportResult> = []
     pub snippet_client: ImportSource = .OpenCode
@@ -112,6 +121,14 @@ pub enum UiMsg {
     SetDraftArgs { text: str }
     SetDraftPrefix { text: str }
     SubmitAddServer
+    AuthenticateServer { id: str }
+    ReopenAuthUrl { url: str }
+    CancelAuth { id: str }
+    DisconnectAuth { id: str }
+    OpenAddAccount { base_server_id: str }
+    SetAccountLabel { text: str }
+    SetAccountPrefix { text: str }
+    SubmitAddAccount
     SetToolsSearch { query: str }
     SetToolsServerFilter { server_id: Option<str> }
     ToggleTool { server_id: str, upstream_name: str }
@@ -128,6 +145,57 @@ pub enum UiMsg {
     SaveSettings
     ReloadConfig
     DismissToast
+}
+
+/// Stable low-cardinality name for a `UiMsg` variant (used in debug profiling).
+pub fn UiMsg.label(m: UiMsg) -> str {
+    match m {
+        .Noop => "Noop"
+        .SelectPane { .. } => "SelectPane"
+        .SetTheme { .. } => "SetTheme"
+        .OpenQuickFind => "OpenQuickFind"
+        .CloseOverlays => "CloseOverlays"
+        .SetQuickFindQuery { .. } => "SetQuickFindQuery"
+        .SelectServer { .. } => "SelectServer"
+        .SetServersSearch { .. } => "SetServersSearch"
+        .ToggleServer { .. } => "ToggleServer"
+        .RestartServer { .. } => "RestartServer"
+        .ArmDeleteServer { .. } => "ArmDeleteServer"
+        .CancelDeleteServer => "CancelDeleteServer"
+        .ConfirmDeleteServer { .. } => "ConfirmDeleteServer"
+        .OpenAddServer => "OpenAddServer"
+        .SetDraftId { .. } => "SetDraftId"
+        .SetDraftName { .. } => "SetDraftName"
+        .SetDraftKind { .. } => "SetDraftKind"
+        .SetDraftTarget { .. } => "SetDraftTarget"
+        .SetDraftArgs { .. } => "SetDraftArgs"
+        .SetDraftPrefix { .. } => "SetDraftPrefix"
+        .SubmitAddServer => "SubmitAddServer"
+        .AuthenticateServer { .. } => "AuthenticateServer"
+        .ReopenAuthUrl { .. } => "ReopenAuthUrl"
+        .CancelAuth { .. } => "CancelAuth"
+        .DisconnectAuth { .. } => "DisconnectAuth"
+        .OpenAddAccount { .. } => "OpenAddAccount"
+        .SetAccountLabel { .. } => "SetAccountLabel"
+        .SetAccountPrefix { .. } => "SetAccountPrefix"
+        .SubmitAddAccount => "SubmitAddAccount"
+        .SetToolsSearch { .. } => "SetToolsSearch"
+        .SetToolsServerFilter { .. } => "SetToolsServerFilter"
+        .ToggleTool { .. } => "ToggleTool"
+        .SetInspectorSearch { .. } => "SetInspectorSearch"
+        .SetInspectorFilter { .. } => "SetInspectorFilter"
+        .SelectTraffic { .. } => "SelectTraffic"
+        .ClearTraffic => "ClearTraffic"
+        .ScanImports => "ScanImports"
+        .RunImport { .. } => "RunImport"
+        .SelectSnippetClient { .. } => "SelectSnippetClient"
+        .SetSnippetTransport { .. } => "SetSnippetTransport"
+        .SetSettingsSeparator { .. } => "SetSettingsSeparator"
+        .ToggleSettingsHotReload => "ToggleSettingsHotReload"
+        .SaveSettings => "SaveSettings"
+        .ReloadConfig => "ReloadConfig"
+        .DismissToast => "DismissToast"
+    }
 }
 
 /// Constructs initial `UiState` from a `GatewaySnapshot` and discovered client configs.
@@ -232,12 +300,15 @@ pub fn ui_update(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
         .OpenQuickFind => {
             s.quick_find_open = true
             s.add_server_open = false
+            s.add_account_base_id = .None
             s.quick_find_query = ""
         }
         .CloseOverlays => {
             s.quick_find_open = false
             s.add_server_open = false
+            s.add_account_base_id = .None
             s.draft_error = .None
+            s.draft_account_error = .None
             s.armed_delete_server = .None
         }
         .SetQuickFindQuery { query } => s.quick_find_query = query
@@ -323,7 +394,7 @@ pub fn ui_update(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
             }
             let transport: TransportConfig = match s.draft_kind {
                 .Stdio => .Stdio { command: target, args: split_args_simple(s.draft_args), cwd: .None, env: Map.new() }
-                .Http => .Http { url: target, headers: Map.new(), bearer_env: .None }
+                .Http => .Http { url: target, headers: Map.new(), bearer_env: .None, oauth_client_id: .None, oauth_client_secret_env: .None, oauth_scopes: [] }
             }
             let srv = ServerConfig { id: id.clone(), name, transport, prefix }
             s.snapshot.config.servers.push(srv.clone_val())
@@ -333,6 +404,57 @@ pub fn ui_update(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
             s.draft_error = .None
             s.pending_actions.push(.AddServer { server: move srv })
             s.toast = .Some(ToastNote { message: "Added server '$id'" })
+        }
+        .AuthenticateServer { id } => {
+            s.snapshot.statuses.insert(id.clone(), .Authorizing)
+            s.pending_actions.push(.AuthenticateServer { id: id.clone() })
+            s.toast = .Some(ToastNote { message: "Opening browser to authenticate '$id'…" })
+        }
+        .ReopenAuthUrl { url } => {
+            s.pending_actions.push(.ReopenAuthUrl { url })
+        }
+        .CancelAuth { id } => {
+            s.snapshot.statuses.insert(id.clone(), .NeedsAuth { message: "Sign-in cancelled" })
+            s.pending_actions.push(.CancelAuth { id })
+        }
+        .DisconnectAuth { id } => {
+            s.snapshot.statuses.insert(id.clone(), .NeedsAuth { message: "Signed out" })
+            s.pending_actions.push(.DisconnectAuth { id: id.clone() })
+            s.toast = .Some(ToastNote { message: "Disconnected '$id'" })
+        }
+        .OpenAddAccount { base_server_id } => {
+            s.add_account_base_id = .Some(base_server_id)
+            s.quick_find_open = false
+            s.add_server_open = false
+            s.draft_account_label = ""
+            s.draft_account_prefix = ""
+            s.draft_account_error = .None
+        }
+        .SetAccountLabel { text } => s.draft_account_label = text
+        .SetAccountPrefix { text } => s.draft_account_prefix = text
+        .SubmitAddAccount => {
+            let base_id = match s.add_account_base_id {
+                .Some(id) => id.clone()
+                .None => return
+            }
+            let label = s.draft_account_label.trim().clone()
+            if label.is_empty() {
+                s.draft_account_error = .Some("Account label is required (e.g. work, personal).")
+                return
+            }
+            let pref: Option<str> = if s.draft_account_prefix.trim().is_empty() {
+                .None
+            } else {
+                .Some(s.draft_account_prefix.trim().clone())
+            }
+            s.add_account_base_id = .None
+            s.draft_account_error = .None
+            s.pending_actions.push(.AddServerAccount {
+                base_server_id: base_id
+                account_label: label.clone()
+                prefix: pref
+            })
+            s.toast = .Some(ToastNote { message: "Adding '$label' account — opening browser…" })
         }
         .SetToolsSearch { query } => s.tools_search = query
         .SetToolsServerFilter { server_id } => s.tools_server_filter = server_id

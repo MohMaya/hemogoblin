@@ -9,6 +9,9 @@ endpoint = "/gateway"
 separator = "::"
 theme = "light"
 hot_reload = false
+debug = true
+debug_log = "/tmp/trace.jsonl"
+debug_capacity = 250
 
 [servers.fs]
 name = "Local Files"
@@ -45,6 +48,9 @@ X-Tenant = "acme"
     assert parsed.gateway.separator == "::"
     assert parsed.gateway.theme == .Light
     assert !parsed.gateway.hot_reload
+    assert parsed.gateway.debug
+    assert parsed.gateway.debug_log == .Some("/tmp/trace.jsonl")
+    assert parsed.gateway.debug_capacity == 250u64
     assert parsed.servers.len() == 2
 
     let encoded = encode_toml(parsed)
@@ -52,6 +58,9 @@ X-Tenant = "acme"
     assert reparsed.gateway.port == parsed.gateway.port
     assert reparsed.gateway.endpoint == parsed.gateway.endpoint
     assert reparsed.gateway.theme == parsed.gateway.theme
+    assert reparsed.gateway.debug
+    assert reparsed.gateway.debug_log == .Some("/tmp/trace.jsonl")
+    assert reparsed.gateway.debug_capacity == 250u64
     assert reparsed.servers.len() == 2
     assert reparsed.servers[0].id == "fs"
     assert reparsed.servers[0].effective_prefix() == "files"
@@ -62,6 +71,9 @@ X-Tenant = "acme"
 
 test "JSON config round-trips cleanly" {
     let cfg = GatewayConfig {}
+    cfg.gateway.debug = true
+    cfg.gateway.debug_log = .Some("/tmp/hemo-json.jsonl")
+    cfg.gateway.debug_capacity = 128u64
     let env: Map<str, str> = Map.new()
     env.insert("FOO", "bar")
     cfg.servers.push(ServerConfig {
@@ -73,6 +85,9 @@ test "JSON config round-trips cleanly" {
     })
     let json = encode_json(cfg)
     let parsed = parse_json(json)?
+    assert parsed.gateway.debug
+    assert parsed.gateway.debug_log == .Some("/tmp/hemo-json.jsonl")
+    assert parsed.gateway.debug_capacity == 128u64
     assert parsed.servers.len() == 1
     assert parsed.servers[0].id == "alpha"
     assert parsed.servers[0].effective_prefix() == ""

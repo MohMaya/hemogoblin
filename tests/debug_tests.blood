@@ -1,0 +1,154 @@
+namespace hemogoblin
+
+test "DebugSpan and DebugRing are no-ops when disabled" {
+    let sp = DebugSpan.begin(false)
+    let smp = sp.finish()
+    assert smp.dur_us == 0u64
+    assert smp.allocs == 0u64
+    assert smp.alloc_bytes == 0u64
+    assert smp.buf_copies == 0u64
+
+    let ring = DebugRing.new(false, .None, 10u64)
+    assert ring.record("dispatch", "tools/call", "fs__read", "ok", smp, "detail").is_none()
+    ring.record_metric_only("ui", "ui.draw", "ok", smp)
+    assert ring.total_events == 0u64
+    assert ring.snapshot_events_newest_first().is_empty()
+    assert ring.snapshot_ops_by_total_us().is_empty()
+}
+
+test "DebugRing redacts secrets, bounds capacity, sorts hottest ops, drains, and resets" {
+    let ring = DebugRing.new(true, .None, 2u64)
+    let _ = ring.record(
+        "http",
+        "http.request",
+        "Bearer sk-secret-token-xyz",
+        "ok",
+        DebugSample { dur_us: 100u64, allocs: 2u64, alloc_bytes: 128u64, buf_copies: 1u64 },
+        "Authorization: Bearer abcdef123456"
+    )
+    let _ = ring.record(
+        "dispatch",
+        "dispatch.tools_call",
+        "fs__read_file",
+        "ok",
+        DebugSample { dur_us: 500u64, allocs: 5u64, alloc_bytes: 512u64, buf_copies: 2u64 },
+        "ok"
+    )
+    let _ = ring.record(
+        "dispatch",
+        "dispatch.tools_call",
+        "fs__list_directory",
+        "error",
+        DebugSample { dur_us: 900u64, allocs: 4u64, alloc_bytes: 256u64, buf_copies: 1u64 },
+        "boom"
+    )
+
+    assert ring.total_events == 3u64
+    let evs = ring.snapshot_events_newest_first()
+    assert evs.len() == 2
+    assert evs[0].target == "fs__list_directory"
+    assert evs[1].target == "fs__read_file"
+
+    // Verify redaction on a fresh ring so the redacted event isn't evicted.
+    let r2 = DebugRing.new(true, .None, 10u64)
+    let assert .Some(ev) = r2.record(
+        "http",
+        "http.request",
+        "Bearer top-secret-999",
+        "ok",
+        DebugSample { dur_us: 40u64 },
+        "hdr Bearer super-secret-111"
+    )
+    assert !ev.target.contains("top-secret-999")
+    assert ev.target.contains("Bearer ••••••••")
+    assert !ev.detail.contains("super-secret-111")
+    assert ev.detail.contains("Bearer ••••••••")
+    assert (try std.json.Doc.parse(encode_debug_event_json(ev))).is_ok()
+
+    // Hottest op first
+    let ops = ring.snapshot_ops_by_total_us()
+    assert ops.len() == 2
+    assert ops[0].op == "dispatch.tools_call"
+    assert ops[0].count == 2u64
+    assert ops[0].errors == 1u64
+    assert ops[0].total_us == 1400u64
+    assert ops[0].max_us == 900u64
+    assert ops[0].p50_us() == 500u64
+    assert ops[0].p95_us() == 500u64
+    assert ops[1].op == "http.request"
+
+    // Drain advances flushed_seq
+    let first_drain = ring.drain_unflushed()
+    assert first_drain.len() == 2
+    assert ring.drain_unflushed().is_empty()
+
+    // Reset clears events and ops
+    ring.reset()
+    assert ring.total_events == 0u64
+    assert ring.snapshot_events_newest_first().is_empty()
+    assert ring.snapshot_ops_by_total_us().is_empty()
+}
+
+test "GatewayEngine debug mode records spans, writes NDJSON log, and builds valid profile JSON" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("hemo-dbg-")?
+        defer { let _ = try tmp.close() }
+        let log_path = tmp.join("trace/debug.jsonl")?
+
+        let cfg = GatewayConfig {}
+        cfg.gateway.debug = true
+        cfg.gateway.debug_log = .Some(log_path.clone())
+        cfg.gateway.debug_capacity = 64u64
+        cfg.servers.push(ServerConfig {
+            id: "alpha"
+            name: "Alpha"
+            transport: .Stdio { command: "alpha" }
+        })
+
+        let eng = GatewayEngine.new(move cfg, .None)?
+        defer eng.release()
+        let inv = ServerInventory.new()
+        let sc = match try mcp.Schema.parse(r#"{"type":"object","properties":{"x":{"type":"string"}}}"#) {
+            .Ok(s) => s
+            .Err(_) => mcp.Schema.empty_object()
+        }
+        inv.tools.push(mcp.Tool.new("ping", "Ping tool", move sc))
+        eng.register_mock("alpha", MockServerDef {
+            inventory: inv
+            reply_prefix: "pong"
+        })?
+
+        let _ = eng.refresh_rss()
+        let res = eng.dispatch_tool_call(.Http, "alpha__ping", "{\"x\":\"ok\"}")
+        assert !res.is_error()
+
+        eng.flush_debug_sink()
+        let log_text = std.sys.Fs.read_text(log_path)?
+        let line_count: u64 = 0u64
+        for line in log_text.lines() {
+            let trimmed = line.trim()
+            if !trimmed.is_empty() {
+                assert (try std.json.Doc.parse(trimmed)).is_ok()
+                line_count = line_count + 1u64
+            }
+        }
+        assert line_count >= 3u64
+
+        let dsnap = eng.debug_snapshot()
+        assert dsnap.debug_enabled
+        assert dsnap.total_events >= 3u64
+        assert (try std.json.Doc.parse(build_debug_profile_json(dsnap))).is_ok()
+        assert (try std.json.Doc.parse(build_debug_events_json(dsnap))).is_ok()
+    }
+}
+
+test "classify_watch_batch ignores debug log path to prevent feedback loops" {
+    let dbg_only: [str; 1] = ["/repo/target/debug-trace.jsonl"]
+    assert classify_watch_batch(dbg_only, "/repo/hemogoblin.toml", .Some("/repo/target/debug-trace.jsonl")) == (false, 0u64)
+
+    let mixed_other: [str; 2] = ["/repo/target/debug-trace.jsonl", "/repo/README.md"]
+    assert classify_watch_batch(mixed_other, "/repo/hemogoblin.toml", .Some("/repo/target/debug-trace.jsonl")) == (false, 1u64)
+
+    let mixed_cfg: [str; 2] = ["/repo/target/debug-trace.jsonl", "/repo/hemogoblin.toml"]
+    assert classify_watch_batch(mixed_cfg, "/repo/hemogoblin.toml", .Some("/repo/target/debug-trace.jsonl")) == (true, 1u64)
+}

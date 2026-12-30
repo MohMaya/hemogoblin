@@ -25,6 +25,9 @@ pub struct GatewaySettings {
     pub hot_reload: bool = true
     pub startup_timeout_ms: u64 = 15_000u64
     pub call_timeout_ms: u64 = 30_000u64
+    pub debug: bool = false
+    pub debug_log: Option<str> = .None
+    pub debug_capacity: u64 = 1_000u64
 }
 
 /// Upstream MCP server transport configuration.
@@ -39,6 +42,9 @@ pub enum TransportConfig {
         pub url: str
         pub headers: Map<str, str> = Map.new()
         pub bearer_env: Option<str> = .None
+        pub oauth_client_id: Option<str> = .None
+        pub oauth_client_secret_env: Option<str> = .None
+        pub oauth_scopes: Vec<str> = []
     }
 }
 
@@ -62,6 +68,8 @@ pub struct ServerConfig {
     pub transport: TransportConfig
     /// Prefix override for exposed tool/prompt names. `.None` defaults to `id`; `.Some("")` disables prefixing.
     pub prefix: Option<str> = .None
+    /// Optional human-readable account label (e.g. `"work"`, `"personal"`) for multi-account connectors.
+    pub account: Option<str> = .None
     pub filters: FilterConfig = FilterConfig {}
     pub auto_restart: bool = true
     pub lazy_start: bool = false
@@ -142,11 +150,14 @@ pub fn TransportConfig.clone_val(t: TransportConfig) -> TransportConfig {
                 env: clone_str_map(env)
             }
         }
-        .Http { url, headers, bearer_env } => {
+        .Http { url, headers, bearer_env, oauth_client_id, oauth_client_secret_env, oauth_scopes } => {
             .Http {
                 url: url.clone()
                 headers: clone_str_map(headers)
                 bearer_env: bearer_env.clone()
+                oauth_client_id: oauth_client_id.clone()
+                oauth_client_secret_env: oauth_client_secret_env.clone()
+                oauth_scopes: oauth_scopes.clone()
             }
         }
     }
@@ -159,9 +170,9 @@ pub fn transport_eq(a: TransportConfig, b: TransportConfig) -> bool {
          .Stdio { command: bc, args: ba, cwd: bw, env: be }) => {
             ac == bc && aa == ba && aw == bw && str_map_eq(ae, be)
         }
-        (.Http { url: au, headers: ah, bearer_env: ab },
-         .Http { url: bu, headers: bh, bearer_env: bb }) => {
-            au == bu && str_map_eq(ah, bh) && ab == bb
+        (.Http { url: au, headers: ah, bearer_env: ab, oauth_client_id: acid, oauth_client_secret_env: acs, oauth_scopes: asc },
+         .Http { url: bu, headers: bh, bearer_env: bb, oauth_client_id: bcid, oauth_client_secret_env: bcs, oauth_scopes: bsc }) => {
+            au == bu && str_map_eq(ah, bh) && ab == bb && acid == bcid && acs == bcs && asc == bsc
         }
         _ => false
     }
@@ -175,6 +186,7 @@ pub fn ServerConfig.clone_val(s: ServerConfig) -> ServerConfig {
         enabled: s.enabled
         transport: s.transport.clone_val()
         prefix: s.prefix.clone()
+        account: s.account.clone()
         filters: s.filters.clone()
         auto_restart: s.auto_restart
         lazy_start: s.lazy_start
@@ -199,6 +211,9 @@ pub fn GatewayConfig.clone_val(cfg: GatewayConfig) -> GatewayConfig {
             hot_reload: cfg.gateway.hot_reload
             startup_timeout_ms: cfg.gateway.startup_timeout_ms
             call_timeout_ms: cfg.gateway.call_timeout_ms
+            debug: cfg.gateway.debug
+            debug_log: cfg.gateway.debug_log.clone()
+            debug_capacity: cfg.gateway.debug_capacity
         }
         servers
     }
@@ -224,6 +239,9 @@ pub fn validate_config(cfg: GatewayConfig) fails { ConfigError } {
     }
     if cfg.gateway.traffic_capacity == 0u64 {
         fail cfg_err("gateway.traffic_capacity must be greater than 0")
+    }
+    if cfg.gateway.debug_capacity == 0u64 {
+        fail cfg_err("gateway.debug_capacity must be greater than 0")
     }
     let seen: Map<str, bool> = Map.new()
     for s in cfg.servers {
@@ -264,6 +282,9 @@ pub fn diff_configs(old: GatewayConfig, new: GatewayConfig) -> ConfigDiff {
         || old.gateway.hot_reload != new.gateway.hot_reload
         || old.gateway.startup_timeout_ms != new.gateway.startup_timeout_ms
         || old.gateway.call_timeout_ms != new.gateway.call_timeout_ms
+        || old.gateway.debug != new.gateway.debug
+        || old.gateway.debug_log != new.gateway.debug_log
+        || old.gateway.debug_capacity != new.gateway.debug_capacity
 
     let old_idx: Map<str, u64> = Map.new()
     for i in 0..old.servers.len() {
@@ -297,6 +318,7 @@ pub fn diff_configs(old: GatewayConfig, new: GatewayConfig) -> ConfigDiff {
                     || os.lazy_start != ns.lazy_start
                 let m_changed = os.name != ns.name
                     || os.prefix != ns.prefix
+                    || os.account != ns.account
                     || os.filters != ns.filters
                 if t_changed {
                     transport_changed.push(ns.id.clone())
@@ -318,6 +340,54 @@ pub fn diff_configs(old: GatewayConfig, new: GatewayConfig) -> ConfigDiff {
         metadata_changed
         unchanged
     }
+}
+
+/// Sanitizes `account_label` and constructs a unique server ID (`<base_id>_<slug>`, with `_2`, `_3` if taken).
+pub fn make_account_server_id(base_id: str, account_label: str, existing_ids: [str]) -> str {
+    let raw = std.text.ascii_lower_str(account_label.trim())
+    let slug = ""
+    let last_under = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            slug.push(raw[i..i + 1])
+            last_under = false
+        } else if !last_under && !slug.is_empty() {
+            slug.push("_")
+            last_under = true
+        }
+    }
+    while slug.ends_with("_") {
+        slug = slug[0..slug.len() - 1].clone()
+    }
+    if slug.is_empty() {
+        slug = "account"
+    }
+    let candidate = "${base_id}_$slug"
+    let taken: Map<str, bool> = Map.new()
+    for id in existing_ids {
+        taken.insert(id.clone(), true)
+    }
+    if !taken.contains(candidate) {
+        return candidate
+    }
+    let n: u64 = 2u64
+    loop {
+        let next = "${candidate}_$n"
+        if !taken.contains(next) {
+            return next
+        }
+        n = n + 1u64
+    }
+}
+
+/// Normalizes an HTTP endpoint URL so multi-account servers sharing an endpoint group together.
+pub fn normalize_endpoint_key(url: str) -> str {
+    let trimmed = std.text.ascii_lower_str(url.trim())
+    while trimmed.ends_with("/") {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    trimmed
 }
 
 /// Returns true if header name represents a secret whose value must be masked in UI/logs.
@@ -473,6 +543,10 @@ priv fn parse_toml_server(id: str, tbl: toml.Value) -> ServerConfig fails { Conf
         .Some(p) => .Some(p)
         .None => .None
     }
+    let account: Option<str> = match tbl.get_str("account") {
+        .Some(a) if !a.trim().is_empty() => .Some(a.trim().clone())
+        _ => .None
+    }
     let filters = parse_toml_filters(tbl)
 
     let raw_type = std.text.ascii_lower_str(tbl.get_str("transport") ?? (tbl.get_str("type") ?? ""))
@@ -483,7 +557,10 @@ priv fn parse_toml_server(id: str, tbl: toml.Value) -> ServerConfig fails { Conf
         let url = tbl.get_str("url") ?? ""
         let headers = toml_str_map(tbl, "headers")
         let bearer_env = tbl.get_str("bearer_env")
-        .Http { url, headers, bearer_env }
+        let oauth_client_id = tbl.get_str("oauth_client_id")
+        let oauth_client_secret_env = tbl.get_str("oauth_client_secret_env")
+        let oauth_scopes = toml_str_array(tbl, "oauth_scopes")
+        .Http { url, headers, bearer_env, oauth_client_id, oauth_client_secret_env, oauth_scopes }
     } else {
         let command = tbl.get_str("command") ?? ""
         let args = toml_str_array(tbl, "args")
@@ -498,6 +575,7 @@ priv fn parse_toml_server(id: str, tbl: toml.Value) -> ServerConfig fails { Conf
         enabled
         transport
         prefix
+        account
         filters
         auto_restart
         lazy_start
@@ -534,6 +612,13 @@ pub fn parse_toml(text: str) -> GatewayConfig fails { ConfigError } {
         }
         if gt.get_int("call_timeout_ms") is .Some(ct) && ct > 0 {
             cfg.gateway.call_timeout_ms = ct.to_u64()
+        }
+        if gt.get_bool("debug") is .Some(dbg_on) { cfg.gateway.debug = dbg_on }
+        if gt.get_str("debug_log") is .Some(dl) && !dl.trim().is_empty() {
+            cfg.gateway.debug_log = .Some(dl)
+        }
+        if gt.get_int("debug_capacity") is .Some(dc) && dc > 0 {
+            cfg.gateway.debug_capacity = dc.to_u64()
         }
     }
 
@@ -652,6 +737,11 @@ pub fn encode_toml(cfg: GatewayConfig) -> str {
     out.push("hot_reload = ${cfg.gateway.hot_reload}\n")
     out.push("startup_timeout_ms = ${cfg.gateway.startup_timeout_ms}\n")
     out.push("call_timeout_ms = ${cfg.gateway.call_timeout_ms}\n")
+    out.push("debug = ${cfg.gateway.debug}\n")
+    if cfg.gateway.debug_log is .Some(dl) {
+        out.push("debug_log = \"${escape_toml_str(dl)}\"\n")
+    }
+    out.push("debug_capacity = ${cfg.gateway.debug_capacity}\n")
 
     for s in cfg.servers {
         let key_buf = ""
@@ -663,6 +753,9 @@ pub fn encode_toml(cfg: GatewayConfig) -> str {
         out.push("lazy_start = ${s.lazy_start}\n")
         if s.prefix is .Some(p) {
             out.push("prefix = \"${escape_toml_str(p)}\"\n")
+        }
+        if s.account is .Some(acc) {
+            out.push("account = \"${escape_toml_str(acc)}\"\n")
         }
         match s.transport {
             .Stdio { command, args, cwd, env } => {
@@ -676,11 +769,20 @@ pub fn encode_toml(cfg: GatewayConfig) -> str {
                 }
                 push_toml_kv_table(mut out, "servers.$key_buf.env", env)
             }
-            .Http { url, headers, bearer_env } => {
+            .Http { url, headers, bearer_env, oauth_client_id, oauth_client_secret_env, oauth_scopes } => {
                 out.push("transport = \"http\"\n")
                 out.push("url = \"${escape_toml_str(url)}\"\n")
                 if bearer_env is .Some(be) {
                     out.push("bearer_env = \"${escape_toml_str(be)}\"\n")
+                }
+                if oauth_client_id is .Some(cid) {
+                    out.push("oauth_client_id = \"${escape_toml_str(cid)}\"\n")
+                }
+                if oauth_client_secret_env is .Some(cs) {
+                    out.push("oauth_client_secret_env = \"${escape_toml_str(cs)}\"\n")
+                }
+                if !oauth_scopes.is_empty() {
+                    push_toml_str_array(mut out, "oauth_scopes", oauth_scopes.view_of())
                 }
                 push_toml_kv_table(mut out, "servers.$key_buf.headers", headers)
             }
@@ -762,6 +864,13 @@ priv fn parse_json_server(id: str, obj: std.json.DocNode) -> ServerConfig {
         .Some(p) => p.as_str()
         .None => Option.None
     }
+    let account: Option<str> = match obj.get("account") {
+        .Some(a) => match a.as_str() {
+            .Some(s) if !s.trim().is_empty() => Option.Some(s.trim().clone())
+            _ => Option.None
+        }
+        .None => Option.None
+    }
     let filters = parse_json_filters(obj)
 
     let raw_type = if obj.get("transport") is .Some(t) {
@@ -781,7 +890,16 @@ priv fn parse_json_server(id: str, obj: std.json.DocNode) -> ServerConfig {
             .Some(be) => be.as_str()
             .None => Option.None
         }
-        .Http { url, headers, bearer_env }
+        let oauth_client_id: Option<str> = match obj.get("oauth_client_id") {
+            .Some(c) => c.as_str()
+            .None => Option.None
+        }
+        let oauth_client_secret_env: Option<str> = match obj.get("oauth_client_secret_env") {
+            .Some(cs) => cs.as_str()
+            .None => Option.None
+        }
+        let oauth_scopes = json_str_array(obj, "oauth_scopes")
+        .Http { url, headers, bearer_env, oauth_client_id, oauth_client_secret_env, oauth_scopes }
     } else {
         let command = if obj.get("command") is .Some(c) { c.as_str() ?? "" } else { "" }
         let args = json_str_array(obj, "args")
@@ -799,6 +917,7 @@ priv fn parse_json_server(id: str, obj: std.json.DocNode) -> ServerConfig {
         enabled
         transport
         prefix
+        account
         filters
         auto_restart
         lazy_start
@@ -850,6 +969,17 @@ pub fn parse_json(text: str) -> GatewayConfig fails { ConfigError } {
         }
         if gt.get("call_timeout_ms") is .Some(ct) {
             if ct.as_u64() is .Some(c) && c > 0 { cfg.gateway.call_timeout_ms = c }
+        }
+        if gt.get("debug") is .Some(dv) {
+            if dv.as_bool() is .Some(db) { cfg.gateway.debug = db }
+        }
+        if gt.get("debug_log") is .Some(dlv) {
+            if dlv.as_str() is .Some(ds) && !ds.trim().is_empty() {
+                cfg.gateway.debug_log = .Some(ds)
+            }
+        }
+        if gt.get("debug_capacity") is .Some(dcv) {
+            if dcv.as_u64() is .Some(dc) && dc > 0 { cfg.gateway.debug_capacity = dc }
         }
     }
     if root.get("servers") is .Some(sv) && sv.is_object() {
@@ -918,6 +1048,14 @@ pub fn encode_json(cfg: GatewayConfig) -> str {
     buf.push_u64(cfg.gateway.startup_timeout_ms)
     buf.push_str(",\"call_timeout_ms\":")
     buf.push_u64(cfg.gateway.call_timeout_ms)
+    buf.push_str(",\"debug\":")
+    buf.push_str(if cfg.gateway.debug { "true" } else { "false" })
+    if cfg.gateway.debug_log is .Some(dl) {
+        buf.push_str(",\"debug_log\":")
+        std.json.push_str(mut buf, dl)
+    }
+    buf.push_str(",\"debug_capacity\":")
+    buf.push_u64(cfg.gateway.debug_capacity)
     buf.push_str("},\"servers\":{")
     for i in 0..cfg.servers.len() {
         if i > 0 { buf.push_byte(',') }
@@ -935,6 +1073,10 @@ pub fn encode_json(cfg: GatewayConfig) -> str {
             buf.push_str(",\"prefix\":")
             std.json.push_str(mut buf, p)
         }
+        if s.account is .Some(acc) {
+            buf.push_str(",\"account\":")
+            std.json.push_str(mut buf, acc)
+        }
         match s.transport {
             .Stdio { command, args, cwd, env } => {
                 buf.push_str(",\"transport\":\"stdio\",\"command\":")
@@ -948,12 +1090,24 @@ pub fn encode_json(cfg: GatewayConfig) -> str {
                 buf.push_str(",\"env\":")
                 push_json_str_map(mut buf, env)
             }
-            .Http { url, headers, bearer_env } => {
+            .Http { url, headers, bearer_env, oauth_client_id, oauth_client_secret_env, oauth_scopes } => {
                 buf.push_str(",\"transport\":\"http\",\"url\":")
                 std.json.push_str(mut buf, url)
                 if bearer_env is .Some(be) {
                     buf.push_str(",\"bearer_env\":")
                     std.json.push_str(mut buf, be)
+                }
+                if oauth_client_id is .Some(cid) {
+                    buf.push_str(",\"oauth_client_id\":")
+                    std.json.push_str(mut buf, cid)
+                }
+                if oauth_client_secret_env is .Some(cs) {
+                    buf.push_str(",\"oauth_client_secret_env\":")
+                    std.json.push_str(mut buf, cs)
+                }
+                if !oauth_scopes.is_empty() {
+                    buf.push_str(",\"oauth_scopes\":")
+                    push_json_str_vec(mut buf, oauth_scopes.view_of())
                 }
                 buf.push_str(",\"headers\":")
                 push_json_str_map(mut buf, headers)
@@ -1005,6 +1159,9 @@ pub fn save_config(path: str, cfg: GatewayConfig) needs { std.sys.Fs } fails { C
     }
     let tmp = "$path.tmp"
     try {
+        if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent)?
+        }
         std.sys.write_text(tmp, encoded)?
         std.sys.Fs.rename(tmp, path)?
     } catch {
@@ -1028,6 +1185,8 @@ theme = "dark"
 hot_reload = true
 startup_timeout_ms = 15000
 call_timeout_ms = 30000
+debug = false
+debug_capacity = 1000
 
 # Example local stdio MCP server:
 # [servers.filesystem]
