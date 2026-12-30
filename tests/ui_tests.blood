@@ -1,5 +1,11 @@
 namespace hemogoblin
 
+/// Wrapper matching `ui.Scene.input_with`'s `Cmds`-returning callback signature.
+priv fn ui_on(mut s: UiState, move msg: UiMsg, move cmds: ui.Cmds<UiMsg>) -> ui.Cmds<UiMsg> {
+    ui_update(mut s, move msg, mut cmds)
+    move cmds
+}
+
 priv fn sample_ui_state() -> UiState {
     let cfg = GatewayConfig {}
     cfg.servers.push(ServerConfig {

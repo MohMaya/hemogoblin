@@ -140,7 +140,7 @@ pub fn TrafficRing.record(mut r: TrafficRing, move entry: TrafficEntry) -> u64 {
         response_preview: redact_preview(entry.response_preview)
         error_message: entry.error_message
     }
-    if r.items.len() >= r.capacity {
+    if r.len() >= r.capacity {
         let _ = try r.items.remove(0)
     }
     r.items.push(move stored)

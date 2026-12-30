@@ -297,21 +297,18 @@ priv fn take_stdio_slot(eng: GatewayEngine, server_id: str) -> Option<LiveStdioS
 /// Removes and shuts down a single stdio upstream actor by `server_id`.
 pub fn GatewayEngine.stop_stdio_server(eng: GatewayEngine, server_id: str) {
     match take_stdio_slot(eng, server_id) {
-        .Some(slot) => shutdown_stdio_slot(move slot)
-        .None => ()
-    }
-}
-
-/// Registers a mock server inside `eng` (for deterministic tests and demos).
-pub fn GatewayEngine.register_mock(eng: GatewayEngine, server_id: str, move def: MockServerDef) fails { mcp.Error } {
-    std.sync.Shared.with_mutex(eng.state) { mut st =>
-        st.inventories.insert(server_id.clone(), def.inventory.clone_val())
-        st.mocks.insert(server_id.clone(), move def)
-        st.statuses.insert(server_id.clone(), .Connected)
-        if !st.metrics.contains(server_id) {
-            st.metrics.insert(server_id.clone(), ServerMetrics.new())
+        .Some(slot) => {
+            std.sync.Shared.with_mutex(eng.state) { mut st =>
+                if st.metrics.get_view(server_id) is .Some(existing) && existing.pid == slot.pid {
+                    let updated = existing.clone_val()
+                    updated.pid = .None
+                    updated.rss_kb = .None
+                    st.metrics.insert(server_id.clone(), move updated)
+                }
+            }
+            shutdown_stdio_slot(move slot)
         }
-        st.rebuild_catalog()?
+        .None => ()
     }
 }
 
@@ -469,18 +466,18 @@ pub fn GatewayEngine.refresh_rss(eng: GatewayEngine) needs { std.sys.Fs, Process
             pids.push((sid.clone(), m.pid))
         }
     }
-    let rss_updates: Vec<(str, Option<u64>)> = []
+    let rss_updates: Vec<(str, Option<i32>, Option<u64>)> = []
     for (sid, pid) in pids {
         let r: Option<u64> = if pid is .Some(_) { read_process_rss_kb(pid) } else { .None }
-        rss_updates.push((sid.clone(), r))
+        rss_updates.push((sid.clone(), pid, r))
     }
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         let srv_sum: u64 = 0u64
-        for (sid, r_opt) in rss_updates {
-            if r_opt is .Some(kb) {
-                srv_sum = srv_sum + kb
-            }
-            if st.metrics.get_view(sid) is .Some(existing) {
+        for (sid, pid, r_opt) in rss_updates {
+            if st.metrics.get_view(sid) is .Some(existing) && existing.pid == pid {
+                if r_opt is .Some(kb) {
+                    srv_sum = srv_sum + kb
+                }
                 let updated = existing.clone_val()
                 updated.rss_kb = r_opt
                 st.metrics.insert(sid.clone(), move updated)
@@ -2397,10 +2394,17 @@ pub fn serve_gateway_http(
         drain_ms: 500u64
     }
     eng.refresh_rss()
+    let last_sample = std.sys.Clock.now()
     provide {
         GatewayHttpApp(app_state, app_pool, app_stop, app_gens, app_oauth_threads, app_bridge, endpoint)
     } {
         http.serve_on(listener, opts) { _ =>
+            // Keep diagnostics live even when configuration watching is disabled.
+            let now = std.sys.Clock.now()
+            if now.saturating_sub(last_sample) >= 1_000_000_000u64 {
+                eng.refresh_rss()
+                last_sample = now
+            }
             if (stop_ref.with { a => a.load(.Acquire) }) { .Stop } else { .Continue }
         }?
     }
@@ -2573,33 +2577,28 @@ pub fn watch_config_loop(
     let _ = w.attach(dir)
     let events: Vec<watch.Event> = []
     let batch_paths: Vec<str> = []
-    let rss_ticks: u64 = 0u64
     while !eng.should_stop() {
         events.clear()
         let count_res = try w.next_batch(mut events, 150u64)
         if count_res is .Ok(n) && n > 0 {
             let dbg_on = eng.is_debug_enabled()
-            let cur_dbg_log: Option<str> = if dbg_on {
-                std.sync.Shared.with_mutex(eng.state) { mut st => st.debug.log_path.clone() }
-            } else {
-                initial_dbg_log.clone()
-            }
             let sp = DebugSpan.begin(dbg_on)
             batch_paths.clear()
             for ev in events {
                 batch_paths.push(ev.path.clone())
             }
-            let (hit, relevant) = classify_watch_batch(batch_paths.view_of(), config_path, cur_dbg_log)
+            let (hit, relevant) = if dbg_on {
+                let current_log = std.sync.Shared.with_mutex(eng.state) { mut st => st.debug.log_path.clone() }
+                classify_watch_batch(batch_paths.view_of(), config_path, current_log)
+            } else {
+                classify_watch_batch(batch_paths.view_of(), config_path, initial_dbg_log)
+            }
             if hit {
                 let _ = eng.reload_from_disk_with_env(config_path, parent_env)
             }
             if dbg_on && (hit || relevant > 0u64) {
                 eng.record_debug("watch", "watch.batch", dir, "ok", sp.finish(), "events=$relevant matched=$hit")
             }
-        }
-        rss_ticks = rss_ticks + 1u64
-        if rss_ticks % 10u64 == 0u64 {
-            eng.refresh_rss()
         }
         if eng.is_debug_enabled() {
             eng.flush_debug_sink()

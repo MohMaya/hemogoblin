@@ -1,5 +1,18 @@
 namespace hemogoblin
 
+/// Registers a mock server inside `eng` (for deterministic tests and demos).
+pub fn GatewayEngine.register_mock(eng: GatewayEngine, server_id: str, move def: MockServerDef) fails { mcp.Error } {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.inventories.insert(server_id.clone(), def.inventory.clone())
+        st.mocks.insert(server_id.clone(), move def)
+        st.statuses.insert(server_id.clone(), .Connected)
+        if !st.metrics.contains(server_id) {
+            st.metrics.insert(server_id.clone(), ServerMetrics.new())
+        }
+        st.rebuild_catalog()?
+    }
+}
+
 priv fn make_test_inv(tool_names: [str], res_uri: str, prompt_name: str) -> ServerInventory {
     let inv = ServerInventory.new()
     for tn in tool_names {
@@ -183,6 +196,7 @@ for line in sys.stdin:
         let assert .Some(py_m) = snap.metrics.get_view("py")
         let assert .Some(py_rss) = py_m.rss_kb
         assert py_rss > 0u64
+        assert snap.total_server_rss_kb == py_rss
         assert snap.routes.context.active_tools == 1u64
         assert snap.routes.context.suppressed_tools == 1u64
         assert snap.routes.tools.contains("py__hello")
@@ -194,6 +208,13 @@ for line in sys.stdin:
             _ => ""
         }
         assert txt == "hello hemogoblin from py"
+
+        eng.toggle_server("py")
+        let stopped = eng.snapshot()
+        assert stopped.total_server_rss_kb == 0u64
+        let assert .Some(metrics) = stopped.metrics.get_view("py")
+        assert metrics.pid == .None
+        assert metrics.rss_kb == .None
 
         eng.shutdown_stdio_all()
     }

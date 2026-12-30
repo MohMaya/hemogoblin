@@ -499,9 +499,3 @@ pub fn ui_update(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
         .DismissToast => s.toast = .None
     }
 }
-
-/// Wrapper matching `ui.Scene.input_with`'s `Cmds`-returning callback signature.
-pub fn ui_on(mut s: UiState, move msg: UiMsg, move cmds: ui.Cmds<UiMsg>) -> ui.Cmds<UiMsg> {
-    ui_update(mut s, move msg, mut cmds)
-    move cmds
-}

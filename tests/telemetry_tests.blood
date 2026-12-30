@@ -78,6 +78,8 @@ test "read_process_rss_kb returns non-zero RSS for self and current pid" {
         assert kb > 0u64
         let assert .Some(pid_kb) = read_process_rss_kb(.Some(std.os.current_pid().to_i32()))
         assert pid_kb > 0u64
+        assert read_process_rss_kb(.Some(0i32)) == .None
+        assert read_process_rss_kb(.Some(2147483647i32)) == .None
         assert read_process_rss_kb(.Some(-1i32)) == .None
     }
 }
