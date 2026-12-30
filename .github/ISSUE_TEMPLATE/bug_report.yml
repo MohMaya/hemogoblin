@@ -1,0 +1,52 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Hemogoblin
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+      placeholder: Describe the issue...
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options:
+        - ui (native desktop UI)
+        - serve (Streamable HTTP)
+        - stdio (JSON-RPC bridge)
+        - import
+        - inspect
+        - init
+        - build / compile
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Environment
+      description: OS, architecture, Hemogoblin version, Blood version, and C compiler (e.g. clang-20).
+      placeholder: Ubuntu 24.04 x86_64 · hemogoblin 0.1.0 · blood v0.0.28 · clang-20
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Minimal steps or redacted config snippet (remove all tokens and secrets!).
+      placeholder: |
+        1. Run `hemogoblin ...`
+        2. Send ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / stderr output
+      description: Paste any relevant stderr or `/api/status` output (redacted).
+      render: text

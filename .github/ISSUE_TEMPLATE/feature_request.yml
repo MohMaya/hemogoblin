@@ -1,0 +1,26 @@
+name: Feature Request
+description: Suggest an improvement, importer, filter rule, or UI enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or friction does this solve?
+      placeholder: Describe the problem...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should Hemogoblin behave, look, or be configured?
+      placeholder: Describe your idea...
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or alternative designs you considered.
