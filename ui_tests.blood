@@ -1,0 +1,195 @@
+namespace hemogoblin
+
+priv fn sample_ui_state() -> UiState {
+    let cfg = GatewayConfig {}
+    cfg.servers.push(ServerConfig {
+        id: "fs"
+        name: "Filesystem"
+        transport: .Stdio { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "."] }
+        filters: FilterConfig { deny_tools: ["delete_file"] }
+    })
+    cfg.servers.push(ServerConfig {
+        id: "context7"
+        name: "Context7"
+        transport: .Http { url: "https://mcp.context7.com/mcp", headers: Map.new(), bearer_env: .Some("CONTEXT7_API_KEY") }
+    })
+
+    let statuses: Map<str, ServerStatus> = Map.new()
+    statuses.insert("fs", .Connected)
+    statuses.insert("context7", .Connected)
+
+    let metrics: Map<str, ServerMetrics> = Map.new()
+    let m1 = ServerMetrics.new()
+    m1.pid = .Some(12345i32)
+    m1.rss_kb = .Some(48_200u64)
+    m1.record_call(.Ok, 840u64, 128u64, 512u64, .None)
+    metrics.insert("fs", move m1)
+    let m2 = ServerMetrics.new()
+    m2.record_call(.Error, 15_200u64, 64u64, 128u64, .Some("rate limited"))
+    metrics.insert("context7", move m2)
+
+    let routes = RouteTable {}
+    let t1 = ToolRoute {
+        public_name: "fs__read_file"
+        server_id: "fs"
+        upstream_name: "read_file"
+        description: "Read a file from the local workspace."
+        enabled: true
+        schema_bytes: 160u64
+        est_tokens: 55u64
+        input_schema_json: "{\"type\":\"object\"}"
+    }
+    let t2 = ToolRoute {
+        public_name: "fs__delete_file"
+        server_id: "fs"
+        upstream_name: "delete_file"
+        description: "Delete a file permanently."
+        enabled: false
+        schema_bytes: 120u64
+        est_tokens: 42u64
+        input_schema_json: "{\"type\":\"object\"}"
+    }
+    let t3 = ToolRoute {
+        public_name: "context7__query_docs"
+        server_id: "context7"
+        upstream_name: "query_docs"
+        description: "Query live framework documentation."
+        enabled: true
+        schema_bytes: 200u64
+        est_tokens: 68u64
+        input_schema_json: "{\"type\":\"object\"}"
+    }
+    routes.tools.insert(t1.public_name.clone(), t1.clone())
+    routes.tools.insert(t2.public_name.clone(), t2.clone())
+    routes.tools.insert(t3.public_name.clone(), t3.clone())
+    routes.tool_list.push(move t1)
+    routes.tool_list.push(move t2)
+    routes.tool_list.push(move t3)
+    routes.context.active_tools = 2u64
+    routes.context.suppressed_tools = 1u64
+    routes.context.total_active_tokens = 123u64
+    routes.context.total_saved_tokens = 42u64
+    routes.context.per_server.push(ServerContextStats { server_id: "fs", active_tokens: 55u64, suppressed_tokens: 42u64, active_tool_count: 1u64, total_tool_count: 2u64 })
+    routes.context.per_server.push(ServerContextStats { server_id: "context7", active_tokens: 68u64, suppressed_tokens: 0u64, active_tool_count: 1u64, total_tool_count: 1u64 })
+
+    let traffic: Vec<TrafficEntry> = [
+        TrafficEntry {
+            seq: 2u64, timestamp_ms: 1735574002000u64, transport: .Http, server_id: "context7",
+            method: "tools/call", target: "context7__query_docs", status: .Error, latency_us: 15200u64,
+            req_bytes: 64u64, res_bytes: 128u64, est_tokens: 48u64,
+            request_preview: "{\"library\":\"blood\"}", response_preview: "rate limited", error_message: .Some("rate limited")
+        },
+        TrafficEntry {
+            seq: 1u64, timestamp_ms: 1735574001000u64, transport: .Stdio, server_id: "fs",
+            method: "tools/call", target: "fs__read_file", status: .Ok, latency_us: 840u64,
+            req_bytes: 128u64, res_bytes: 512u64, est_tokens: 160u64,
+            request_preview: "{\"path\":\"README.md\"}", response_preview: "# Hemogoblin", error_message: .None
+        },
+    ]
+
+    let stderr_tails: Map<str, str> = Map.new()
+    stderr_tails.insert("fs", "filesystem server ready on stdio\n")
+
+    let snap = GatewaySnapshot {
+        config: cfg
+        config_path: .Some("hemogoblin.toml")
+        statuses
+        metrics
+        routes
+        traffic
+        stderr_tails
+        protocol_versions: Map.new()
+        gateway_rss_kb: .Some(3_890u64)
+        total_server_rss_kb: 48_200u64
+        revision: 1u64
+        last_reload_error: .None
+        listening: true
+        bound_port: 7420u16
+        started_at_ms: 1735574000000u64
+    }
+
+    let imports: Vec<ImportResult> = [
+        ImportResult { source: .OpenCode, source_path: "~/.config/opencode/opencode.json", found: true, servers: [ServerConfig { id: "fs", name: "fs", transport: .Stdio { command: "npx" } }], warnings: [] },
+        ImportResult { source: .ClaudeDesktop, source_path: "~/.config/Claude/claude_desktop_config.json", found: false, servers: [], warnings: [] },
+    ]
+    UiState.new(move snap, move imports)
+}
+
+test "all 6 panes and both modals render in Dark and Light themes without panics" {
+    let panes: [Pane; 6] = [.Overview, .Servers, .Tools, .Inspector, .Import, .Settings]
+    let themes: [ThemeMode; 2] = [.Dark, .Light]
+
+    for theme in themes {
+        for pane in panes {
+            let s = sample_ui_state()
+            s.theme = theme
+            s.pane = pane
+            let w = ui.Scene.open<UiMsg>(512, 1120.0, 720.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+            assert w.slab.v.decl.len() > 10u64
+        }
+
+        // Quick-Find modal
+        let s_qf = sample_ui_state()
+        s_qf.theme = theme
+        s_qf.quick_find_open = true
+        let w_qf = ui.Scene.open<UiMsg>(512, 1120.0, 720.0)
+        let sh_qf = ui.FakeShell {}
+        let _ = w_qf.step_with(s_qf, mut sh_qf, ui.OutlineText {}, draw_app)
+        assert w_qf.slab.v.decl.len() > 10u64
+
+        // Add Server modal
+        let s_add = sample_ui_state()
+        s_add.theme = theme
+        s_add.add_server_open = true
+        let w_add = ui.Scene.open<UiMsg>(512, 1120.0, 720.0)
+        let sh_add = ui.FakeShell {}
+        let _ = w_add.step_with(s_add, mut sh_add, ui.OutlineText {}, draw_app)
+        assert w_add.slab.v.decl.len() > 10u64
+    }
+}
+
+test "UI interactions drive pane navigation, tool context savings, two-step delete, quick-find, and theme toggle" {
+    let s = sample_ui_state()
+    let w = ui.Scene.open<UiMsg>(512, 1120.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+
+    // Navigate via sidebar to Tools & Context
+    let nav_tools = ui.key("root").child("shell").child("sidebar").child("nav").child("nav_tools")
+    w.input_with(mut s, .Activate { id: nav_tools }, draw_app, ui_on)
+    assert s.pane == .Tools
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+
+    // Toggle tool off and verify active tokens drop & saved tokens increase
+    let active_before = s.snapshot.routes.context.total_active_tokens
+    let saved_before = s.snapshot.routes.context.total_saved_tokens
+    let cmds = ui.Cmds.new<UiMsg>()
+    let _ = ui_on(mut s, .ToggleTool { server_id: "fs", upstream_name: "read_file" }, move cmds)
+    assert s.snapshot.routes.context.total_active_tokens < active_before
+    assert s.snapshot.routes.context.total_saved_tokens > saved_before
+
+    // Two-step destructive delete confirmation
+    let cmds2 = ui.Cmds.new<UiMsg>()
+    let _ = ui_on(mut s, .SelectPane { pane: .Servers }, move cmds2)
+    let cmds3 = ui.Cmds.new<UiMsg>()
+    let _ = ui_on(mut s, .ArmDeleteServer { id: "fs" }, move cmds3)
+    assert s.snapshot.config.servers.len() == 2
+    assert s.armed_delete_server == .Some("fs")
+    let cmds4 = ui.Cmds.new<UiMsg>()
+    let _ = ui_on(mut s, .ConfirmDeleteServer { id: "fs" }, move cmds4)
+    assert s.snapshot.config.servers.len() == 1
+    assert s.armed_delete_server.is_none()
+
+    // Quick-Find open & Escape close
+    w.input_with(mut s, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, draw_app, ui_on)
+    assert s.quick_find_open
+    w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw_app, ui_on)
+    assert !s.quick_find_open
+
+    // Theme switch
+    let cmds5 = ui.Cmds.new<UiMsg>()
+    let _ = ui_on(mut s, .SetTheme { theme: .Light }, move cmds5)
+    assert s.theme == .Light
+}

@@ -1,0 +1,45 @@
+# Hemogoblin — Hungry for context. Not RAM.
+# Copy to hemogoblin.toml or run `hemogoblin init`.
+# Changes hot-reload automatically without restarting unchanged servers.
+
+[gateway]
+host = "127.0.0.1"
+port = 7420
+endpoint = "/mcp"
+separator = "__"
+max_message_bytes = 16777216
+traffic_capacity = 500
+theme = "dark"
+hot_reload = true
+startup_timeout_ms = 15000
+call_timeout_ms = 30000
+
+# Example local stdio MCP server:
+# [servers.filesystem]
+# name = "Filesystem"
+# enabled = true
+# transport = "stdio"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# prefix = "fs"
+# auto_restart = true
+# lazy_start = false
+#
+# [servers.filesystem.env]
+# LOG_LEVEL = "warn"
+#
+# [servers.filesystem.filters]
+# allow_tools = ["read_*", "list_*", "search_*"]
+# deny_tools = ["delete_*", "write_*"]
+# disabled_tools = []
+
+# Example remote Streamable HTTP MCP server:
+# [servers.context7]
+# name = "Context7"
+# enabled = true
+# transport = "http"
+# url = "https://mcp.context7.com/mcp"
+# bearer_env = "CONTEXT7_API_KEY"
+#
+# [servers.context7.headers]
+# X-Client = "hemogoblin"

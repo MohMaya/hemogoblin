@@ -1,0 +1,149 @@
+namespace hemogoblin
+
+priv fn sidebar_item(
+    mut v: ui.View<UiMsg>,
+    key: str,
+    label: str,
+    badge_text: Option<str>,
+    badge_is_danger: bool,
+    selected: bool,
+    p: HexPalette,
+    move msg: UiMsg,
+) {
+    let bg = if selected { p.surface_selected } else { ui.Color.from_rgb(0x000000u32, 0.0) }
+    let fg = if selected { p.text_base } else { p.text_muted }
+    let row_st = v.style(
+        ui.Style.plain()
+            .with_bg(bg)
+            .with_radius(SIDEBAR_RADIUS)
+            .with_corners(.Rounded)
+            .with_pad(ui.Insets.xy(10.0, 6.0))
+    )
+    let font = if selected { font_row_title() } else { font_ui() }
+    let lbl_st = v.style(ui.Style.plain().with_font(font).with_color(fg))
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(SIDEBAR_ITEM_H), align: .Center, gap: 8.0, style: row_st }) { mut v =>
+        v.on_click(move msg)
+        let dot_color = if selected { p.accent } else { p.text_faint.with_alpha(0.35) }
+        hemo_status_dot(mut v, "dot", dot_color, 6.0)
+        v.text("lbl", label, lbl_st)
+        v.space()
+        if badge_text is .Some(bt) {
+            let b_fg = if badge_is_danger { p.danger } else { p.text_muted }
+            let b_bg = if badge_is_danger { p.danger.with_alpha(0.14) } else { p.surface_raised }
+            hemo_pill(mut v, "badge", bt, b_fg, b_bg)
+        }
+    }
+}
+
+/// Renders the deep-background `216 pt` Hex/OpenCode navigation sidebar.
+pub fn draw_sidebar(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
+    let side_st = v.style(
+        ui.Style.plain()
+            .with_bg(p.bg_deep)
+            .with_pad(ui.Insets.xy(8.0, 10.0))
+    )
+    let brand_st = v.style(ui.Style.plain().with_font(ui.Font.sized(14.0, ui.FACE_SEMIBOLD)).with_color(p.text_base))
+    let tagline_st = v.style(ui.Style.plain().with_font(font_meta()).with_color(p.text_faint))
+    let search_st = v.style(
+        ui.Style.plain()
+            .with_bg(p.surface_card)
+            .with_border(1.0, p.border_muted)
+            .with_radius(SIDEBAR_RADIUS)
+            .with_corners(.Rounded)
+            .with_pad(ui.Insets.xy(10.0, 6.0))
+    )
+    let search_txt_st = v.style(ui.Style.plain().with_font(font_desc()).with_color(p.text_muted))
+    let kbd_st = v.style(ui.Style.plain().with_font(font_meta()).with_color(p.text_faint))
+    let foot_st = v.style(
+        ui.Style.plain()
+            .with_bg(p.surface_card)
+            .with_border(1.0, p.border_muted)
+            .with_radius(R_LG)
+            .with_corners(.Rounded)
+            .with_pad_all(10.0)
+    )
+    let foot_lbl_st = v.style(ui.Style.plain().with_font(font_meta_medium()).with_color(p.text_base))
+    let foot_meta_st = v.style(ui.Style.plain().with_font(font_meta()).with_color(p.text_muted))
+
+    let connected_count: u64 = 0
+    for srv in s.snapshot.config.servers {
+        if s.snapshot.statuses.get_view(srv.id) is .Some(.Connected) {
+            connected_count = connected_count + 1
+        }
+    }
+    let error_count: u64 = 0
+    for entry in s.snapshot.traffic {
+        if entry.status != .Ok {
+            error_count = error_count + 1
+        }
+    }
+    let total_srv = s.snapshot.config.servers.len()
+    let srv_badge: Option<str> = if total_srv > 0 { .Some("$connected_count/$total_srv") } else { .None }
+    let tool_badge: Option<str> = if s.snapshot.routes.context.active_tools > 0 {
+        .Some("${s.snapshot.routes.context.active_tools}")
+    } else {
+        .None
+    }
+    let insp_badge: Option<str> = if error_count > 0 {
+        .Some("$error_count err")
+    } else if !s.snapshot.traffic.is_empty() {
+        .Some("${s.snapshot.traffic.len()}")
+    } else {
+        .None
+    }
+
+    v.col("sidebar", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill, gap: 10.0, style: side_st }) { mut v =>
+        // Brand header
+        v.row("brand", ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
+            hemo_status_dot(mut v, "logo_dot", p.accent, 10.0)
+            v.col("brand_text", ui.Box { gap: 1.0 }) { mut v =>
+                v.text("name", "Hemogoblin", brand_st)
+                v.text("tag", "MCP Gateway", tagline_st)
+            }
+        }
+
+        // 32 pt Search bar triggering ⌘K quick find
+        v.row("quick_search", ui.Box { w: .Fill, h: .Fixed(SIDEBAR_SEARCH_H), align: .Center, gap: 6.0, style: search_st }) { mut v =>
+            v.on_click(.OpenQuickFind)
+            v.text("placeholder", "Search…", search_txt_st)
+            v.space()
+            v.text("kbd", "⌘K", kbd_st)
+        }
+
+        // Primary navigation
+        v.col("nav", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            sidebar_item(mut v, "nav_overview", "Overview", .None, false, s.pane == .Overview, p, .SelectPane { pane: .Overview })
+            sidebar_item(mut v, "nav_servers", "Servers", srv_badge, false, s.pane == .Servers, p, .SelectPane { pane: .Servers })
+            sidebar_item(mut v, "nav_tools", "Tools & Context", tool_badge, false, s.pane == .Tools, p, .SelectPane { pane: .Tools })
+            sidebar_item(mut v, "nav_inspector", "Inspector", insp_badge, error_count > 0, s.pane == .Inspector, p, .SelectPane { pane: .Inspector })
+            sidebar_item(mut v, "nav_import", "Import", .None, false, s.pane == .Import, p, .SelectPane { pane: .Import })
+            sidebar_item(mut v, "nav_settings", "Settings", .None, false, s.pane == .Settings, p, .SelectPane { pane: .Settings })
+        }
+
+        v.space()
+
+        // Footer telemetry pill (real gateway state, RAM, active tokens)
+        v.col("footer", ui.Box { w: .Fill, gap: 6.0, style: foot_st }) { mut v =>
+            let live_color = if s.snapshot.listening { p.ok } else { p.warn }
+            let live_text = if s.snapshot.listening {
+                "Listening :${s.snapshot.bound_port}"
+            } else {
+                "Starting :${s.snapshot.config.gateway.port}"
+            }
+            v.row("live_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                hemo_status_dot(mut v, "live_dot", live_color, 7.0)
+                v.text("live_lbl", live_text, foot_lbl_st)
+            }
+            v.row("ram_row", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.text("ram_k", "RAM", foot_meta_st)
+                v.space()
+                v.text("ram_v", format_rss_kb(s.snapshot.gateway_rss_kb), foot_lbl_st)
+            }
+            v.row("ctx_row", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.text("ctx_k", "Context", foot_meta_st)
+                v.space()
+                v.text("ctx_v", "${s.snapshot.routes.context.total_active_tokens} tok", foot_lbl_st)
+            }
+        }
+    }
+}

@@ -1,0 +1,195 @@
+namespace hemogoblin
+
+priv fn make_test_inv(tool_names: [str], res_uri: str, prompt_name: str) -> ServerInventory {
+    let inv = ServerInventory.new()
+    for tn in tool_names {
+        let sc = match try mcp.Schema.parse(r#"{"type":"object","properties":{"x":{"type":"string"}}}"#) {
+            .Ok(s) => s
+            .Err(_) => mcp.Schema.empty_object()
+        }
+        inv.tools.push(mcp.Tool.new(tn.clone(), "Tool $tn", move sc))
+    }
+    inv.resources.push(mcp.Resource {
+        uri: res_uri.clone()
+        name: "res"
+        title: .None
+        description: .Some("Test resource")
+        mime_type: .Some("text/plain")
+        size: .None
+    })
+    inv.prompts.push(mcp.Prompt {
+        name: prompt_name.clone()
+        title: .None
+        description: .Some("Test prompt")
+        arguments: []
+    })
+    inv
+}
+
+test "gateway routes tools, resources, prompts, filters live, and records traffic" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, http.Client.Stub(http.ClientStubConfig {}) } {
+        let cfg = GatewayConfig {}
+        cfg.servers.push(ServerConfig {
+            id: "alpha"
+            name: "Alpha"
+            transport: .Stdio { command: "alpha" }
+            filters: FilterConfig { deny_tools: ["secret"] }
+        })
+        cfg.servers.push(ServerConfig {
+            id: "beta"
+            name: "Beta"
+            transport: .Http { url: "http://127.0.0.1:19999/mcp" }
+        })
+        let eng = GatewayEngine.new(move cfg, .None)?
+        defer eng.release()
+        eng.register_mock("alpha", MockServerDef {
+            inventory: make_test_inv(["echo", "secret"], "alpha://note", "greet")
+            reply_prefix: "alpha"
+            resource_text: "alpha-body"
+            prompt_text: "alpha-prompt"
+        })?
+        eng.register_mock("beta", MockServerDef {
+            inventory: make_test_inv(["ping"], "beta://status", "help")
+            reply_prefix: "beta"
+            resource_text: "beta-body"
+            prompt_text: "beta-prompt"
+        })?
+
+        let snap0 = eng.snapshot()
+        assert snap0.routes.context.active_tools == 2u64
+        assert snap0.routes.context.suppressed_tools == 1u64
+        let saved_before = snap0.routes.context.total_saved_tokens
+
+        let r1 = eng.dispatch_tool_call(.Http, "alpha__echo", "{\"x\":\"hi\"}")
+        assert !r1.is_error()
+        let r2 = eng.dispatch_tool_call(.Stdio, "beta__ping", "{}")
+        assert !r2.is_error()
+        let denied = eng.dispatch_tool_call(.Http, "alpha__secret", "{}")
+        assert denied.is_error()
+
+        let rr = eng.dispatch_read_resource(.Http, "alpha://note")?
+        assert rr.len() == 1
+        let pr = eng.dispatch_get_prompt(.Stdio, "beta__help", [])?
+        assert pr.messages.len() == 1
+
+        // Toggle tool off live and verify context savings rise.
+        eng.toggle_tool("alpha", "echo")
+        let snap1 = eng.snapshot()
+        assert snap1.routes.context.active_tools == 1u64
+        assert snap1.routes.context.total_saved_tokens > saved_before
+        assert snap1.traffic.len() == 5u64
+        assert snap1.traffic[0].method == "prompts/get"
+
+        // Health & status JSON must be valid JSON.
+        let health = build_health_json(snap1)
+        let status = build_status_json(snap1)
+        assert (try std.json.Doc.parse(health)).is_ok()
+        assert (try std.json.Doc.parse(status)).is_ok()
+    }
+}
+
+test "gateway reload_from_disk applies valid TOML and preserves last-good config on bad TOML" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, http.Client.Stub(http.ClientStubConfig {}) } {
+        let tmp = std.r#test.TempDir.with_prefix("hemo-reload-")?
+        defer { let _ = try tmp.close() }
+        let cfg_path = tmp.join("hemogoblin.toml")?
+        let good1 = "[gateway]\nport = 7421\nseparator = \"__\"\n"
+        std.sys.write_text(cfg_path, good1)?
+
+        let cfg = load_config(cfg_path)?
+        let eng = GatewayEngine.new(move cfg, .Some(cfg_path.clone()))?
+        defer eng.release()
+        assert eng.snapshot().config.gateway.port == 7421u16
+
+        // Invalid TOML must NOT clobber good config.
+        std.sys.write_text(cfg_path, "[gateway\nbroken = !!!")?
+        let ok_bad = eng.reload_from_disk(cfg_path)
+        assert !ok_bad
+        let snap_bad = eng.snapshot()
+        assert snap_bad.config.gateway.port == 7421u16
+        assert snap_bad.last_reload_error.is_some()
+
+        // Valid update clears error and applies change.
+        std.sys.write_text(cfg_path, "[gateway]\nport = 7422\nseparator = \"::\"\n")?
+        let ok_good = eng.reload_from_disk(cfg_path)
+        assert ok_good
+        let snap_good = eng.snapshot()
+        assert snap_good.config.gateway.port == 7422u16
+        assert snap_good.config.gateway.separator == "::"
+        assert snap_good.last_reload_error.is_none()
+    }
+}
+
+test "gateway connects to a real upstream stdio MCP subprocess and routes tools/call" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, http.Client.Stub(http.ClientStubConfig {}) } {
+        let tmp = std.r#test.TempDir.with_prefix("hemo-stdio-")?
+        defer { let _ = try tmp.close() }
+        let script = tmp.join("mock_mcp.py")?
+        let py = r#"import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    if method == "server/discover":
+        out = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}}
+    elif method == "initialize":
+        out = {"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
+            "serverInfo": {"name": "py-mock", "version": "1.0"}
+        }}
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        out = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+            {"name": "hello", "description": "Says hi", "inputSchema": {"type": "object", "properties": {"who": {"type": "string"}}}},
+            {"name": "blocked", "description": "Filtered out", "inputSchema": {"type": "object", "properties": {}}}
+        ]}}
+    elif method == "resources/list":
+        out = {"jsonrpc": "2.0", "id": mid, "result": {"resources": []}}
+    elif method == "resources/templates/list":
+        out = {"jsonrpc": "2.0", "id": mid, "result": {"resourceTemplates": []}}
+    elif method == "prompts/list":
+        out = {"jsonrpc": "2.0", "id": mid, "result": {"prompts": []}}
+    elif method == "tools/call":
+        args = msg.get("params", {}).get("arguments", {})
+        who = args.get("who", "world")
+        out = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": f"hello {who} from py"}]}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+"#
+        std.sys.write_text(script, py)?
+
+        let cfg = GatewayConfig {}
+        cfg.servers.push(ServerConfig {
+            id: "py"
+            name: "Python Mock"
+            transport: .Stdio { command: "python3", args: [script] }
+            filters: FilterConfig { deny_tools: ["blocked"] }
+        })
+        let eng = GatewayEngine.new(move cfg, .None)?
+        defer eng.release()
+        eng.connect_server("py")
+
+        let snap = eng.snapshot()
+        assert snap.statuses.lookup("py") == .Some(.Connected)
+        assert snap.routes.context.active_tools == 1u64
+        assert snap.routes.context.suppressed_tools == 1u64
+        assert snap.routes.tools.contains("py__hello")
+
+        let res = eng.dispatch_tool_call(.Http, "py__hello", "{\"who\":\"hemogoblin\"}")
+        assert !res.is_error()
+        let txt = match res.content[0] {
+            .Text { text } => text
+            _ => ""
+        }
+        assert txt == "hello hemogoblin from py"
+
+        eng.shutdown_stdio_all()
+    }
+}

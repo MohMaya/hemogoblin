@@ -1,0 +1,1454 @@
+namespace hemogoblin
+
+/// Pure, cloneable snapshot of gateway state consumed by the desktop UI and CLI `inspect`.
+pub struct GatewaySnapshot {
+    pub config: GatewayConfig
+    pub config_path: Option<str>
+    pub statuses: Map<str, ServerStatus>
+    pub metrics: Map<str, ServerMetrics>
+    pub routes: RouteTable
+    pub traffic: Vec<TrafficEntry>
+    pub stderr_tails: Map<str, str>
+    pub protocol_versions: Map<str, str>
+    pub gateway_rss_kb: Option<u64>
+    pub total_server_rss_kb: u64
+    pub revision: u64
+    pub last_reload_error: Option<str>
+    pub listening: bool
+    pub bound_port: u16
+    pub started_at_ms: u64
+}
+
+/// Core mutable gateway state protected by a `Mutex`.
+pub struct GatewayState {
+    pub config: GatewayConfig
+    pub config_path: Option<str> = .None
+    pub routes: RouteTable = RouteTable {}
+    pub catalog: mcp.Catalog
+    pub statuses: Map<str, ServerStatus> = Map.new()
+    pub inventories: Map<str, ServerInventory> = Map.new()
+    pub metrics: Map<str, ServerMetrics> = Map.new()
+    pub stderr_tails: Map<str, str> = Map.new()
+    pub protocol_versions: Map<str, str> = Map.new()
+    pub http_clients: Map<str, mcp.http.Client> = Map.new()
+    pub mocks: Map<str, MockServerDef> = Map.new()
+    pub traffic: TrafficRing
+    pub gateway_rss_kb: Option<u64> = .None
+    pub started_at_ms: u64 = 0u64
+    pub revision: u64 = 1u64
+    pub last_reload_error: Option<str> = .None
+    pub listening: bool = false
+    pub bound_port: u16 = 0u16
+}
+
+/// Linear shared handle to a running `GatewayEngine` (safe across UI, HTTP, stdio, and watcher threads).
+pub linear struct GatewayEngine {
+    pub state: std.sync.Shared<std.sync.Mutex<GatewayState>>
+    pub stdio_pool: std.sync.Shared<std.sync.Mutex<Vec<LiveStdioSlot>>>
+    pub stop_flag: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// Clones the `RouteTable` for lock-free reads and UI snapshots.
+pub fn RouteTable.clone_val(r: RouteTable) -> RouteTable {
+    let tools: Map<str, ToolRoute> = Map.new()
+    for (k, v) in r.tools.entries() {
+        tools.insert(k.clone(), v.clone())
+    }
+    let prompts: Map<str, PromptRoute> = Map.new()
+    for (k, v) in r.prompts.entries() {
+        prompts.insert(k.clone(), v.clone())
+    }
+    let resources: Map<str, ResourceRoute> = Map.new()
+    for (k, v) in r.resources.entries() {
+        resources.insert(k.clone(), v.clone())
+    }
+    RouteTable {
+        tools
+        tool_list: r.tool_list.clone()
+        prompts
+        resources
+        resource_template_servers: r.resource_template_servers.clone()
+        context: r.context.clone()
+    }
+}
+
+/// Clones a `Map<str, ServerStatus>`.
+priv fn clone_status_map(m: Map<str, ServerStatus>) -> Map<str, ServerStatus> {
+    let out: Map<str, ServerStatus> = Map.new()
+    for (k, v) in m.entries() {
+        out.insert(k.clone(), v.clone())
+    }
+    out
+}
+
+/// Clones a `Map<str, ServerMetrics>`.
+priv fn clone_metrics_map(m: Map<str, ServerMetrics>) -> Map<str, ServerMetrics> {
+    let out: Map<str, ServerMetrics> = Map.new()
+    for (k, v) in m.entries() {
+        out.insert(k.clone(), v.clone_val())
+    }
+    out
+}
+
+/// Builds a fresh `GatewayState` from `config` and optional config file path.
+pub fn GatewayState.new(move config: GatewayConfig, config_path: Option<str>) -> GatewayState fails { mcp.Error } {
+    let traffic_cap = config.gateway.traffic_capacity
+    let bound_port = config.gateway.port
+    let empty_invs: Map<str, ServerInventory> = Map.new()
+    let built = build_route_table(config, empty_invs)?
+    let statuses: Map<str, ServerStatus> = Map.new()
+    let metrics: Map<str, ServerMetrics> = Map.new()
+    for s in config.servers {
+        statuses.insert(s.id.clone(), if s.enabled { .Stopped } else { .Stopped })
+        metrics.insert(s.id.clone(), ServerMetrics.new())
+    }
+    GatewayState {
+        config
+        config_path: config_path.clone()
+        routes: built.routes
+        catalog: built.catalog
+        statuses
+        metrics
+        traffic: TrafficRing.new(traffic_cap)
+        bound_port
+    }
+}
+
+/// Rebuilds `routes` and `catalog` inside `st` from current `config` and `inventories`, bumping `revision`.
+pub fn GatewayState.rebuild_catalog(mut st: GatewayState) fails { mcp.Error } {
+    let built = build_route_table(st.config, st.inventories)?
+    st.routes = built.routes
+    st.catalog = built.catalog
+    st.revision = st.revision + 1
+}
+
+/// Builds a fresh `GatewayEngine`.
+pub fn GatewayEngine.new(move config: GatewayConfig, config_path: Option<str>) -> GatewayEngine fails { mcp.Error } {
+    let st = GatewayState.new(move config, config_path)?
+    let pool: Vec<LiveStdioSlot> = Vec.new_linear<LiveStdioSlot>()
+    GatewayEngine {
+        state: std.sync.Shared.new_mutex(move st)
+        stdio_pool: std.sync.Shared.new_mutex(move pool)
+        stop_flag: std.sync.Shared.new_atomic(false)
+    }
+}
+
+/// Increments refcounts to pass `GatewayEngine` to another thread.
+pub fn GatewayEngine.share(eng: GatewayEngine) -> GatewayEngine {
+    GatewayEngine {
+        state: eng.state.share()
+        stdio_pool: eng.stdio_pool.share()
+        stop_flag: eng.stop_flag.share()
+    }
+}
+
+/// Signals background threads to stop.
+pub fn GatewayEngine.request_stop(eng: GatewayEngine) {
+    eng.stop_flag.with { a => a.store(true, .Release) }
+}
+
+/// Returns true once stop has been requested.
+pub fn GatewayEngine.should_stop(eng: GatewayEngine) -> bool {
+    eng.stop_flag.with { a => a.load(.Acquire) }
+}
+
+/// Releases one reference to `GatewayEngine` (shutting down stdio children only via `shutdown_all`).
+pub fn GatewayEngine.release(move eng: GatewayEngine) {
+    let GatewayEngine { state, stdio_pool, stop_flag } = move eng
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex_with(move stdio_pool) { move pool =>
+        Vec.drain_with(move pool) { move slot => shutdown_stdio_slot(move slot) }
+    }
+    std.sync.Shared.release_atomic(move stop_flag)
+}
+
+/// Shuts down all running stdio child processes cleanly.
+pub fn GatewayEngine.shutdown_stdio_all(eng: GatewayEngine) {
+    let drained: Vec<LiveStdioSlot> = Vec.new_linear<LiveStdioSlot>()
+    std.sync.Shared.with_mutex(eng.stdio_pool) { mut pool =>
+        while pool.len_linear() > 0 {
+            match try pool.pop_linear() {
+                .Ok(slot) => drained.push_linear(move slot)
+                .Err(_) => break
+            }
+        }
+    }
+    Vec.drain_with(move drained) { move slot => shutdown_stdio_slot(move slot) }
+}
+
+priv fn take_stdio_slot(eng: GatewayEngine, server_id: str) -> Option<LiveStdioSlot> {
+    let found: Option<LiveStdioSlot> = .None
+    std.sync.Shared.with_mutex(eng.stdio_pool) { mut pool =>
+        let kept: Vec<LiveStdioSlot> = Vec.new_linear<LiveStdioSlot>()
+        while pool.len_linear() > 0 {
+            match try pool.pop_linear() {
+                .Ok(slot) => {
+                    let is_match = slot.server_id == server_id
+                    match move found {
+                        .None if is_match => found = .Some(move slot)
+                        .None => {
+                            found = .None
+                            kept.push_linear(move slot)
+                        }
+                        .Some(prev) => {
+                            found = .Some(move prev)
+                            kept.push_linear(move slot)
+                        }
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+        while kept.len_linear() > 0 {
+            match try kept.pop_linear() {
+                .Ok(slot) => pool.push_linear(move slot)
+                .Err(_) => break
+            }
+        }
+        Vec.drain_with(move kept) { move slot => shutdown_stdio_slot(move slot) }
+    }
+    found
+}
+
+/// Removes and shuts down a single stdio upstream actor by `server_id`.
+pub fn GatewayEngine.stop_stdio_server(eng: GatewayEngine, server_id: str) {
+    match take_stdio_slot(eng, server_id) {
+        .Some(slot) => shutdown_stdio_slot(move slot)
+        .None => ()
+    }
+}
+
+/// Registers a mock server inside `eng` (for deterministic tests and demos).
+pub fn GatewayEngine.register_mock(eng: GatewayEngine, server_id: str, move def: MockServerDef) fails { mcp.Error } {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.inventories.insert(server_id.clone(), def.inventory.clone_val())
+        st.mocks.insert(server_id.clone(), move def)
+        st.statuses.insert(server_id.clone(), .Connected)
+        if !st.metrics.contains(server_id) {
+            st.metrics.insert(server_id.clone(), ServerMetrics.new())
+        }
+        st.rebuild_catalog()?
+    }
+}
+
+/// Takes a full `GatewaySnapshot` and refreshes live `/proc` RSS readings.
+pub fn GatewayEngine.snapshot(eng: GatewayEngine) -> GatewaySnapshot needs { std.sys.Fs } {
+    let self_rss = read_process_rss_kb(.None)
+    let pids: Vec<(str, Option<i32>)> = []
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.gateway_rss_kb = self_rss
+        for (sid, m) in st.metrics.entries() {
+            pids.push((sid.clone(), m.pid))
+        }
+    }
+    let rss_updates: Vec<(str, Option<u64>)> = []
+    for (sid, pid) in pids {
+        let r: Option<u64> = if pid is .Some(_) { read_process_rss_kb(pid) } else { .None }
+        rss_updates.push((sid.clone(), r))
+    }
+
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let total_srv_rss: u64 = 0
+        for (sid, r_opt) in rss_updates {
+            if st.metrics.get_view(sid) is .Some(existing) {
+                let updated = existing.clone_val()
+                updated.rss_kb = r_opt
+                if r_opt is .Some(kb) {
+                    total_srv_rss = total_srv_rss + kb
+                }
+                st.metrics.insert(sid.clone(), move updated)
+            }
+        }
+        GatewaySnapshot {
+            config: st.config.clone_val()
+            config_path: st.config_path.clone()
+            statuses: clone_status_map(st.statuses)
+            metrics: clone_metrics_map(st.metrics)
+            routes: st.routes.clone_val()
+            traffic: st.traffic.snapshot_newest_first()
+            stderr_tails: clone_str_map(st.stderr_tails)
+            protocol_versions: clone_str_map(st.protocol_versions)
+            gateway_rss_kb: st.gateway_rss_kb
+            total_server_rss_kb: total_srv_rss
+            revision: st.revision
+            last_reload_error: st.last_reload_error.clone()
+            listening: st.listening
+            bound_port: st.bound_port
+            started_at_ms: st.started_at_ms
+        }
+    }
+}
+
+/// Connects (or reconnects) one configured upstream server using an explicit env snapshot.
+pub fn GatewayEngine.connect_server_with_env(
+    eng: GatewayEngine,
+    server_id: str,
+    parent_env: Map<str, str>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client } {
+    let srv_opt: Option<ServerConfig> = .None
+    let startup_ms: u64 = 15_000
+    let call_ms: u64 = 30_000
+    let max_bytes: u64 = 16_777_216
+    let has_mock = false
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        startup_ms = st.config.gateway.startup_timeout_ms
+        call_ms = st.config.gateway.call_timeout_ms
+        max_bytes = st.config.gateway.max_message_bytes
+        if st.mocks.contains(server_id) {
+            has_mock = true
+        }
+        for s in st.config.servers {
+            if s.id == server_id {
+                srv_opt = .Some(s.clone_val())
+                break
+            }
+        }
+        if srv_opt is .Some(sc) && sc.enabled && !has_mock {
+            st.statuses.insert(server_id.clone(), .Starting)
+            st.revision = st.revision + 1
+        }
+    }
+    if has_mock {
+        return
+    }
+    let .Some(srv) = srv_opt else { return }
+    eng.stop_stdio_server(server_id)
+    if !srv.enabled {
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.statuses.insert(server_id.clone(), .Stopped)
+            st.http_clients.remove(server_id)
+            let _ = try st.rebuild_catalog()
+        }
+        return
+    }
+    if srv.lazy_start {
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.statuses.insert(server_id.clone(), .Stopped)
+            st.revision = st.revision + 1
+        }
+        return
+    }
+
+    match srv.transport {
+        .Stdio { command, args, cwd, env } => {
+            let res = try {
+                let (child, client, disc) = open_stdio_upstream_with_env(
+                    command, args.view_of(), cwd, env, startup_ms, call_ms, max_bytes, parent_env
+                )?
+                let slot = spawn_stdio_actor(server_id, disc.pid, move child, move client)?
+                (disc, move slot)
+            }
+            match move res {
+                .Ok((disc, slot)) => {
+                    std.sync.Shared.with_mutex(eng.stdio_pool) { mut pool =>
+                        pool.push_linear(move slot)
+                    }
+                    let rss = read_process_rss_kb(disc.pid)
+                    std.sync.Shared.with_mutex(eng.state) { mut st =>
+                        st.inventories.insert(server_id.clone(), disc.inventory)
+                        st.statuses.insert(server_id.clone(), .Connected)
+                        if disc.stderr_tail is .Some(tail) {
+                            st.stderr_tails.insert(server_id.clone(), tail)
+                        }
+                        if disc.protocol_version is .Some(pv) {
+                            st.protocol_versions.insert(server_id.clone(), pv)
+                        }
+                        let m = match st.metrics.get_view(server_id) {
+                            .Some(ex) => ex.clone_val()
+                            .None => ServerMetrics.new()
+                        }
+                        m.pid = disc.pid
+                        m.rss_kb = rss
+                        m.last_error = .None
+                        st.metrics.insert(server_id.clone(), move m)
+                        let _ = try st.rebuild_catalog()
+                    }
+                }
+                .Err(ue) => {
+                    std.sync.Shared.with_mutex(eng.state) { mut st =>
+                        st.statuses.insert(server_id.clone(), .Error { message: ue.message.clone() })
+                        if ue.stderr_tail is .Some(tail) {
+                            st.stderr_tails.insert(server_id.clone(), tail)
+                        }
+                        let m = match st.metrics.get_view(server_id) {
+                            .Some(ex) => ex.clone_val()
+                            .None => ServerMetrics.new()
+                        }
+                        m.last_error = .Some(ue.message)
+                        st.metrics.insert(server_id.clone(), move m)
+                        st.revision = st.revision + 1
+                    }
+                }
+            }
+        }
+        .Http { url, headers, bearer_env } => {
+            let cfg_res = try {
+                build_http_client_config_with_env(url, headers, bearer_env, startup_ms, call_ms, max_bytes, parent_env)?
+            }
+            let hc_cfg = match move cfg_res {
+                .Ok(c) => c
+                .Err(e) => {
+                    std.sync.Shared.with_mutex(eng.state) { mut st =>
+                        st.statuses.insert(server_id.clone(), .Error { message: "$e" })
+                        st.revision = st.revision + 1
+                    }
+                    return
+                }
+            }
+            let connect_res = try {
+                let hc = mcp.http.Client.connect(move hc_cfg) catch {
+                    e => fail UpstreamError { message: "$e" }
+                }
+                let disc = discover_http_inventory(mut hc)?
+                (hc, disc)
+            }
+            match move connect_res {
+                .Ok((hc, disc)) => {
+                    std.sync.Shared.with_mutex(eng.state) { mut st =>
+                        st.http_clients.insert(server_id.clone(), hc)
+                        st.inventories.insert(server_id.clone(), disc.inventory)
+                        st.statuses.insert(server_id.clone(), .Connected)
+                        if disc.protocol_version is .Some(pv) {
+                            st.protocol_versions.insert(server_id.clone(), pv)
+                        }
+                        let m = match st.metrics.get_view(server_id) {
+                            .Some(ex) => ex.clone_val()
+                            .None => ServerMetrics.new()
+                        }
+                        m.last_error = .None
+                        st.metrics.insert(server_id.clone(), move m)
+                        let _ = try st.rebuild_catalog()
+                    }
+                }
+                .Err(ue) => {
+                    std.sync.Shared.with_mutex(eng.state) { mut st =>
+                        st.statuses.insert(server_id.clone(), .Error { message: "$ue" })
+                        st.revision = st.revision + 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Connects (or reconnects) one configured upstream server and populates its inventory + status.
+pub fn GatewayEngine.connect_server(
+    eng: GatewayEngine,
+    server_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client } {
+    eng.connect_server_with_env(server_id, snapshot_env())
+}
+
+/// Connects all enabled servers in the gateway config.
+pub fn GatewayEngine.connect_all(
+    eng: GatewayEngine,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client } {
+    let ids: Vec<str> = []
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        for s in st.config.servers {
+            if s.enabled {
+                ids.push(s.id.clone())
+            }
+        }
+    }
+    for id in ids {
+        eng.connect_server(id)
+    }
+}
+
+priv fn record_gateway_call(
+    eng: GatewayEngine,
+    transport: ClientTransport,
+    server_id: str,
+    method: str,
+    target: str,
+    status: CallStatus,
+    latency_us: u64,
+    req_bytes: u64,
+    res_bytes: u64,
+    req_preview: str,
+    res_preview: str,
+    err_msg: Option<str>,
+    stderr_tail: Option<str>,
+) needs { std.sys.Clock } {
+    let now_ns = std.time.wall_ns()
+    let ts_ms: u64 = if now_ns > 0 { (now_ns / 1_000_000).to_u64() } else { 0u64 }
+    let est_tokens = (req_bytes + res_bytes + 3u64) / 4u64
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let _ = st.traffic.record(TrafficEntry {
+            seq: 0u64
+            timestamp_ms: ts_ms
+            transport
+            server_id: server_id.clone()
+            method: method.clone()
+            target: target.clone()
+            status
+            latency_us
+            req_bytes
+            res_bytes
+            est_tokens
+            request_preview: req_preview.clone()
+            response_preview: res_preview.clone()
+            error_message: err_msg.clone()
+        })
+        let m = match st.metrics.get_view(server_id) {
+            .Some(ex) => ex.clone_val()
+            .None => ServerMetrics.new()
+        }
+        m.record_call(status, latency_us, req_bytes, res_bytes, err_msg)
+        st.metrics.insert(server_id.clone(), move m)
+        if stderr_tail is .Some(tail) {
+            st.stderr_tails.insert(server_id.clone(), tail.clone())
+        }
+        st.revision = st.revision + 1
+    }
+}
+
+priv fn run_stdio_op(eng: GatewayEngine, server_id: str, move op: StdioActorOp) -> Option<StdioActorReply> {
+    match take_stdio_slot(eng, server_id) {
+        .None => .None
+        .Some(slot) => {
+            let reply = call_stdio_slot(slot, move op)
+            std.sync.Shared.with_mutex(eng.stdio_pool) { mut pool =>
+                pool.push_linear(move slot)
+            }
+            .Some(reply)
+        }
+    }
+}
+
+priv fn result_preview_text(res: mcp.Tool.Result) -> str {
+    let out = ""
+    for block in res.content {
+        match block {
+            .Text { text } => {
+                if !out.is_empty() { out.push("\n") }
+                out.push(text)
+            }
+            .Image { mime_type, .. } => out.push("[image $mime_type]")
+            .Audio { mime_type, .. } => out.push("[audio $mime_type]")
+            .Resource { resource } => match resource {
+                .Text { text, .. } => out.push(text)
+                .Blob { uri, .. } => out.push("[blob $uri]")
+            }
+            .ResourceLink { uri, .. } => out.push("[link $uri]")
+        }
+    }
+    out
+}
+
+/// Dispatches one `tools/call` across mock, stdio, or HTTP upstream and records full telemetry.
+pub fn GatewayEngine.dispatch_tool_call(
+    eng: GatewayEngine,
+    transport: ClientTransport,
+    public_name: str,
+    arguments_raw: str,
+) -> mcp.Tool.Result needs { std.sys.Clock, http.Client } {
+    let start_ns = std.sys.Clock.now()
+    let route_opt: Option<ToolRoute> = .None
+    let mock_opt: Option<MockServerDef> = .None
+    let http_client_opt: Option<mcp.http.Client> = .None
+    let call_timeout_ms: u64 = 30_000
+
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        call_timeout_ms = st.config.gateway.call_timeout_ms
+        if st.routes.tools.get_view(public_name) is .Some(tr) {
+            route_opt = .Some(tr.to_owned())
+            if st.mocks.get_view(tr.server_id) is .Some(mk) {
+                mock_opt = .Some(mk.to_owned())
+            } else if st.http_clients.get_view(tr.server_id) is .Some(hc) {
+                http_client_opt = .Some(hc.to_owned())
+            }
+        }
+    }
+
+    let .Some(route) = route_opt else {
+        let msg = "unknown tool: '$public_name'"
+        let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+        record_gateway_call(eng, transport, "gateway", "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), arguments_raw, msg, .Some(msg.clone()), .None)
+        return mcp.Tool.Result.error(msg)
+    }
+
+    if !route.enabled {
+        let msg = "tool '$public_name' is disabled by Hemogoblin filter policy"
+        let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+        record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), arguments_raw, msg, .Some(msg.clone()), .None)
+        return mcp.Tool.Result.error(msg)
+    }
+
+    // 1. Mock path (deterministic tests)
+    if mock_opt is .Some(mk) {
+        let body = "${mk.reply_prefix}:${route.upstream_name}:$arguments_raw"
+        let res = mcp.Tool.Result.text(body.clone())
+        let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+        record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Ok, lat_us, arguments_raw.len(), body.len(), arguments_raw, body, .None, .None)
+        return res
+    }
+
+    // 2. HTTP upstream path
+    if http_client_opt is .Some(hc) {
+        let args_obj: Option<mcp.JsonObject> = if arguments_raw.trim().is_empty() || arguments_raw.trim() == "{}" {
+            .None
+        } else {
+            match try mcp.JsonObject.parse(arguments_raw) {
+                .Ok(obj) => .Some(obj)
+                .Err(_) => .None
+            }
+        }
+        let call_res = try { hc.call_tool(route.upstream_name, args_obj)? }
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.http_clients.insert(route.server_id.clone(), hc)
+        }
+        let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+        match move call_res {
+            .Ok(.Complete { result }) => {
+                let converted = client_tool_result_to_server(result)
+                let prev = result_preview_text(converted)
+                let st_kind: CallStatus = if converted.is_error() { .Error } else { .Ok }
+                let err_o: Option<str> = if converted.is_error() { .Some(prev.clone()) } else { .None }
+                record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, st_kind, lat_us, arguments_raw.len(), prev.len(), arguments_raw, prev, err_o, .None)
+                return converted
+            }
+            .Ok(.InputRequired { .. }) => {
+                let msg = "upstream requested input_required"
+                record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), arguments_raw, msg, .Some(msg.clone()), .None)
+                return mcp.Tool.Result.error(msg)
+            }
+            .Ok(.Other { result_type, .. }) => {
+                let msg = "unsupported upstream resultType: $result_type"
+                record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), arguments_raw, msg, .Some(msg.clone()), .None)
+                return mcp.Tool.Result.error(msg)
+            }
+            .Err(e) => {
+                let msg = "http upstream error: $e"
+                record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), arguments_raw, msg, .Some(msg.clone()), .None)
+                return mcp.Tool.Result.error(msg)
+            }
+        }
+    }
+
+    // 3. Stdio actor path
+    let reply_opt = run_stdio_op(eng, route.server_id, .CallTool {
+        name: route.upstream_name.clone()
+        args_raw: arguments_raw.clone()
+        timeout_ms: call_timeout_ms
+    })
+    let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+    match move reply_opt {
+        .Some(.Tool { result: .Ok(tool_res), stderr_tail }) => {
+            let prev = result_preview_text(tool_res)
+            let st_kind: CallStatus = if tool_res.is_error() { .Error } else { .Ok }
+            let err_o: Option<str> = if tool_res.is_error() { .Some(prev.clone()) } else { .None }
+            record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, st_kind, lat_us, arguments_raw.len(), prev.len(), arguments_raw, prev, err_o, stderr_tail)
+            tool_res
+        }
+        .Some(.Tool { result: .Err(ue), stderr_tail }) => {
+            let st_kind: CallStatus = if ue.is_timeout { .Timeout } else { .Error }
+            record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, st_kind, lat_us, arguments_raw.len(), ue.message.len(), arguments_raw, ue.message, .Some(ue.message.clone()), stderr_tail)
+            mcp.Tool.Result.error(ue.message)
+        }
+        _ => {
+            let msg = "upstream server '${route.server_id}' is not connected"
+            record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), arguments_raw, msg, .Some(msg.clone()), .None)
+            mcp.Tool.Result.error(msg)
+        }
+    }
+}
+
+/// Dispatches `resources/read` across mock, HTTP, or stdio upstream.
+pub fn GatewayEngine.dispatch_read_resource(
+    eng: GatewayEngine,
+    transport: ClientTransport,
+    uri: str,
+) -> Vec<mcp.Resource.Contents> needs { std.sys.Clock, http.Client } fails { UpstreamError } {
+    let start_ns = std.sys.Clock.now()
+    let resolved: Option<(str, str)> = .None
+    let mock_opt: Option<MockServerDef> = .None
+    let http_opt: Option<mcp.http.Client> = .None
+    let timeout_ms: u64 = 30_000
+
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        timeout_ms = st.config.gateway.call_timeout_ms
+        resolved = st.routes.resolve_resource(uri)
+        if resolved is .Some((sid, _)) {
+            if st.mocks.get_view(sid) is .Some(mk) {
+                mock_opt = .Some(mk.to_owned())
+            } else if st.http_clients.get_view(sid) is .Some(hc) {
+                http_opt = .Some(hc.to_owned())
+            }
+        }
+    }
+    let .Some((server_id, upstream_uri)) = resolved else {
+        fail UpstreamError { message: "resource not found: $uri" }
+    }
+    if mock_opt is .Some(mk) {
+        let txt = "${mk.resource_text}:$upstream_uri"
+        let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+        record_gateway_call(eng, transport, server_id, "resources/read", uri, .Ok, lat_us, uri.len(), txt.len(), uri, txt, .None, .None)
+        return [.Text { uri: uri.clone(), mime_type: .Some("text/plain"), text: txt, meta: .None }]
+    }
+    if http_opt is .Some(hc) {
+        let r_res = try { hc.read_resource(upstream_uri)? }
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.http_clients.insert(server_id.clone(), hc)
+        }
+        let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+        match move r_res {
+            .Ok(read) => {
+                record_gateway_call(eng, transport, server_id, "resources/read", uri, .Ok, lat_us, uri.len(), 0u64, uri, "ok", .None, .None)
+                return read.contents
+            }
+            .Err(e) => {
+                let msg = "$e"
+                record_gateway_call(eng, transport, server_id, "resources/read", uri, .Error, lat_us, uri.len(), msg.len(), uri, msg, .Some(msg.clone()), .None)
+                fail UpstreamError { message: msg }
+            }
+        }
+    }
+    let reply_opt = run_stdio_op(eng, server_id, .ReadResource { uri: upstream_uri, timeout_ms })
+    let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+    match move reply_opt {
+        .Some(.Resource { result: .Ok(contents), stderr_tail }) => {
+            record_gateway_call(eng, transport, server_id, "resources/read", uri, .Ok, lat_us, uri.len(), 0u64, uri, "ok", .None, stderr_tail)
+            contents
+        }
+        .Some(.Resource { result: .Err(ue), stderr_tail }) => {
+            record_gateway_call(eng, transport, server_id, "resources/read", uri, .Error, lat_us, uri.len(), ue.message.len(), uri, ue.message, .Some(ue.message.clone()), stderr_tail)
+            fail ue
+        }
+        _ => fail UpstreamError { message: "upstream '$server_id' is not connected" }
+    }
+}
+
+/// Dispatches `prompts/get` across mock, HTTP, or stdio upstream.
+pub fn GatewayEngine.dispatch_get_prompt(
+    eng: GatewayEngine,
+    transport: ClientTransport,
+    public_name: str,
+    arguments: [(str, str)],
+) -> mcp.Prompt.Result needs { std.sys.Clock, http.Client } fails { UpstreamError } {
+    let start_ns = std.sys.Clock.now()
+    let route_opt: Option<PromptRoute> = .None
+    let mock_opt: Option<MockServerDef> = .None
+    let http_opt: Option<mcp.http.Client> = .None
+    let timeout_ms: u64 = 30_000
+
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        timeout_ms = st.config.gateway.call_timeout_ms
+        if st.routes.prompts.get_view(public_name) is .Some(pr) {
+            route_opt = .Some(pr.to_owned())
+            if st.mocks.get_view(pr.server_id) is .Some(mk) {
+                mock_opt = .Some(mk.to_owned())
+            } else if st.http_clients.get_view(pr.server_id) is .Some(hc) {
+                http_opt = .Some(hc.to_owned())
+            }
+        }
+    }
+    let .Some(route) = route_opt else {
+        fail UpstreamError { message: "prompt not found: $public_name" }
+    }
+    if mock_opt is .Some(mk) {
+        let txt = "${mk.prompt_text}:${route.upstream_name}"
+        let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+        record_gateway_call(eng, transport, route.server_id, "prompts/get", public_name, .Ok, lat_us, public_name.len(), txt.len(), public_name, txt, .None, .None)
+        return mcp.Prompt.Result {
+            description: .Some("mock prompt")
+            messages: [mcp.Prompt.Message { role: .User, content: .Text { text: txt } }]
+        }
+    }
+    if http_opt is .Some(hc) {
+        let p_res = try { hc.get_prompt(route.upstream_name, arguments)? }
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.http_clients.insert(route.server_id.clone(), hc)
+        }
+        let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+        match move p_res {
+            .Ok(pr) => {
+                record_gateway_call(eng, transport, route.server_id, "prompts/get", public_name, .Ok, lat_us, public_name.len(), 0u64, public_name, "ok", .None, .None)
+                return client_prompt_result_to_server(pr)
+            }
+            .Err(e) => {
+                let msg = "$e"
+                record_gateway_call(eng, transport, route.server_id, "prompts/get", public_name, .Error, lat_us, public_name.len(), msg.len(), public_name, msg, .Some(msg.clone()), .None)
+                fail UpstreamError { message: msg }
+            }
+        }
+    }
+    let arg_vec: Vec<(str, str)> = []
+    for (k, v) in arguments {
+        arg_vec.push((k.clone(), v.clone()))
+    }
+    let reply_opt = run_stdio_op(eng, route.server_id, .GetPrompt { name: route.upstream_name, args: arg_vec, timeout_ms })
+    let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+    match move reply_opt {
+        .Some(.Prompt { result: .Ok(pr), stderr_tail }) => {
+            record_gateway_call(eng, transport, route.server_id, "prompts/get", public_name, .Ok, lat_us, public_name.len(), 0u64, public_name, "ok", .None, stderr_tail)
+            pr
+        }
+        .Some(.Prompt { result: .Err(ue), stderr_tail }) => {
+            record_gateway_call(eng, transport, route.server_id, "prompts/get", public_name, .Error, lat_us, public_name.len(), ue.message.len(), public_name, ue.message, .Some(ue.message.clone()), stderr_tail)
+            fail ue
+        }
+        _ => fail UpstreamError { message: "upstream '${route.server_id}' is not connected" }
+    }
+}
+
+/// Applies a validated new `GatewayConfig` using an explicit env snapshot and `diff_configs`:
+/// unchanged servers keep running without restart; metadata-only changes rebuild the catalog in place.
+pub fn GatewayEngine.apply_config_with_env(
+    eng: GatewayEngine,
+    move new_cfg: GatewayConfig,
+    parent_env: Map<str, str>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client } fails { ConfigError } {
+    validate_config(new_cfg)?
+    let diff = ConfigDiff {}
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        diff = diff_configs(st.config, new_cfg)
+        st.config = new_cfg.clone_val()
+        st.last_reload_error = .None
+        for id in diff.removed {
+            st.statuses.remove(id)
+            st.inventories.remove(id)
+            st.metrics.remove(id)
+            st.stderr_tails.remove(id)
+            st.http_clients.remove(id)
+            st.mocks.remove(id)
+        }
+        for id in diff.added {
+            st.statuses.insert(id.clone(), .Stopped)
+            st.metrics.insert(id.clone(), ServerMetrics.new())
+        }
+        let _ = try st.rebuild_catalog()
+    }
+    for id in diff.removed {
+        eng.stop_stdio_server(id)
+    }
+    for id in diff.transport_changed {
+        eng.connect_server_with_env(id, parent_env)
+    }
+    for id in diff.added {
+        eng.connect_server_with_env(id, parent_env)
+    }
+}
+
+/// Applies a validated new `GatewayConfig` using `diff_configs`:
+/// unchanged servers keep running without restart; metadata-only changes rebuild the catalog in place.
+pub fn GatewayEngine.apply_config(
+    eng: GatewayEngine,
+    move new_cfg: GatewayConfig,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client } fails { ConfigError } {
+    eng.apply_config_with_env(move new_cfg, snapshot_env())?
+}
+
+/// Reloads configuration from `path` using an explicit env snapshot.
+/// On invalid TOML/JSON, preserves the last-good config and records `last_reload_error`.
+pub fn GatewayEngine.reload_from_disk_with_env(
+    eng: GatewayEngine,
+    path: str,
+    parent_env: Map<str, str>,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client } {
+    let loaded = try load_config(path)
+    match move loaded {
+        .Ok(cfg) => {
+            match try eng.apply_config_with_env(move cfg, parent_env) {
+                .Ok(()) => true
+                .Err(e) => {
+                    std.sync.Shared.with_mutex(eng.state) { mut st =>
+                        st.last_reload_error = .Some(e.message)
+                        st.revision = st.revision + 1
+                    }
+                    false
+                }
+            }
+        }
+        .Err(e) => {
+            std.sync.Shared.with_mutex(eng.state) { mut st =>
+                st.last_reload_error = .Some(e.message)
+                st.revision = st.revision + 1
+            }
+            false
+        }
+    }
+}
+
+/// Reloads configuration from `path`. On invalid TOML/JSON, preserves the last-good config and records `last_reload_error`.
+pub fn GatewayEngine.reload_from_disk(
+    eng: GatewayEngine,
+    path: str,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client } {
+    eng.reload_from_disk_with_env(path, snapshot_env())
+}
+
+/// Persists current `GatewayConfig` if `config_path` is set.
+priv fn persist_if_configured(eng: GatewayEngine) needs { std.sys.Fs } {
+    let path_opt: Option<str> = .None
+    let cfg_opt: Option<GatewayConfig> = .None
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if st.config_path is .Some(p) {
+            path_opt = .Some(p.clone())
+            cfg_opt = .Some(st.config.clone_val())
+        }
+    }
+    match (path_opt, cfg_opt) {
+        (.Some(p), .Some(c)) => { let _ = try save_config(p, c) }
+        _ => ()
+    }
+}
+
+/// Public helper to persist current `GatewayConfig` when a config file path is active.
+pub fn GatewayEngine.persist_config(eng: GatewayEngine) needs { std.sys.Fs } {
+    persist_if_configured(eng)
+}
+
+/// Toggles a server enabled/disabled, persists config, and connects or stops it.
+pub fn GatewayEngine.toggle_server(
+    eng: GatewayEngine,
+    server_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client } {
+    let now_enabled = false
+    let found = false
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        for s in mut st.config.servers {
+            if s.id == server_id {
+                s.enabled = !s.enabled
+                now_enabled = s.enabled
+                found = true
+                break
+            }
+        }
+        if found {
+            if !now_enabled {
+                st.statuses.insert(server_id.clone(), .Stopped)
+            }
+            let _ = try st.rebuild_catalog()
+        }
+    }
+    if !found { return }
+    persist_if_configured(eng)
+    if now_enabled {
+        eng.connect_server(server_id)
+    } else {
+        eng.stop_stdio_server(server_id)
+    }
+}
+
+/// Toggles a single tool's visibility inside `disabled_tools`, immediately rebuilding the catalog and saving config.
+pub fn GatewayEngine.toggle_tool(
+    eng: GatewayEngine,
+    server_id: str,
+    upstream_name: str,
+) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        for s in mut st.config.servers {
+            if s.id == server_id {
+                let idx: Option<u64> = .None
+                for i in 0..s.filters.disabled_tools.len() {
+                    if s.filters.disabled_tools[i] == upstream_name {
+                        idx = .Some(i)
+                        break
+                    }
+                }
+                match idx {
+                    .Some(i) => { let _ = try s.filters.disabled_tools.remove(i) }
+                    .None => s.filters.disabled_tools.push(upstream_name.clone())
+                }
+                break
+            }
+        }
+        let _ = try st.rebuild_catalog()
+    }
+    persist_if_configured(eng)
+}
+
+/// Adds a new server config, persists, and connects it.
+pub fn GatewayEngine.add_server(
+    eng: GatewayEngine,
+    move srv: ServerConfig,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client } fails { ConfigError } {
+    let id = srv.id.clone()
+    let candidate = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let c = st.config.clone_val()
+        c.servers.push(move srv)
+        c
+    }
+    eng.apply_config(move candidate)?
+    persist_if_configured(eng)
+    let _ = id
+}
+
+/// Deletes a server config, stops its process, persists, and rebuilds the catalog.
+pub fn GatewayEngine.delete_server(
+    eng: GatewayEngine,
+    server_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client } {
+    let candidate = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let c = st.config.clone_val()
+        let next: Vec<ServerConfig> = []
+        for s in c.servers {
+            if s.id != server_id {
+                next.push(s.clone_val())
+            }
+        }
+        c.servers = next
+        c
+    }
+    let _ = try eng.apply_config(move candidate)
+    persist_if_configured(eng)
+}
+
+/// Clears the live traffic inspector ring buffer.
+pub fn GatewayEngine.clear_traffic(eng: GatewayEngine) {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.traffic.clear()
+        st.revision = st.revision + 1
+    }
+}
+
+/// Updates theme/separator/hot_reload gateway settings and persists.
+pub fn GatewayEngine.update_settings(
+    eng: GatewayEngine,
+    separator: str,
+    hot_reload: bool,
+    theme: ThemeMode,
+) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.config.gateway.separator = separator.clone()
+        st.config.gateway.hot_reload = hot_reload
+        st.config.gateway.theme = theme
+        let _ = try st.rebuild_catalog()
+    }
+    persist_if_configured(eng)
+}
+
+/// Builds JSON status summary for `GET /health`.
+pub fn build_health_json(snap: GatewaySnapshot) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"status\":\"ok\",\"name\":\"hemogoblin\",\"version\":\"0.1.0\",\"port\":")
+    buf.push_u64(snap.bound_port.to_u64())
+    buf.push_str(",\"rss_kb\":")
+    buf.push_u64(snap.gateway_rss_kb ?? 0u64)
+    buf.push_str(",\"servers\":")
+    buf.push_u64(snap.config.servers.len())
+    buf.push_str(",\"active_tools\":")
+    buf.push_u64(snap.routes.context.active_tools)
+    buf.push_str(",\"saved_tokens\":")
+    buf.push_u64(snap.routes.context.total_saved_tokens)
+    buf.push_str(",\"revision\":")
+    buf.push_u64(snap.revision)
+    buf.push_byte('}')
+    buf.to_str() ?? "{\"status\":\"ok\"}"
+}
+
+/// Builds JSON telemetry payload for `GET /api/status`.
+pub fn build_status_json(snap: GatewaySnapshot) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"name\":\"hemogoblin\",\"version\":\"0.1.0\",\"endpoint\":")
+    std.json.push_str(mut buf, "http://${snap.config.gateway.host}:${snap.bound_port}${snap.config.gateway.endpoint}")
+    buf.push_str(",\"gateway_rss_kb\":")
+    buf.push_u64(snap.gateway_rss_kb ?? 0u64)
+    buf.push_str(",\"total_server_rss_kb\":")
+    buf.push_u64(snap.total_server_rss_kb)
+    buf.push_str(",\"active_tools\":")
+    buf.push_u64(snap.routes.context.active_tools)
+    buf.push_str(",\"suppressed_tools\":")
+    buf.push_u64(snap.routes.context.suppressed_tools)
+    buf.push_str(",\"active_tokens\":")
+    buf.push_u64(snap.routes.context.total_active_tokens)
+    buf.push_str(",\"saved_tokens\":")
+    buf.push_u64(snap.routes.context.total_saved_tokens)
+    buf.push_str(",\"traffic_count\":")
+    buf.push_u64(snap.traffic.len())
+    buf.push_str(",\"servers\":[")
+    for i in 0..snap.config.servers.len() {
+        if i > 0 { buf.push_byte(',') }
+        let s = snap.config.servers[i]
+        let st_lbl = match snap.statuses.get_view(s.id) {
+            .Some(v) => v.label()
+            .None => "Stopped"
+        }
+        buf.push_str("{\"id\":")
+        std.json.push_str(mut buf, s.id)
+        buf.push_str(",\"enabled\":")
+        buf.push_str(if s.enabled { "true" } else { "false" })
+        buf.push_str(",\"status\":")
+        std.json.push_str(mut buf, st_lbl)
+        buf.push_byte('}')
+    }
+    buf.push_str("]}")
+    buf.to_str() ?? "{}"
+}
+
+/// Shared `mcp.http.Server` state paired with the synced catalog revision.
+pub struct HttpBridgeState {
+    pub mcp_server: mcp.http.Server
+    pub synced_revision: u64 = 0u64
+    pub endpoint: str
+}
+
+/// Creates the `mcp.http.Server` config for Hemogoblin's downstream endpoint.
+pub fn gateway_mcp_http_config(cfg: GatewayConfig) -> mcp.http.Server.Config {
+    let sess = mcp.Session.Config.new("hemogoblin", "0.1.0")
+    sess.max_message_bytes = cfg.gateway.max_message_bytes
+    sess.tool_changes = .Notify
+    sess.resource_changes = .Notify
+    sess.prompt_changes = .Notify
+    let origin: mcp.http.OriginPolicy = if cfg.gateway.host == "127.0.0.1" || cfg.gateway.host == "localhost" {
+        .LoopbackOnly
+    } else {
+        .AllowAny
+    }
+    mcp.http.Server.Config {
+        session: sess
+        origin
+        require_standard_headers: .IfPresent
+        era: .Dual
+        max_message_bytes: cfg.gateway.max_message_bytes
+    }
+}
+
+/// Parses an IPv4 host string to host-byte-order `u32` (defaulting `localhost` to loopback).
+pub fn parse_bind_ipv4(host: str) -> u32 {
+    let h = host.trim()
+    if h == "localhost" || h.is_empty() {
+        return http.LOOPBACK
+    }
+    if h == "0.0.0.0" {
+        return http.ANY_ADDR
+    }
+    match try std.sys.Ipv4Addr.parse(h) {
+        .Ok(ip) => ip.bits()
+        .Err(_) => http.LOOPBACK
+    }
+}
+
+/// Live `http.App` layer bridging Hemogoblin's HTTP endpoint, `/health`, and `/api/status`.
+pub layer GatewayHttpApp(
+    eng_state: std.sync.Shared<std.sync.Mutex<GatewayState>>,
+    eng_pool: std.sync.Shared<std.sync.Mutex<Vec<LiveStdioSlot>>>,
+    eng_stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    bridge: std.sync.Shared<std.sync.Mutex<HttpBridgeState>>,
+    endpoint: str,
+): http.App needs { std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 10u32)?
+        b.add(.Get, "/api/status", 11u32)?
+        mcp.http.register_routes(mut b, endpoint, 1u32, 2u32, 3u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(ans) {
+            return ans
+        }
+        let eng = GatewayEngine {
+            state: eng_state.share()
+            stdio_pool: eng_pool.share()
+            stop_flag: eng_stop.share()
+        }
+        let path_str = std.text.from_utf8_slice(req.path()) ?? ""
+        if path_str == "/health" {
+            let snap = eng.snapshot()
+            eng.release()
+            return http.Response.ok(build_health_json(snap)).with_content_type("application/json")
+        }
+        if path_str == "/api/status" {
+            let snap = eng.snapshot()
+            eng.release()
+            return http.Response.ok(build_status_json(snap)).with_content_type("application/json")
+        }
+
+        // Sync catalog if GatewayState revision changed.
+        let latest_rev: u64 = 0
+        let latest_cat: Option<mcp.Catalog> = .None
+        let cur_rev: u64 = std.sync.Shared.with_mutex(bridge) { mut br => br.synced_revision }
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            latest_rev = st.revision
+            if st.revision != cur_rev {
+                match try build_route_table(st.config, st.inventories) {
+                    .Ok(built) => latest_cat = .Some(built.catalog)
+                    .Err(_) => ()
+                }
+            }
+        }
+        let out_res = std.sync.Shared.with_mutex(bridge) { mut br =>
+            if latest_cat is .Some(cat) {
+                br.mcp_server.set_catalog(move cat)
+                br.synced_revision = latest_rev
+            }
+            let r: Option<mcp.http.Outcome> = try br.mcp_server.handle_http(req)
+            r
+        }
+        match move out_res {
+            .None => {
+                eng.release()
+                http.Response.status(500u16)
+            }
+            .Some(outcome) => {
+                let mcp.http.Outcome { response, event, stream_id, .. } = move outcome
+                match (move event, stream_id) {
+                    (.Some(ev), .Some(sid)) => match move ev {
+                        .CallTool { call } => {
+                            let res = eng.dispatch_tool_call(.Http, call.name, call.arguments_raw)
+                            std.sync.Shared.with_mutex(bridge) { mut br =>
+                                let _ = br.mcp_server.reply_tool(sid, move res)
+                            }
+                        }
+                        .ReadResource { request } => {
+                            let rr = try { eng.dispatch_read_resource(.Http, request.uri)? }
+                            std.sync.Shared.with_mutex(bridge) { mut br =>
+                                match move rr {
+                                    .Ok(contents) => {
+                                        let _ = try br.mcp_server.reply_resource_contents(sid, move contents)
+                                    }
+                                    .Err(ue) => {
+                                        let _ = br.mcp_server.reply_error(sid, jsonrpc.RpcError { code: -32002, message: ue.message })
+                                    }
+                                }
+                            }
+                        }
+                        .GetPrompt { request } => {
+                            let pr = try { eng.dispatch_get_prompt(.Http, request.name, request.arguments.view_of())? }
+                            std.sync.Shared.with_mutex(bridge) { mut br =>
+                                match move pr {
+                                    .Ok(res) => {
+                                        let _ = br.mcp_server.reply_prompt(sid, move res)
+                                    }
+                                    .Err(ue) => {
+                                        let _ = br.mcp_server.reply_error(sid, jsonrpc.RpcError { code: -32602, message: ue.message })
+                                    }
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                    _ => ()
+                }
+                eng.release()
+                std.sync.Shared.with_mutex(bridge) { mut br =>
+                    br.mcp_server.finish_http_response(move response)
+                }
+            }
+        }
+    }
+}
+
+/// Runs the downstream Streamable HTTP server until `eng.stop_flag` is set.
+pub fn serve_gateway_http(
+    eng: GatewayEngine,
+    port_override: Option<u16> = .None,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } fails { std.sys.IoError, http.RouteConflict, mcp.Error, mcp.http.Error } {
+    let cfg = std.sync.Shared.with_mutex(eng.state) { mut st => st.config.clone_val() }
+    let cat = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let b = build_route_table(st.config, st.inventories)?
+        b.catalog
+    }
+    let rev = std.sync.Shared.with_mutex(eng.state) { mut st => st.revision }
+    let port = port_override ?? cfg.gateway.port
+    let bind_addr = parse_bind_ipv4(cfg.gateway.host)
+    let endpoint = cfg.gateway.endpoint.clone()
+
+    let mcp_http_cfg = gateway_mcp_http_config(cfg)
+    let mcp_srv = mcp.http.Server.new(move mcp_http_cfg, move cat)?
+    let http_cfg = mcp_srv.http_config()
+
+    let listener = http.listen_on(bind_addr, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let actual_port = std.sys.Net.local_port(listener) ?? port
+
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.listening = true
+        st.bound_port = actual_port
+        st.revision = st.revision + 1
+    }
+
+    let bridge = std.sync.Shared.new_mutex(HttpBridgeState {
+        mcp_server: move mcp_srv
+        synced_revision: rev
+        endpoint: endpoint.clone()
+    })
+    defer std.sync.Shared.release_mutex(move bridge)
+    let stop_ref = eng.stop_flag.share()
+    defer std.sync.Shared.release_atomic(move stop_ref)
+    let app_state = eng.state.share()
+    defer std.sync.Shared.release_mutex(move app_state)
+    let app_pool = eng.stdio_pool.share()
+    defer std.sync.Shared.release_mutex_with(move app_pool) { move pool =>
+        Vec.drain_with(move pool) { move slot => shutdown_stdio_slot(move slot) }
+    }
+    let app_stop = eng.stop_flag.share()
+    defer std.sync.Shared.release_atomic(move app_stop)
+    let app_bridge = bridge.share()
+    defer std.sync.Shared.release_mutex(move app_bridge)
+    let opts = http.ServeOptions {
+        addr: bind_addr
+        config: http_cfg
+        max_conns: 128u64
+        tick_ms: .Some(100u64)
+        drain_ms: 500u64
+    }
+    provide {
+        GatewayHttpApp(app_state, app_pool, app_stop, app_bridge, endpoint)
+    } {
+        http.serve_on(listener, opts) { _ =>
+            if (stop_ref.with { a => a.load(.Acquire) }) { .Stop } else { .Continue }
+        }?
+    }
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.listening = false
+        st.revision = st.revision + 1
+    }
+}
+
+/// Runs the downstream stdio MCP gateway bridge until stdin closes or `stop_flag` is set.
+/// Logs are written strictly to stderr (never stdout).
+pub fn serve_gateway_stdio(
+    eng: GatewayEngine,
+) -> u8 needs { std.sys.Stdio, std.sys.Clock, http.Client } {
+    let init_res = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let sess_cfg = mcp.Session.Config.new("hemogoblin", "0.1.0")
+        sess_cfg.max_message_bytes = st.config.gateway.max_message_bytes
+        sess_cfg.tool_changes = .Notify
+        sess_cfg.resource_changes = .Notify
+        sess_cfg.prompt_changes = .Notify
+        try {
+            let built = build_route_table(st.config, st.inventories)?
+            let sess = mcp.Session.new(move sess_cfg, move built.catalog)?
+            (sess, st.revision)
+        }
+    }
+    let (session, synced_rev) = match move init_res {
+        .Ok(pair) => pair
+        .Err(e) => {
+            std.sys.Stdio.eprintln("hemogoblin stdio: failed to init session: $e")
+            return 1u8
+        }
+    }
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        if eng.should_stop() { break }
+        let next_ev = match try runner.next(mut session) {
+            .Ok(ev_opt) => ev_opt
+            .Err(e) => {
+                std.sys.Stdio.eprintln("hemogoblin stdio: $e")
+                return 1u8
+            }
+        }
+        let .Some(ev) = move next_ev else { break }
+        // Sync catalog if GatewayState revision changed.
+        let (cur_rev, new_cat): (u64, Option<mcp.Catalog>) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            if st.revision != synced_rev {
+                match try build_route_table(st.config, st.inventories) {
+                    .Ok(b) => (st.revision, Option.Some(b.catalog))
+                    .Err(_) => (synced_rev, Option.None)
+                }
+            } else {
+                (synced_rev, Option.None)
+            }
+        }
+        if new_cat is .Some(cat) {
+            session.set_catalog(move cat)
+            synced_rev = cur_rev
+        }
+        match move ev {
+            .CallTool { call } => {
+                let res = eng.dispatch_tool_call(.Stdio, call.name, call.arguments_raw)
+                let _ = session.reply_tool(call.id, move res)
+            }
+            .ReadResource { request } => {
+                match try eng.dispatch_read_resource(.Stdio, request.uri) {
+                    .Ok(contents) => { let _ = try session.reply_resource_contents(request.id, move contents) }
+                    .Err(ue) => { let _ = session.reply_error(request.id, jsonrpc.RpcError { code: -32002, message: ue.message }) }
+                }
+            }
+            .GetPrompt { request } => {
+                match try eng.dispatch_get_prompt(.Stdio, request.name, request.arguments.view_of()) {
+                    .Ok(res) => { let _ = session.reply_prompt(request.id, move res) }
+                    .Err(ue) => { let _ = session.reply_error(request.id, jsonrpc.RpcError { code: -32602, message: ue.message }) }
+                }
+            }
+            _ => ()
+        }
+    }
+    0u8
+}
+
+/// Watches the config file's parent directory using `pkg/watch` and triggers live hot-reload.
+pub fn watch_config_loop(
+    eng: GatewayEngine,
+    config_path: str,
+    parent_env: Map<str, str>,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client } {
+    let dir = match try std.path.parent(config_path) {
+        .Ok(d) if !d.is_empty() => d
+        _ => "."
+    }
+    let watch_cfg = watch.Config { ignore: [], coalesce_ms: 50u64, gitignore: false }
+    let w_res = try watch.Watch.open(move watch_cfg)
+    let .Ok(w) = move w_res else { return }
+    let _ = w.attach(dir)
+    let events: Vec<watch.Event> = []
+    let norm_target = std.path.normalize(config_path)
+    while !eng.should_stop() {
+        events.clear()
+        let count_res = try w.next_batch(mut events, 150u64)
+        if count_res is .Ok(n) && n > 0 {
+            let hit = for ev in events {
+                let norm_ev = std.path.normalize(ev.path)
+                if norm_ev == norm_target || ev.path.ends_with(config_path) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if hit {
+                let _ = eng.reload_from_disk_with_env(config_path, parent_env)
+            }
+        }
+    }
+    w.close()
+}
+
+/// Thread entry helper for the HTTP gateway server; provides stateful TLS and HTTP client layers inside the worker frame.
+pub fn run_http_worker(
+    eng: GatewayEngine,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys } {
+    provide {
+        tls.awslc.Live,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let err_msg: Option<str> = try {
+            serve_gateway_http(eng, .None)?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, path: ep_p } => Option.Some("HTTP server IO error ($kind): $ep_p")
+            http.RouteConflict.Duplicate { .. }
+                | http.RouteConflict.AmbiguousParam { .. }
+                | http.RouteConflict.AmbiguousAffix { .. }
+                | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. }
+                | http.RouteConflict.BacktrackLimitExceeded { .. } => Option.Some("HTTP route conflict")
+            mcp.Error { message, .. } => Option.Some("MCP server error: $message")
+            mcp.http.Error { message, .. } => Option.Some("MCP HTTP error: $message")
+        }
+        if err_msg is .Some(msg) {
+            std.sync.Shared.with_mutex(eng.state) { mut st =>
+                st.listening = false
+                st.last_reload_error = .Some(msg)
+                st.revision = st.revision + 1
+            }
+        }
+    }
+}
+
+/// Thread entry helper for the config hot-reload watcher; provides stateful TLS and HTTP client layers inside the worker frame.
+pub fn run_watch_worker(
+    eng: GatewayEngine,
+    config_path: str,
+    parent_env: Map<str, str>,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys } {
+    provide {
+        tls.awslc.Live,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        watch_config_loop(eng, config_path, parent_env)
+    }
+}

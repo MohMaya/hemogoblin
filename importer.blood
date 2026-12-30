@@ -1,0 +1,407 @@
+namespace hemogoblin
+
+/// Supported AI coding clients for one-click import and endpoint snippet generation.
+@derive(Copy, Eq, Show)
+pub enum ImportSource {
+    OpenCode
+    ClaudeDesktop
+    Cursor
+    VsCode
+}
+
+/// Display name for an `ImportSource`.
+pub fn ImportSource.label(src: ImportSource) -> str {
+    match src {
+        .OpenCode => "OpenCode"
+        .ClaudeDesktop => "Claude Desktop"
+        .Cursor => "Cursor"
+        .VsCode => "VS Code"
+    }
+}
+
+/// Short slug identifier for CLI `--from`.
+pub fn ImportSource.slug(src: ImportSource) -> str {
+    match src {
+        .OpenCode => "opencode"
+        .ClaudeDesktop => "claude"
+        .Cursor => "cursor"
+        .VsCode => "vscode"
+    }
+}
+
+/// Result of parsing or discovering one client configuration file.
+pub struct ImportResult {
+    pub source: ImportSource
+    pub source_path: str
+    pub found: bool = true
+    pub servers: Vec<ServerConfig> = []
+    pub warnings: Vec<str> = []
+}
+
+/// Summary returned when merging imported servers into an existing `GatewayConfig`.
+@derive(Eq, Show)
+pub struct MergeSummary {
+    pub added: Vec<str> = []
+    pub updated: Vec<str> = []
+    pub skipped: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+priv fn imp_str_array(node: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if node.get(key) is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(el) {
+            if el.as_str() is .Some(s) {
+                out.push(s)
+            }
+        }
+    }
+    out
+}
+
+priv fn imp_str_map(node: std.json.DocNode, key: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if node.get(key) is .Some(obj) && obj.is_object() {
+        let it = obj.fields()
+        while it.next(obj) is .Some(f) {
+            if f.value.as_str() is .Some(s) {
+                out.insert(f.key_str(), s)
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_generic_mcp_server(
+    id: str,
+    obj: std.json.DocNode,
+    mut warnings: Vec<str>,
+    src_label: str,
+) -> Option<ServerConfig> {
+    if !obj.is_object() {
+        warnings.push("$src_label: skipping '$id' (entry is not an object)")
+        return .None
+    }
+    let enabled = if obj.get("enabled") is .Some(e) {
+        e.as_bool() ?? true
+    } else if obj.get("disabled") is .Some(d) {
+        !(d.as_bool() ?? false)
+    } else {
+        true
+    }
+    let raw_type = if obj.get("type") is .Some(t) {
+        std.text.ascii_lower_str(t.as_str() ?? "")
+    } else if obj.get("transport") is .Some(t) {
+        std.text.ascii_lower_str(t.as_str() ?? "")
+    } else {
+        ""
+    }
+    let url_opt: Option<str> = match obj.get("url") {
+        .Some(u) => u.as_str()
+        .None => .None
+    }
+    if url_opt is .Some(url) {
+        let u = url.trim()
+        if u.is_empty() || (!u.starts_with("http://") && !u.starts_with("https://")) {
+            warnings.push("$src_label: skipping '$id' (invalid url '$url')")
+            return .None
+        }
+        let headers = imp_str_map(obj, "headers")
+        return .Some(ServerConfig {
+            id: id.clone()
+            name: id.clone()
+            enabled
+            transport: .Http { url: u, headers, bearer_env: .None }
+        })
+    }
+    let _ = raw_type
+    let command: Option<str> = match obj.get("command") {
+        .Some(c) => c.as_str()
+        .None => .None
+    }
+    if command is .Some(cmd) && !cmd.trim().is_empty() {
+        let args = imp_str_array(obj, "args")
+        let cwd: Option<str> = match obj.get("cwd") {
+            .Some(d) => d.as_str()
+            .None => Option.None
+        }
+        let env = imp_str_map(obj, "env")
+        return .Some(ServerConfig {
+            id: id.clone()
+            name: id.clone()
+            enabled
+            transport: .Stdio { command: cmd, args, cwd, env }
+        })
+    }
+    warnings.push("$src_label: skipping '$id' (missing command or url)")
+    .None
+}
+
+/// Parses OpenCode's `opencode.json` (`mcp.<id>`) format.
+pub fn parse_opencode_json(text: str, source_path: str = "opencode.json") -> ImportResult {
+    let res = ImportResult { source: .OpenCode, source_path: source_path.clone() }
+    let doc = match try std.json.Doc.parse(text) {
+        .Ok(d) => d
+        .Err(e) => {
+            res.warnings.push("OpenCode: invalid JSON ($e)")
+            return res
+        }
+    }
+    let .Some(mcp_obj) = doc.root().get("mcp") else {
+        res.warnings.push("OpenCode: no 'mcp' object found")
+        return res
+    }
+    if !mcp_obj.is_object() {
+        res.warnings.push("OpenCode: 'mcp' field is not an object")
+        return res
+    }
+    let mcp_it = mcp_obj.fields()
+    while mcp_it.next(mcp_obj) is .Some(field) {
+        let id = field.key_str()
+        let entry = field.value
+        if !entry.is_object() {
+            res.warnings.push("OpenCode: skipping '$id' (not an object)")
+            continue
+        }
+        let enabled = if entry.get("enabled") is .Some(e) { e.as_bool() ?? true } else { true }
+        let kind = if entry.get("type") is .Some(t) {
+            std.text.ascii_lower_str(t.as_str() ?? "")
+        } else {
+            ""
+        }
+        if kind == "remote" || (kind.is_empty() && entry.get("url").is_some()) {
+            let url = if entry.get("url") is .Some(u) { u.as_str() ?? "" } else { "" }
+            if url.starts_with("http://") || url.starts_with("https://") {
+                let headers = imp_str_map(entry, "headers")
+                res.servers.push(ServerConfig {
+                    id: id.clone()
+                    name: id.clone()
+                    enabled
+                    transport: .Http { url, headers, bearer_env: .None }
+                })
+            } else {
+                res.warnings.push("OpenCode: skipping '$id' (invalid remote url '$url')")
+            }
+        } else if entry.get("command") is .Some(cmd_node) && cmd_node.is_array() {
+            let parts = imp_str_array(entry, "command")
+            if parts.is_empty() || parts[0].trim().is_empty() {
+                res.warnings.push("OpenCode: skipping '$id' (empty command array)")
+                continue
+            }
+            let cmd = parts[0].clone()
+            let args: Vec<str> = []
+            for i in 1..parts.len() {
+                args.push(parts[i].clone())
+            }
+            let env = imp_str_map(entry, "environment")
+            let cwd: Option<str> = match entry.get("cwd") {
+                .Some(d) => d.as_str()
+                .None => Option.None
+            }
+            res.servers.push(ServerConfig {
+                id: id.clone()
+                name: id.clone()
+                enabled
+                transport: .Stdio { command: cmd, args, cwd, env }
+            })
+        } else if parse_generic_mcp_server(id, entry, mut res.warnings, "OpenCode") is .Some(sc) {
+            res.servers.push(move sc)
+        }
+    }
+    res
+}
+
+/// Parses Claude Desktop's `claude_desktop_config.json` (`mcpServers.<id>`) format.
+pub fn parse_claude_json(text: str, source_path: str = "claude_desktop_config.json") -> ImportResult {
+    parse_mcp_servers_json(text, .ClaudeDesktop, source_path)
+}
+
+/// Parses Cursor's `mcp.json` (`mcpServers.<id>`) format.
+pub fn parse_cursor_json(text: str, source_path: str = ".cursor/mcp.json") -> ImportResult {
+    parse_mcp_servers_json(text, .Cursor, source_path)
+}
+
+priv fn parse_mcp_servers_json(text: str, source: ImportSource, source_path: str) -> ImportResult {
+    let label = source.label()
+    let res = ImportResult { source, source_path: source_path.clone() }
+    let doc = match try std.json.Doc.parse(text) {
+        .Ok(d) => d
+        .Err(e) => {
+            res.warnings.push("$label: invalid JSON ($e)")
+            return res
+        }
+    }
+    let .Some(servers_obj) = doc.root().get("mcpServers") else {
+        res.warnings.push("$label: no 'mcpServers' object found")
+        return res
+    }
+    if !servers_obj.is_object() {
+        res.warnings.push("$label: 'mcpServers' field is not an object")
+        return res
+    }
+    let it = servers_obj.fields()
+    while it.next(servers_obj) is .Some(field) {
+        if parse_generic_mcp_server(field.key_str(), field.value, mut res.warnings, label) is .Some(sc) {
+            res.servers.push(move sc)
+        }
+    }
+    res
+}
+
+/// Parses VS Code's `mcp.json` (`servers.<id>`) or `settings.json` (`mcp.servers.<id>`) format.
+pub fn parse_vscode_json(text: str, source_path: str = ".vscode/mcp.json") -> ImportResult {
+    let res = ImportResult { source: .VsCode, source_path: source_path.clone() }
+    let doc = match try std.json.Doc.parse(text) {
+        .Ok(d) => d
+        .Err(e) => {
+            res.warnings.push("VS Code: invalid JSON ($e)")
+            return res
+        }
+    }
+    let root = doc.root()
+    let servers_opt: Option<std.json.DocNode> = if root.get("servers") is .Some(s) && s.is_object() {
+        .Some(s)
+    } else if root.get("mcp") is .Some(m) && m.is_object() {
+        m.get("servers")
+    } else {
+        .None
+    }
+    let .Some(servers_obj) = servers_opt else {
+        res.warnings.push("VS Code: no 'servers' or 'mcp.servers' object found")
+        return res
+    }
+    if !servers_obj.is_object() {
+        res.warnings.push("VS Code: 'servers' field is not an object")
+        return res
+    }
+    let it = servers_obj.fields()
+    while it.next(servers_obj) is .Some(field) {
+        if parse_generic_mcp_server(field.key_str(), field.value, mut res.warnings, "VS Code") is .Some(sc) {
+            res.servers.push(move sc)
+        }
+    }
+    res
+}
+
+/// Parses JSON for the specified `ImportSource`.
+pub fn parse_import_json(source: ImportSource, text: str, source_path: str) -> ImportResult {
+    match source {
+        .OpenCode => parse_opencode_json(text, source_path)
+        .ClaudeDesktop => parse_claude_json(text, source_path)
+        .Cursor => parse_cursor_json(text, source_path)
+        .VsCode => parse_vscode_json(text, source_path)
+    }
+}
+
+priv fn probe_source(source: ImportSource, candidates: [str]) -> ImportResult needs { std.sys.Fs } {
+    for path in candidates {
+        if std.sys.Fs.exists(path) ?? false {
+            let read_res = try {
+                std.sys.Fs.read_text(path)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    let res = ImportResult { source, source_path: path.clone(), found: true }
+                    res.warnings.push("failed to read '$path': $kind")
+                    return res
+                }
+                std.Malformed { .. } => {
+                    let res = ImportResult { source, source_path: path.clone(), found: true }
+                    res.warnings.push("failed to read '$path': invalid UTF-8")
+                    return res
+                }
+            }
+            return parse_import_json(source, read_res, path)
+        }
+    }
+    let fallback = if candidates.len() > 0 { candidates[0].clone() } else { "" }
+    ImportResult { source, source_path: fallback, found: false }
+}
+
+/// Scans standard macOS, Linux, and workspace config paths for OpenCode, Claude Desktop, Cursor, and VS Code.
+pub fn discover_client_configs() -> Vec<ImportResult> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let out: Vec<ImportResult> = []
+
+    let opencode_paths: Vec<str> = ["./opencode.json"]
+    if !home.is_empty() {
+        opencode_paths.push("$home/.config/opencode/opencode.json")
+    }
+    out.push(probe_source(.OpenCode, opencode_paths.view_of()))
+
+    let claude_paths: Vec<str> = []
+    if !home.is_empty() {
+        claude_paths.push("$home/Library/Application Support/Claude/claude_desktop_config.json")
+        claude_paths.push("$home/.config/Claude/claude_desktop_config.json")
+    }
+    out.push(probe_source(.ClaudeDesktop, claude_paths.view_of()))
+
+    let cursor_paths: Vec<str> = ["./.cursor/mcp.json"]
+    if !home.is_empty() {
+        cursor_paths.push("$home/.cursor/mcp.json")
+    }
+    out.push(probe_source(.Cursor, cursor_paths.view_of()))
+
+    let vscode_paths: Vec<str> = ["./.vscode/mcp.json"]
+    if !home.is_empty() {
+        vscode_paths.push("$home/.config/Code/User/mcp.json")
+        vscode_paths.push("$home/Library/Application Support/Code/User/mcp.json")
+    }
+    out.push(probe_source(.VsCode, vscode_paths.view_of()))
+
+    out
+}
+
+/// Merges imported servers into `cfg`, optionally overwriting existing IDs.
+pub fn merge_imported_servers(
+    mut cfg: GatewayConfig,
+    incoming: Vec<ServerConfig>,
+    overwrite: bool,
+) -> MergeSummary {
+    let summary = MergeSummary {}
+    for srv in incoming {
+        let found_idx: Option<u64> = .None
+        for i in 0..cfg.servers.len() {
+            if cfg.servers[i].id == srv.id {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        match found_idx {
+            .None => {
+                summary.added.push(srv.id.clone())
+                cfg.servers.push(srv.clone_val())
+            }
+            .Some(idx) => {
+                if overwrite {
+                    summary.updated.push(srv.id.clone())
+                    cfg.servers[idx] = srv.clone_val()
+                } else {
+                    summary.skipped.push(srv.id.clone())
+                }
+            }
+        }
+    }
+    summary
+}
+
+/// Generates a ready-to-paste client config snippet pointing at Hemogoblin's single endpoint.
+pub fn generate_client_snippet(
+    source: ImportSource,
+    host: str,
+    port: u16,
+    endpoint: str,
+    use_stdio: bool,
+) -> str {
+    let url = "http://$host:$port$endpoint"
+    match (source, use_stdio) {
+        (.OpenCode, false) => "{\n  \"mcp\": {\n    \"hemogoblin\": {\n      \"type\": \"remote\",\n      \"url\": \"$url\",\n      \"enabled\": true\n    }\n  }\n}"
+        (.OpenCode, true) => "{\n  \"mcp\": {\n    \"hemogoblin\": {\n      \"type\": \"local\",\n      \"command\": [\"hemogoblin\", \"stdio\"],\n      \"enabled\": true\n    }\n  }\n}"
+        (.ClaudeDesktop, false) => "{\n  \"mcpServers\": {\n    \"hemogoblin\": {\n      \"url\": \"$url\"\n    }\n  }\n}"
+        (.ClaudeDesktop, true) => "{\n  \"mcpServers\": {\n    \"hemogoblin\": {\n      \"command\": \"hemogoblin\",\n      \"args\": [\"stdio\"]\n    }\n  }\n}"
+        (.Cursor, false) => "{\n  \"mcpServers\": {\n    \"hemogoblin\": {\n      \"url\": \"$url\"\n    }\n  }\n}"
+        (.Cursor, true) => "{\n  \"mcpServers\": {\n    \"hemogoblin\": {\n      \"command\": \"hemogoblin\",\n      \"args\": [\"stdio\"]\n    }\n  }\n}"
+        (.VsCode, false) => "{\n  \"servers\": {\n    \"hemogoblin\": {\n      \"type\": \"http\",\n      \"url\": \"$url\"\n    }\n  }\n}"
+        (.VsCode, true) => "{\n  \"servers\": {\n    \"hemogoblin\": {\n      \"type\": \"stdio\",\n      \"command\": \"hemogoblin\",\n      \"args\": [\"stdio\"]\n    }\n  }\n}"
+    }
+}

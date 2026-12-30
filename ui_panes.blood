@@ -1,0 +1,673 @@
+namespace hemogoblin
+
+priv fn pane_header(
+    mut v: ui.View<UiMsg>,
+    title: str,
+    subtitle: Option<str>,
+    p: HexPalette,
+    actions: |mut ui.View<UiMsg>| -> (),
+) {
+    let title_st = v.style(ui.Style.plain().with_font(font_pane_title()).with_color(p.text_base))
+    let sub_st = v.style(ui.Style.plain().with_font(font_meta()).with_color(p.text_muted))
+    v.row("pane_hdr", ui.Box { w: .Fill, h: .Fixed(PANE_HEADER_H), align: .Center, gap: 10.0, pad: ui.Insets.xy(PAGE_EDGE, 0.0) }) { mut v =>
+        v.text("title", title, title_st)
+        if subtitle is .Some(sub) {
+            v.text("sub", sub, sub_st)
+        }
+        v.space()
+        actions(mut v)
+    }
+    hemo_divider_h(mut v, "hdr_div", p)
+}
+
+priv fn kpi_card(
+    mut v: ui.View<UiMsg>,
+    key: str,
+    label: str,
+    value: str,
+    detail: str,
+    p: HexPalette,
+    detail_color: ui.Color,
+) {
+    let lbl_st = v.style(ui.Style.plain().with_font(font_meta_medium()).with_color(p.text_muted))
+    let val_st = v.style(ui.Style.plain().with_font(font_stat()).with_color(p.text_base))
+    let det_st = v.style(ui.Style.plain().with_font(font_meta()).with_color(detail_color))
+    let st = v.style(
+        ui.Style.plain()
+            .with_bg(p.surface_card)
+            .with_border(1.0, p.border_muted)
+            .with_radius(R_LG)
+            .with_corners(.Rounded)
+            .with_pad_all(14.0)
+    )
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st }) { mut v =>
+        v.text("lbl", label, lbl_st)
+        v.text("val", value, val_st)
+        v.text("det", detail, det_st)
+    }
+}
+
+priv fn reload_error_banner(mut v: ui.View<UiMsg>, err: Option<str>, p: HexPalette) {
+    if err is .Some(msg) {
+        let st = v.style(
+            ui.Style.plain()
+                .with_bg(p.danger.with_alpha(0.12))
+                .with_border(1.0, p.danger.with_alpha(0.35))
+                .with_radius(R_MD)
+                .with_corners(.Rounded)
+                .with_pad(ui.Insets.xy(12.0, 8.0))
+        )
+        let txt_st = v.style(ui.Style.plain().with_font(font_desc()).with_color(p.danger))
+        v.row("reload_err", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: st }) { mut v =>
+            v.text("err_txt", "Config reload failed (keeping last good): $msg", txt_st)
+            v.space()
+            ui.kit.button(mut v, "retry_reload", "Reload", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, p.theme, .ReloadConfig)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pane 1: Overview
+// ---------------------------------------------------------------------------
+
+pub fn draw_overview_pane(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
+    let ep = "http://${s.snapshot.config.gateway.host}:${s.snapshot.bound_port}${s.snapshot.config.gateway.endpoint}"
+    let mono_st = v.style(ui.Style.plain().with_font(font_mono()).with_color(p.text_base))
+    let muted_st = v.style(ui.Style.plain().with_font(font_desc()).with_color(p.text_muted))
+    let row_title_st = v.style(ui.Style.plain().with_font(font_row_title()).with_color(p.text_base))
+    let meta_st = v.style(ui.Style.plain().with_font(font_meta()).with_color(p.text_muted))
+    let code_bg = v.style(
+        ui.Style.plain()
+            .with_bg(p.surface_raised)
+            .with_border(1.0, p.border_muted)
+            .with_radius(R_MD)
+            .with_corners(.Rounded)
+            .with_pad_all(10.0)
+    )
+
+    pane_header(mut v, "Overview", .Some("Hungry for context. Not RAM."), p) { mut v =>
+        ui.kit.button(mut v, "ov_add", "Add Server", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, p.theme, .OpenAddServer)
+    }
+
+    v.scroll("ov_scroll", ui.Box { w: .Fill, h: .Fill, gap: SECTION_GAP, pad: ui.Insets.all(PAGE_EDGE) }) { mut v =>
+        reload_error_banner(mut v, s.snapshot.last_reload_error, p)
+
+        // Compute aggregate call stats
+        let total_calls: u64 = 0
+        let total_errors: u64 = 0
+        let max_p50: u64 = 0
+        for (_, m) in s.snapshot.metrics.entries() {
+            total_calls = total_calls + m.total_calls
+            total_errors = total_errors + m.error_calls
+            let p50 = m.p50_us()
+            if p50 > max_p50 { max_p50 = p50 }
+        }
+
+        // 4 KPI metric cards
+        v.row("kpis", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+            kpi_card(
+                mut v, "kpi_gw_ram", "Gateway RAM",
+                format_rss_kb(s.snapshot.gateway_rss_kb),
+                "Single Blood binary", p, p.ok
+            )
+            kpi_card(
+                mut v, "kpi_srv_ram", "Server RAM",
+                format_rss_kb(if s.snapshot.total_server_rss_kb > 0 { .Some(s.snapshot.total_server_rss_kb) } else { .None }),
+                "${s.snapshot.config.servers.len()} configured", p, p.text_muted
+            )
+            kpi_card(
+                mut v, "kpi_ctx", "Active Context",
+                "${s.snapshot.routes.context.total_active_tokens} tok",
+                "${s.snapshot.routes.context.total_saved_tokens} tok saved", p, p.ok
+            )
+            kpi_card(
+                mut v, "kpi_calls", "Routed Calls",
+                "$total_calls",
+                if total_calls > 0 { "p50 ${format_latency_us(max_p50)}" } else { "No traffic yet" },
+                p, if total_errors > 0 { p.danger } else { p.text_muted }
+            )
+        }
+
+        // Unified endpoint & snippet card
+        v.col("ep_section", ui.Box { w: .Fill, gap: LABEL_GAP }) { mut v =>
+            hemo_section_label(mut v, "ep_lbl", "Single Gateway Endpoint", p)
+            hemo_card(mut v, "ep_card", p, 14.0, 10.0) { mut v =>
+                v.row("ep_urls", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                    hemo_pill(mut v, "http_tag", "HTTP", p.ok, p.ok.with_alpha(0.14))
+                    v.text("ep_url", ep, mono_st)
+                    v.space()
+                    hemo_pill(mut v, "stdio_tag", "STDIO", p.text_muted, p.surface_raised)
+                    v.text("stdio_cmd", "hemogoblin stdio", mono_st)
+                }
+                hemo_divider_h(mut v, "ep_div", p)
+                let labels: [str; 4] = ["OpenCode", "Claude", "Cursor", "VS Code"]
+                let active_idx: u64 = match s.snippet_client {
+                    .OpenCode => 0
+                    .ClaudeDesktop => 1
+                    .Cursor => 2
+                    .VsCode => 3
+                }
+                v.row("snip_bar", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                    ui.kit.segments(mut v, "snip_client", labels, active_idx, 300.0, p.theme) { idx =>
+                        match idx {
+                            0 => .SelectSnippetClient { source: .OpenCode }
+                            1 => .SelectSnippetClient { source: .ClaudeDesktop }
+                            2 => .SelectSnippetClient { source: .Cursor }
+                            _ => .SelectSnippetClient { source: .VsCode }
+                        }
+                    }
+                    v.space()
+                    let mode_labels: [str; 2] = ["HTTP", "stdio"]
+                    ui.kit.segments(mut v, "snip_mode", mode_labels, if s.snippet_stdio { 1u64 } else { 0u64 }, 130.0, p.theme) { idx =>
+                        .SetSnippetTransport { use_stdio: idx == 1u64 }
+                    }
+                }
+                let snippet = generate_client_snippet(
+                    s.snippet_client,
+                    s.snapshot.config.gateway.host,
+                    s.snapshot.bound_port,
+                    s.snapshot.config.gateway.endpoint,
+                    s.snippet_stdio
+                )
+                v.col("snip_box", ui.Box { w: .Fill, style: code_bg }) { mut v =>
+                    v.text("snip_code", snippet, mono_st)
+                }
+            }
+        }
+
+        // Upstream server summary card
+        v.col("srv_section", ui.Box { w: .Fill, gap: LABEL_GAP }) { mut v =>
+            hemo_section_label(mut v, "srv_lbl", "Connected Upstream Servers", p)
+            hemo_card(mut v, "srv_card", p, 0.0, 0.0) { mut v =>
+                if s.snapshot.config.servers.is_empty() {
+                    v.col("empty_srv", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                        v.text("empty_t", "No MCP servers configured yet", row_title_st)
+                        v.text("empty_d", "Add a local stdio or remote HTTP server, or import from OpenCode, Claude Desktop, Cursor, or VS Code.", muted_st)
+                    }
+                } else {
+                    for i in 0..s.snapshot.config.servers.len() {
+                        if i > 0 { hemo_divider_h(mut v, "sd_$i", p) }
+                        let srv = s.snapshot.config.servers[i]
+                        let st = match s.snapshot.statuses.get_view(srv.id) {
+                            .Some(v_st) => v_st.to_owned()
+                            .None => ServerStatus.Stopped
+                        }
+                        let rss: Option<u64> = match s.snapshot.metrics.get_view(srv.id) {
+                            .Some(m) => m.rss_kb
+                            .None => Option.None
+                        }
+                        let active_for_srv: u64 = 0
+                        for cs in s.snapshot.routes.context.per_server {
+                            if cs.server_id == srv.id {
+                                active_for_srv = cs.active_tool_count
+                                break
+                            }
+                        }
+                        let kind_lbl = match srv.transport {
+                            .Stdio { .. } => "stdio"
+                            .Http { .. } => "http"
+                        }
+                        v.row("ov_srv_$i", ui.Box { w: .Fill, h: .Fixed(ROW_H), align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                            v.on_click(.SelectPane { pane: .Servers })
+                            hemo_status_dot(mut v, "dot", status_color(st, p), 8.0)
+                            v.text("nm", srv.name, row_title_st)
+                            hemo_pill(mut v, "kind", kind_lbl, p.text_muted, p.surface_raised)
+                            v.space()
+                            v.text("tools", "$active_for_srv tools", meta_st)
+                            v.text("rss", format_rss_kb(rss), meta_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pane 2: Servers (Split List + Detail)
+// ---------------------------------------------------------------------------
+
+pub fn draw_servers_pane(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
+    pane_header(mut v, "Servers", .Some("${s.snapshot.config.servers.len()} configured"), p) { mut v =>
+        ui.kit.button(mut v, "srv_add", "Add Server", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, p.theme, .OpenAddServer)
+    }
+
+    let title_st = v.style(ui.Style.plain().with_font(font_row_title()).with_color(p.text_base))
+    let muted_st = v.style(ui.Style.plain().with_font(font_desc()).with_color(p.text_muted))
+    let meta_st = v.style(ui.Style.plain().with_font(font_meta()).with_color(p.text_muted))
+    let mono_st = v.style(ui.Style.plain().with_font(font_mono()).with_color(p.text_muted))
+    let f_st = hemo_field_style(mut v, p)
+
+    v.row("srv_split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // Left list (300 pt)
+        v.col("srv_list_col", ui.Box { w: .Fixed(LIST_W), h: .Fill, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+            v.field("srv_search", "Filter servers", s.servers_search, ui.FieldSpec { style: f_st, h: .Fixed(32.0) }) { move q =>
+                .SetServersSearch { query: q }
+            }
+            let q_low = std.text.ascii_lower_str(s.servers_search.trim())
+            v.scroll("srv_list_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+                for i in 0..s.snapshot.config.servers.len() {
+                    let srv = s.snapshot.config.servers[i]
+                    if !q_low.is_empty()
+                        && !std.text.ascii_lower_str(srv.name).contains(q_low)
+                        && !std.text.ascii_lower_str(srv.id).contains(q_low)
+                    {
+                        continue
+                    }
+                    let selected = s.selected_server_id == .Some(srv.id.clone())
+                    let row_bg = if selected { p.surface_selected } else { p.bg_base }
+                    let row_st = v.style(
+                        ui.Style.plain()
+                            .with_bg(row_bg)
+                            .with_radius(R_MD)
+                            .with_corners(.Rounded)
+                            .with_pad(ui.Insets.xy(10.0, 8.0))
+                    )
+                    let st = match s.snapshot.statuses.get_view(srv.id) {
+                        .Some(vs) => vs.to_owned()
+                        .None => ServerStatus.Stopped
+                    }
+                    let rss: Option<u64> = match s.snapshot.metrics.get_view(srv.id) {
+                        .Some(m) => m.rss_kb
+                        .None => Option.None
+                    }
+                    let kind_s = match srv.transport { .Stdio { .. } => "stdio", .Http { .. } => "http" }
+                    v.col("srow_$i", ui.Box { w: .Fill, h: .Fixed(52.0), gap: 3.0, style: row_st }) { mut v =>
+                        v.on_click(.SelectServer { id: srv.id.clone() })
+                        v.row("top", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                            hemo_status_dot(mut v, "d", status_color(st, p), 7.0)
+                            v.text("n", srv.name, title_st)
+                            v.space()
+                            hemo_pill(mut v, "k", kind_s, p.text_muted, p.surface_raised)
+                        }
+                        v.row("bot", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                            v.text("id", srv.id, meta_st)
+                            v.space()
+                            v.text("r", format_rss_kb(rss), meta_st)
+                        }
+                    }
+                }
+            }
+        }
+
+        hemo_divider_v(mut v, "srv_split_div", p)
+
+        // Right detail panel (24 pt pad)
+        v.scroll("srv_detail", ui.Box { w: .Fill, h: .Fill, gap: SECTION_GAP, pad: ui.Insets.all(DETAIL_PAD) }) { mut v =>
+            let sel_srv: Option<ServerConfig> = .None
+            if s.selected_server_id is .Some(sid) {
+                for srv in s.snapshot.config.servers {
+                    if srv.id == sid {
+                        sel_srv = .Some(srv.clone_val())
+                        break
+                    }
+                }
+            }
+            let .Some(srv) = sel_srv else {
+                v.text("no_sel", "Select a server to inspect its configuration, RAM, latency, and logs.", muted_st)
+                return
+            }
+
+            let st = match s.snapshot.statuses.get_view(srv.id) {
+                .Some(vs) => vs.to_owned()
+                .None => ServerStatus.Stopped
+            }
+            let m = match s.snapshot.metrics.get_view(srv.id) {
+                .Some(mm) => mm.clone_val()
+                .None => ServerMetrics.new()
+            }
+
+            // Detail header: name, status, enable switch, restart, two-step delete
+            v.row("det_hdr", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                hemo_status_dot(mut v, "det_dot", status_color(st, p), 9.0)
+                v.col("det_names", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("det_title", srv.name, title_st)
+                    v.text("det_st", st.label(), meta_st)
+                }
+                v.space()
+                ui.kit.switch(mut v, "srv_en", "Enabled", srv.enabled, .ToggleServer { id: srv.id.clone() }, p.theme)
+                ui.kit.button(mut v, "srv_rst", "Restart", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, p.theme, .RestartServer { id: srv.id.clone() })
+                if s.armed_delete_server == .Some(srv.id.clone()) {
+                    ui.kit.button(mut v, "srv_del_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, p.theme, .CancelDeleteServer)
+                    ui.kit.button(mut v, "srv_del_confirm", "Confirm delete", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, p.theme, .ConfirmDeleteServer { id: srv.id.clone() })
+                } else {
+                    ui.kit.button(mut v, "srv_del", "Delete…", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, p.theme, .ArmDeleteServer { id: srv.id.clone() })
+                }
+            }
+
+            // Telemetry KPI strip
+            v.row("srv_kpis", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                kpi_card(mut v, "sk_rss", "RSS Memory", format_rss_kb(m.rss_kb), match m.pid { .Some(pid) => "PID $pid", .None => "Remote / idle" }, p, p.text_muted)
+                kpi_card(mut v, "sk_lat", "p50 / p95", format_latency_us(m.p50_us()), "p95 ${format_latency_us(m.p95_us())}", p, p.text_muted)
+                kpi_card(mut v, "sk_calls", "Calls", "${m.total_calls}", "${m.error_calls} errors", p, if m.error_calls > 0 { p.danger } else { p.text_muted })
+            }
+
+            // Configuration card with hairlines
+            hemo_card(mut v, "srv_cfg", p, 14.0, 10.0) { mut v =>
+                v.row("r_prefix", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                    v.text("k", "Namespace prefix", muted_st)
+                    v.space()
+                    v.text("v", srv.effective_prefix(), mono_st)
+                }
+                hemo_divider_h(mut v, "d1", p)
+                match srv.transport {
+                    .Stdio { command, args, cwd, env } => {
+                        let cmd_line = command.clone()
+                        for a in args { cmd_line.push(" $a") }
+                        v.row("r_tr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                            v.text("k", "Transport", muted_st)
+                            v.space()
+                            v.text("v", "stdio", title_st)
+                        }
+                        hemo_divider_h(mut v, "d2", p)
+                        v.col("r_cmd", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                            v.text("k", "Command", muted_st)
+                            v.text("v", cmd_line, mono_st)
+                        }
+                        if cwd is .Some(d) {
+                            hemo_divider_h(mut v, "d3", p)
+                            v.row("r_cwd", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                                v.text("k", "Working dir", muted_st)
+                                v.space()
+                                v.text("v", d, mono_st)
+                            }
+                        }
+                        if env.len() > 0 {
+                            hemo_divider_h(mut v, "d4", p)
+                            v.row("r_env", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                                v.text("k", "Environment vars", muted_st)
+                                v.space()
+                                v.text("v", "${env.len()} set (masked)", meta_st)
+                            }
+                        }
+                    }
+                    .Http { url, headers, bearer_env } => {
+                        v.row("r_tr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                            v.text("k", "Transport", muted_st)
+                            v.space()
+                            v.text("v", "Streamable HTTP", title_st)
+                        }
+                        hemo_divider_h(mut v, "d2", p)
+                        v.col("r_url", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                            v.text("k", "Endpoint URL", muted_st)
+                            v.text("v", url, mono_st)
+                        }
+                        if bearer_env is .Some(be) {
+                            hemo_divider_h(mut v, "d3", p)
+                            v.row("r_be", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                                v.text("k", "Bearer env var", muted_st)
+                                v.space()
+                                v.text("v", be, mono_st)
+                            }
+                        }
+                        if headers.len() > 0 {
+                            hemo_divider_h(mut v, "d4", p)
+                            let masked = redact_headers(headers)
+                            v.col("r_hdrs", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                                v.text("k", "Headers", muted_st)
+                                for (hk, hv) in masked.entries() {
+                                    v.text("h_$hk", "$hk: $hv", mono_st)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Stderr tail for stdio servers
+            if s.snapshot.stderr_tails.get_view(srv.id) is .Some(tail) && !tail.is_empty() {
+                v.col("stderr_sec", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    hemo_section_label(mut v, "stderr_lbl", "Recent stderr output", p)
+                    hemo_card(mut v, "stderr_card", p, 12.0, 0.0) { mut v =>
+                        v.text("stderr_txt", tail, mono_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pane 3: Tools & Context
+// ---------------------------------------------------------------------------
+
+pub fn draw_tools_pane(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
+    let ctx = s.snapshot.routes.context
+    let total_tok = ctx.total_active_tokens + ctx.total_saved_tokens
+    let ratio: f32 = if total_tok > 0 {
+        ctx.total_active_tokens.to_f32() / total_tok.to_f32()
+    } else {
+        0.0
+    }
+    let f_st = hemo_field_style(mut v, p)
+    let muted_st = v.style(ui.Style.plain().with_font(font_desc()).with_color(p.text_muted))
+    let meta_st = v.style(ui.Style.plain().with_font(font_meta()).with_color(p.text_muted))
+    let mono_st = v.style(ui.Style.plain().with_font(font_mono()).with_color(p.text_base))
+    let ok_meta_st = v.style(ui.Style.plain().with_font(font_meta_medium()).with_color(p.ok))
+
+    pane_header(mut v, "Tools & Context", .Some("${ctx.active_tools} active · ${ctx.suppressed_tools} filtered"), p) { mut v =>
+        v.row("tf_right", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("active_tok", "${ctx.total_active_tokens} tok active", meta_st)
+            v.text("saved_tok", "−${ctx.total_saved_tokens} saved", ok_meta_st)
+        }
+    }
+
+    v.scroll("tools_scroll", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets.all(PAGE_EDGE) }) { mut v =>
+        // Context budget bar card
+        hemo_card(mut v, "ctx_budget", p, 14.0, 8.0) { mut v =>
+            v.row("cb_top", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                hemo_section_label(mut v, "cb_lbl", "Context Window Footprint", p)
+                v.space()
+                v.text("cb_stat", "${ctx.total_active_tokens} / $total_tok est. tokens", meta_st)
+            }
+            ui.kit.progress_bar(mut v, "cb_bar", ratio, 0.0, p.theme)
+            v.text("cb_hint", "Disable tools you do not need to keep your AI context lean without restarting upstream servers.", muted_st)
+        }
+
+        // Search & server filter row
+        v.row("tool_filters", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.field("tools_search", "Search tools…", s.tools_search, ui.FieldSpec { w: .Fixed(260.0), h: .Fixed(32.0), style: f_st }) { move q =>
+                .SetToolsSearch { query: q }
+            }
+            ui.kit.button(
+                mut v, "flt_all", "All servers",
+                ui.kit.ButtonStyle { kind: if s.tools_server_filter.is_none() { .Secondary } else { .Ghost }, size: .Sm },
+                p.theme, .SetToolsServerFilter { server_id: .None }
+            )
+            for srv in s.snapshot.config.servers {
+                let is_sel = s.tools_server_filter == .Some(srv.id.clone())
+                ui.kit.button(
+                    mut v, "flt_${srv.id}", srv.id,
+                    ui.kit.ButtonStyle { kind: if is_sel { .Secondary } else { .Ghost }, size: .Sm },
+                    p.theme, .SetToolsServerFilter { server_id: .Some(srv.id.clone()) }
+                )
+            }
+        }
+
+        // Tools card
+        let q_low = std.text.ascii_lower_str(s.tools_search.trim())
+        hemo_card(mut v, "tools_list_card", p, 0.0, 0.0) { mut v =>
+            let shown: u64 = 0
+            for i in 0..s.snapshot.routes.tool_list.len() {
+                let tr = s.snapshot.routes.tool_list[i]
+                if s.tools_server_filter is .Some(fsid) && tr.server_id != fsid {
+                    continue
+                }
+                if !q_low.is_empty()
+                    && !std.text.ascii_lower_str(tr.public_name).contains(q_low)
+                    && !std.text.ascii_lower_str(tr.description).contains(q_low)
+                {
+                    continue
+                }
+                if shown > 0 { hemo_divider_h(mut v, "td_$i", p) }
+                shown = shown + 1
+                v.row("trow_$i", ui.Box { w: .Fill, min_h: ROW_H_DESCRIBED, align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+                    v.col("tinfo", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        v.row("tnames", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            v.text("pub", tr.public_name, mono_st)
+                            hemo_pill(mut v, "srv_p", tr.server_id, p.text_muted, p.surface_raised)
+                            hemo_pill(mut v, "tok_p", "${tr.est_tokens} tok", if tr.enabled { p.accent } else { p.ok }, if tr.enabled { p.accent_soft } else { p.ok.with_alpha(0.12) })
+                        }
+                        if !tr.description.is_empty() {
+                            v.text("desc", truncate_utf8(tr.description, 110u64), muted_st)
+                        }
+                    }
+                    ui.kit.switch(
+                        mut v, "tsw_$i",
+                        if tr.enabled { "On" } else { "Off" },
+                        tr.enabled,
+                        .ToggleTool { server_id: tr.server_id.clone(), upstream_name: tr.upstream_name.clone() },
+                        p.theme
+                    )
+                }
+            }
+            if shown == 0 {
+                v.col("empty_tools", ui.Box { w: .Fill, pad: ui.Insets.all(20.0) }) { mut v =>
+                    v.text("et", "No tools match the current filter.", muted_st)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pane 5: One-Click Import
+// ---------------------------------------------------------------------------
+
+pub fn draw_import_pane(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
+    let title_st = v.style(ui.Style.plain().with_font(font_row_title()).with_color(p.text_base))
+    let muted_st = v.style(ui.Style.plain().with_font(font_desc()).with_color(p.text_muted))
+    let meta_st = v.style(ui.Style.plain().with_font(font_meta()).with_color(p.text_muted))
+    let mono_st = v.style(ui.Style.plain().with_font(font_mono()).with_color(p.text_faint))
+
+    pane_header(mut v, "Import", .Some("Pull existing MCP configs in one click"), p) { mut v =>
+        ui.kit.button(mut v, "imp_scan", "Scan again", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, p.theme, .ScanImports)
+    }
+
+    v.scroll("imp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(PAGE_EDGE) }) { mut v =>
+        if s.import_previews.is_empty() {
+            hemo_card(mut v, "imp_empty", p, 20.0, 6.0) { mut v =>
+                v.text("ie_t", "No client configs scanned yet", title_st)
+                v.text("ie_d", "Click 'Scan again' to detect OpenCode, Claude Desktop, Cursor, and VS Code configurations.", muted_st)
+            }
+        } else {
+            for i in 0..s.import_previews.len() {
+                let pr = s.import_previews[i]
+                hemo_card(mut v, "imp_card_$i", p, 14.0, 8.0) { mut v =>
+                    v.row("top", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                        hemo_status_dot(mut v, "dot", if pr.found && !pr.servers.is_empty() { p.ok } else { p.text_faint }, 8.0)
+                        v.text("src", pr.source.label(), title_st)
+                        if pr.found {
+                            hemo_pill(mut v, "cnt", "${pr.servers.len()} servers", p.ok, p.ok.with_alpha(0.14))
+                        } else {
+                            hemo_pill(mut v, "miss", "Not found", p.text_faint, p.surface_raised)
+                        }
+                        v.space()
+                        ui.kit.button(
+                            mut v, "imp_btn_$i", "Import",
+                            ui.kit.ButtonStyle {
+                                kind: .Secondary
+                                size: .Sm
+                                disabled: !pr.found || pr.servers.is_empty()
+                            },
+                            p.theme, .RunImport { source: pr.source }
+                        )
+                    }
+                    v.text("path", pr.source_path, mono_st)
+                    if !pr.servers.is_empty() {
+                        v.row("srvs", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                            for j in 0..pr.servers.len() {
+                                hemo_pill(mut v, "sp_$j", pr.servers[j].id, p.text_muted, p.surface_raised)
+                            }
+                        }
+                    }
+                    if !pr.warnings.is_empty() {
+                        v.text("warn", pr.warnings[0], meta_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pane 6: Settings (Hex grouped card grammar)
+// ---------------------------------------------------------------------------
+
+pub fn draw_settings_pane(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
+    let title_st = v.style(ui.Style.plain().with_font(font_row_title()).with_color(p.text_base))
+    let muted_st = v.style(ui.Style.plain().with_font(font_desc()).with_color(p.text_muted))
+    let mono_st = v.style(ui.Style.plain().with_font(font_mono()).with_color(p.text_base))
+    let f_st = hemo_field_style(mut v, p)
+
+    pane_header(mut v, "Settings", .None, p) { mut v =>
+        ui.kit.button(mut v, "set_save", "Save changes", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, p.theme, .SaveSettings)
+    }
+
+    v.scroll("set_scroll", ui.Box { w: .Fill, h: .Fill, gap: SECTION_GAP, pad: ui.Insets.all(PAGE_EDGE) }) { mut v =>
+        v.col("sec_gw", ui.Box { w: .Fill, gap: LABEL_GAP }) { mut v =>
+            hemo_section_label(mut v, "lbl_gw", "Gateway Endpoint", p)
+            hemo_card(mut v, "card_gw", p, 0.0, 0.0) { mut v =>
+                v.row("r_bind", ui.Box { w: .Fill, min_h: ROW_H, align: .Center, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+                    v.text("k", "Listen address", title_st)
+                    v.space()
+                    v.text("v", "${s.snapshot.config.gateway.host}:${s.snapshot.config.gateway.port}${s.snapshot.config.gateway.endpoint}", mono_st)
+                }
+                hemo_divider_h(mut v, "d1", p)
+                v.row("r_path", ui.Box { w: .Fill, min_h: ROW_H, align: .Center, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+                    v.text("k", "Config file", title_st)
+                    v.space()
+                    v.text("v", s.snapshot.config_path ?? "In-memory", mono_st)
+                }
+            }
+        }
+
+        v.col("sec_route", ui.Box { w: .Fill, gap: LABEL_GAP }) { mut v =>
+            hemo_section_label(mut v, "lbl_route", "Routing & Reload", p)
+            hemo_card(mut v, "card_route", p, 0.0, 0.0) { mut v =>
+                v.row("r_sep", ui.Box { w: .Fill, min_h: ROW_H_DESCRIBED, align: .Center, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+                    v.col("lk", ui.Box { gap: 2.0 }) { mut v =>
+                        v.text("t", "Namespace separator", title_st)
+                        v.text("d", "Inserted between server prefix and tool name (e.g. fs__read_file).", muted_st)
+                    }
+                    v.space()
+                    v.field("sep_field", "Separator", s.settings_separator, ui.FieldSpec { w: .Fixed(90.0), h: .Fixed(32.0), style: f_st }) { move txt =>
+                        .SetSettingsSeparator { text: txt }
+                    }
+                }
+                hemo_divider_h(mut v, "d1", p)
+                v.row("r_hr", ui.Box { w: .Fill, min_h: ROW_H_DESCRIBED, align: .Center, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+                    v.col("lk", ui.Box { gap: 2.0 }) { mut v =>
+                        v.text("t", "Hot-reload configuration", title_st)
+                        v.text("d", "Watch the config file and apply safe diffs without restarting unchanged servers.", muted_st)
+                    }
+                    v.space()
+                    ui.kit.switch(mut v, "hr_sw", "", s.settings_hot_reload, .ToggleSettingsHotReload, p.theme)
+                }
+            }
+        }
+
+        v.col("sec_ui", ui.Box { w: .Fill, gap: LABEL_GAP }) { mut v =>
+            hemo_section_label(mut v, "lbl_ui", "Appearance", p)
+            hemo_card(mut v, "card_ui", p, 0.0, 0.0) { mut v =>
+                v.row("r_theme", ui.Box { w: .Fill, min_h: ROW_H, align: .Center, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+                    v.text("t", "Theme", title_st)
+                    v.space()
+                    let theme_labels: [str; 2] = ["Dark", "Light"]
+                    let cur: u64 = if s.theme == .Dark { 0u64 } else { 1u64 }
+                    ui.kit.segments(mut v, "theme_seg", theme_labels, cur, 160.0, p.theme) { idx =>
+                        .SetTheme { theme: if idx == 0u64 { .Dark } else { .Light } }
+                    }
+                }
+            }
+        }
+
+        v.col("sec_about", ui.Box { w: .Fill, gap: LABEL_GAP }) { mut v =>
+            hemo_section_label(mut v, "lbl_about", "About", p)
+            hemo_card(mut v, "card_about", p, 16.0, 4.0) { mut v =>
+                v.text("ab_t", "Hemogoblin v0.1.0 — Written in Blood", title_st)
+                v.text("ab_d", "Hungry for context. Not RAM. Open-source MIT-licensed MCP gateway modeled on anomalyco/hex.", muted_st)
+            }
+        }
+    }
+}

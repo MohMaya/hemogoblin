@@ -1,0 +1,342 @@
+namespace hemogoblin
+
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_CONFIG_PATH: str = "hemogoblin.toml"
+
+priv fn help_text() -> str {
+    r#"Hemogoblin — Hungry for context. Not RAM.
+An open-source, lightweight MCP gateway written in Blood.
+
+USAGE:
+  hemogoblin [COMMAND] [OPTIONS]
+
+COMMANDS:
+  ui         Launch the native Hex-inspired desktop UI + HTTP gateway (default)
+  serve      Run the headless Streamable HTTP MCP gateway
+  stdio      Run the stdio MCP gateway bridge (logs to stderr only)
+  import     Import MCP servers from OpenCode, Claude Desktop, Cursor, or VS Code
+  inspect    Print configured routes, context token footprint, and RSS
+  init       Write a starter hemogoblin.toml configuration file
+
+OPTIONS:
+  --config PATH     Config file path (.toml or .json, default: hemogoblin.toml)
+  --host HOST       Override bind host (e.g. 127.0.0.1 or 0.0.0.0)
+  --port PORT       Override bind port (default: 7420)
+  --from SOURCE     Import source: auto | opencode | claude | cursor | vscode
+  --file PATH       Specific client config JSON file to import
+  --out PATH        Output path for init or import (default: hemogoblin.toml)
+  --write           Write imported servers to --out config file
+  --overwrite       Overwrite existing server IDs when importing
+  -v, --version     Print version and exit
+  -h, --help        Print this help text and exit
+"#
+}
+
+priv fn flag_value(args: [str], flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1].clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_import_source_flag(s: str) -> Option<ImportSource> {
+    match std.text.ascii_lower_str(s.trim()) {
+        "opencode" => .Some(.OpenCode)
+        "claude" | "claude-desktop" | "claude_desktop" => .Some(.ClaudeDesktop)
+        "cursor" => .Some(.Cursor)
+        "vscode" | "vs-code" | "code" => .Some(.VsCode)
+        _ => .None
+    }
+}
+
+priv fn load_or_default_config(path: str) -> (GatewayConfig, Option<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    if std.sys.Fs.exists(path) ?? false {
+        match try load_config(path) {
+            .Ok(cfg) => (cfg, .Some(path.clone()))
+            .Err(e) => {
+                std.sys.Stdio.eprintln("hemogoblin: warning: ${e.message}; using defaults")
+                (GatewayConfig.default(), .Some(path.clone()))
+            }
+        }
+    } else {
+        (GatewayConfig.default(), .None)
+    }
+}
+
+priv fn cmd_init(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let out_path = flag_value(args, "--out") ?? DEFAULT_CONFIG_PATH
+    if (std.sys.Fs.exists(out_path) ?? false) && !has_flag(args, "--overwrite") {
+        std.sys.Stdio.eprintln("hemogoblin init: '$out_path' already exists (pass --overwrite to replace)")
+        return 1u8
+    }
+    match try std.sys.write_text(out_path, starter_toml()) {
+        .Ok(()) => {
+            std.sys.Stdio.eprintln("wrote starter config to $out_path")
+            0u8
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("hemogoblin init: failed to write '$out_path': $e")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_import(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let from_raw = flag_value(args, "--from") ?? "auto"
+    let file_opt = flag_value(args, "--file")
+    let out_path = flag_value(args, "--out") ?? (flag_value(args, "--config") ?? DEFAULT_CONFIG_PATH)
+    let do_write = has_flag(args, "--write")
+    let overwrite = has_flag(args, "--overwrite")
+
+    let results: Vec<ImportResult> = []
+    if file_opt is .Some(fp) {
+        let src_opt = parse_import_source_flag(from_raw)
+        let .Some(src) = src_opt else {
+            std.sys.Stdio.eprintln("hemogoblin import: --file requires --from opencode|claude|cursor|vscode")
+            return 2u8
+        }
+        let text_opt: Option<str> = try std.sys.Fs.read_text(fp)
+        let .Some(text) = text_opt else {
+            std.sys.Stdio.eprintln("hemogoblin import: failed to read '$fp'")
+            return 1u8
+        }
+        results.push(parse_import_json(src, text, fp))
+    } else if std.text.ascii_lower_str(from_raw) == "auto" {
+        results = discover_client_configs()
+    } else {
+        let .Some(want_src) = parse_import_source_flag(from_raw) else {
+            std.sys.Stdio.eprintln("hemogoblin import: unknown source '$from_raw'")
+            return 2u8
+        }
+        for r in discover_client_configs() {
+            if r.source == want_src {
+                results.push(r.clone())
+            }
+        }
+    }
+
+    let incoming: Vec<ServerConfig> = []
+    for r in results {
+        let status_txt = if r.found { "${r.servers.len()} server(s)" } else { "not found" }
+        std.sys.Stdio.eprintln("[${r.source.label()}] ${r.source_path}: $status_txt")
+        for w in r.warnings {
+            std.sys.Stdio.eprintln("  warning: $w")
+        }
+        for srv in r.servers {
+            incoming.push(srv.clone_val())
+        }
+    }
+
+    if !do_write {
+        let _ = try std.sys.Stdio.write_out("Found ${incoming.len()} server(s). Re-run with --write to save to $out_path.\n")
+        return 0u8
+    }
+
+    let (cfg, _) = load_or_default_config(out_path)
+    let sum = merge_imported_servers(mut cfg, incoming, overwrite)
+    match try save_config(out_path, cfg) {
+        .Ok(()) => {
+            std.sys.Stdio.eprintln("saved $out_path: +${sum.added.len()} added, ~${sum.updated.len()} updated, =${sum.skipped.len()} skipped")
+            0u8
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("hemogoblin import: ${e.message}")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg_path = flag_value(args, "--config") ?? DEFAULT_CONFIG_PATH
+    let (cfg, path_opt) = load_or_default_config(cfg_path)
+    let eng_res = try GatewayEngine.new(move cfg, path_opt)
+    let .Ok(eng) = move eng_res else {
+        std.sys.Stdio.eprintln("hemogoblin inspect: failed to initialize engine")
+        return 1u8
+    }
+    defer eng.release()
+    let snap = eng.snapshot()
+    let out = "Hemogoblin v$VERSION\n"
+    out.push("Endpoint: http://${snap.config.gateway.host}:${snap.bound_port}${snap.config.gateway.endpoint}\n")
+    out.push("Gateway RSS: ${format_rss_kb(snap.gateway_rss_kb)}\n")
+    out.push("Servers: ${snap.config.servers.len()}\n")
+    out.push("Active context: ${snap.routes.context.total_active_tokens} est. tokens (${snap.routes.context.total_saved_tokens} saved)\n")
+    for s in snap.config.servers {
+        let kind = match s.transport { .Stdio { .. } => "stdio", .Http { .. } => "http" }
+        out.push("  - ${s.id} ($kind, enabled=${s.enabled}, prefix=${s.effective_prefix()})\n")
+    }
+    let _ = try std.sys.Stdio.write_out(out)
+    0u8
+}
+
+priv fn apply_overrides(mut cfg: GatewayConfig, args: [str]) {
+    if flag_value(args, "--host") is .Some(h) {
+        cfg.gateway.host = h
+    }
+    if flag_value(args, "--port") is .Some(p_str) {
+        let parsed: Option<u64> = try std.num.parse_u64(p_str)
+        if parsed is .Some(p) && p > 0 && p <= 65535 {
+            cfg.gateway.port = p.to_u16()
+        }
+    }
+}
+
+priv fn cmd_serve(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys } {
+    let cfg_path = flag_value(args, "--config") ?? DEFAULT_CONFIG_PATH
+    let (cfg, path_opt) = load_or_default_config(cfg_path)
+    apply_overrides(mut cfg, args)
+    let ep_url = "http://${cfg.gateway.host}:${cfg.gateway.port}${cfg.gateway.endpoint}"
+    let hot_reload = cfg.gateway.hot_reload
+
+    let eng_res = try GatewayEngine.new(move cfg, path_opt.clone())
+    let .Ok(eng) = move eng_res else {
+        std.sys.Stdio.eprintln("hemogoblin serve: failed to initialize engine")
+        return 1u8
+    }
+    defer eng.release()
+    eng.connect_all()
+
+    let watch_thread: Option<std.sys.Thread<()>> = match path_opt {
+        .Some(p) if hot_reload => {
+            let we = eng.share()
+            let wp = p.clone()
+            let env_snap = snapshot_env()
+            let wt = std.sys.Thread.spawn((move we, wp, env_snap)) { move triple =>
+                let (e, path, env_m) = move triple
+                run_watch_worker(e, path, env_m)
+                e.release()
+            }
+            match move wt {
+                .Ok(t) => .Some(move t)
+                .Err(err) => {
+                    let std.sys.Thread.SpawnError { arg: (e, _, _), .. } = move err
+                    e.release()
+                    .None
+                }
+            }
+        }
+        _ => .None
+    }
+
+    std.sys.Stdio.eprintln("hemogoblin v$VERSION listening on $ep_url (RSS: ${format_rss_kb(read_process_rss_kb(.None))})")
+    let rc: u8 = try {
+        serve_gateway_http(eng, .None)?
+        0u8
+    } catch {
+        std.sys.IoError { kind, path: ep_p } => {
+            std.sys.Stdio.eprintln("hemogoblin serve: IO error ($kind): $ep_p")
+            1u8
+        }
+        http.RouteConflict.Duplicate { .. }
+            | http.RouteConflict.AmbiguousParam { .. }
+            | http.RouteConflict.AmbiguousAffix { .. }
+            | http.RouteConflict.DuplicateRouteId { .. }
+            | http.RouteConflict.InvalidPattern { .. }
+            | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+            std.sys.Stdio.eprintln("hemogoblin serve: HTTP route conflict")
+            1u8
+        }
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("hemogoblin serve: MCP error: $message")
+            1u8
+        }
+        mcp.http.Error { message, .. } => {
+            std.sys.Stdio.eprintln("hemogoblin serve: MCP HTTP error: $message")
+            1u8
+        }
+    }
+    eng.request_stop()
+    if move watch_thread is .Some(wt) {
+        std.sys.Thread.join(move wt)
+    }
+    eng.shutdown_stdio_all()
+    rc
+}
+
+priv fn cmd_stdio(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.sys.Stdio, http.Client } {
+    let cfg_path = flag_value(args, "--config") ?? DEFAULT_CONFIG_PATH
+    let (cfg, path_opt) = load_or_default_config(cfg_path)
+    let eng_res = try GatewayEngine.new(move cfg, path_opt)
+    let .Ok(eng) = move eng_res else {
+        std.sys.Stdio.eprintln("hemogoblin stdio: failed to initialize engine")
+        return 1u8
+    }
+    defer eng.release()
+    eng.connect_all()
+    let rc = serve_gateway_stdio(eng)
+    eng.request_stop()
+    eng.shutdown_stdio_all()
+    rc
+}
+
+priv fn cmd_ui(args: [str]) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys } {
+    let cfg_path = flag_value(args, "--config") ?? DEFAULT_CONFIG_PATH
+    let (cfg, path_opt) = load_or_default_config(cfg_path)
+    apply_overrides(mut cfg, args)
+    let eng_res = try GatewayEngine.new(move cfg, path_opt.clone())
+    let .Ok(eng) = move eng_res else {
+        std.sys.Stdio.eprintln("hemogoblin ui: failed to initialize engine")
+        return 1u8
+    }
+    defer eng.release()
+    eng.connect_all()
+    let rc = run_desktop_ui(eng, path_opt)
+    eng.request_stop()
+    eng.shutdown_stdio_all()
+    rc
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        std.os.Libc,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        ui.WindowHost,
+    } {
+        let args = std.os.args()
+        if has_flag(args.view_of(), "--help") || has_flag(args.view_of(), "-h") {
+            let _ = try std.sys.Stdio.write_out(help_text())
+            return 0u8
+        }
+        if has_flag(args.view_of(), "--version") || has_flag(args.view_of(), "-v") {
+            let _ = try std.sys.Stdio.write_out("hemogoblin $VERSION\n")
+            return 0u8
+        }
+        let sub = if args.len() > 0 && !args[0].starts_with("-") {
+            args[0].clone()
+        } else {
+            "ui"
+        }
+        match sub {
+            "ui" => cmd_ui(args.view_of())
+            "serve" => cmd_serve(args.view_of())
+            "stdio" => cmd_stdio(args.view_of())
+            "import" => cmd_import(args.view_of())
+            "inspect" => cmd_inspect(args.view_of())
+            "init" => cmd_init(args.view_of())
+            other => {
+                std.sys.Stdio.eprintln("hemogoblin: unknown command '$other' (run with --help)")
+                2u8
+            }
+        }
+    }
+}

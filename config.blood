@@ -1,0 +1,1050 @@
+namespace hemogoblin
+
+/// Error returned when parsing, validating, loading, or saving Hemogoblin configuration.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str
+}
+
+/// Visual theme preference for the native Hex-inspired desktop UI.
+@derive(Copy, Eq, Show)
+pub enum ThemeMode {
+    Dark
+    Light
+}
+
+/// Gateway-wide listener, routing, telemetry, and UI settings.
+pub struct GatewaySettings {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 7420u16
+    pub endpoint: str = "/mcp"
+    pub separator: str = "__"
+    pub max_message_bytes: u64 = 16_777_216u64
+    pub traffic_capacity: u64 = 500u64
+    pub theme: ThemeMode = .Dark
+    pub hot_reload: bool = true
+    pub startup_timeout_ms: u64 = 15_000u64
+    pub call_timeout_ms: u64 = 30_000u64
+}
+
+/// Upstream MCP server transport configuration.
+pub enum TransportConfig {
+    Stdio {
+        pub command: str
+        pub args: Vec<str> = []
+        pub cwd: Option<str> = .None
+        pub env: Map<str, str> = Map.new()
+    }
+    Http {
+        pub url: str
+        pub headers: Map<str, str> = Map.new()
+        pub bearer_env: Option<str> = .None
+    }
+}
+
+/// Per-server allow/deny filters and live per-tool overrides.
+@derive(Eq)
+pub struct FilterConfig {
+    pub allow_tools: Vec<str> = []
+    pub deny_tools: Vec<str> = []
+    pub allow_resources: Vec<str> = []
+    pub deny_resources: Vec<str> = []
+    pub allow_prompts: Vec<str> = []
+    pub deny_prompts: Vec<str> = []
+    pub disabled_tools: Vec<str> = []
+}
+
+/// One configured upstream MCP server.
+pub struct ServerConfig {
+    pub id: str
+    pub name: str
+    pub enabled: bool = true
+    pub transport: TransportConfig
+    /// Prefix override for exposed tool/prompt names. `.None` defaults to `id`; `.Some("")` disables prefixing.
+    pub prefix: Option<str> = .None
+    pub filters: FilterConfig = FilterConfig {}
+    pub auto_restart: bool = true
+    pub lazy_start: bool = false
+}
+
+/// Complete gateway configuration loaded from TOML or JSON.
+pub struct GatewayConfig {
+    pub gateway: GatewaySettings = GatewaySettings {}
+    pub servers: Vec<ServerConfig> = []
+}
+
+/// Structural diff between an active configuration and a reloaded configuration.
+@derive(Eq, Show)
+pub struct ConfigDiff {
+    pub bind_changed: bool = false
+    pub gateway_changed: bool = false
+    pub added: Vec<str> = []
+    pub removed: Vec<str> = []
+    pub transport_changed: Vec<str> = []
+    pub metadata_changed: Vec<str> = []
+    pub unchanged: Vec<str> = []
+}
+
+/// Returns a default `GatewayConfig`.
+pub fn GatewayConfig.default() -> GatewayConfig {
+    GatewayConfig {}
+}
+
+/// Returns the effective namespace prefix for a server (`""` when explicitly unprefixed).
+pub fn ServerConfig.effective_prefix(s: ServerConfig) -> str {
+    match s.prefix {
+        .Some(p) => p.clone()
+        .None => s.id.clone()
+    }
+}
+
+/// Clones a `Map<str, str>`.
+pub fn clone_str_map(m: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for (k, v) in m.entries() {
+        out.insert(k.clone(), v.clone())
+    }
+    out
+}
+
+/// Returns true if two `Map<str, str>` values contain the exact same entries.
+pub fn str_map_eq(a: Map<str, str>, b: Map<str, str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for (k, v) in a.entries() {
+        match b.get_view(k) {
+            .Some(bv) => if bv != v { return false }
+            .None => return false
+        }
+    }
+    true
+}
+
+/// Returns sorted keys of a `Map<str, str>` for deterministic encoding.
+pub fn sorted_map_keys(m: Map<str, str>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in m.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    keys
+}
+
+/// Clones a `TransportConfig`.
+pub fn TransportConfig.clone_val(t: TransportConfig) -> TransportConfig {
+    match t {
+        .Stdio { command, args, cwd, env } => {
+            .Stdio {
+                command: command.clone()
+                args: args.clone()
+                cwd: cwd.clone()
+                env: clone_str_map(env)
+            }
+        }
+        .Http { url, headers, bearer_env } => {
+            .Http {
+                url: url.clone()
+                headers: clone_str_map(headers)
+                bearer_env: bearer_env.clone()
+            }
+        }
+    }
+}
+
+/// Compares two `TransportConfig` values structurally.
+pub fn transport_eq(a: TransportConfig, b: TransportConfig) -> bool {
+    match (a, b) {
+        (.Stdio { command: ac, args: aa, cwd: aw, env: ae },
+         .Stdio { command: bc, args: ba, cwd: bw, env: be }) => {
+            ac == bc && aa == ba && aw == bw && str_map_eq(ae, be)
+        }
+        (.Http { url: au, headers: ah, bearer_env: ab },
+         .Http { url: bu, headers: bh, bearer_env: bb }) => {
+            au == bu && str_map_eq(ah, bh) && ab == bb
+        }
+        _ => false
+    }
+}
+
+/// Clones a `ServerConfig`.
+pub fn ServerConfig.clone_val(s: ServerConfig) -> ServerConfig {
+    ServerConfig {
+        id: s.id.clone()
+        name: s.name.clone()
+        enabled: s.enabled
+        transport: s.transport.clone_val()
+        prefix: s.prefix.clone()
+        filters: s.filters.clone()
+        auto_restart: s.auto_restart
+        lazy_start: s.lazy_start
+    }
+}
+
+/// Clones a `GatewayConfig`.
+pub fn GatewayConfig.clone_val(cfg: GatewayConfig) -> GatewayConfig {
+    let servers: Vec<ServerConfig> = []
+    for s in cfg.servers {
+        servers.push(s.clone_val())
+    }
+    GatewayConfig {
+        gateway: GatewaySettings {
+            host: cfg.gateway.host.clone()
+            port: cfg.gateway.port
+            endpoint: cfg.gateway.endpoint.clone()
+            separator: cfg.gateway.separator.clone()
+            max_message_bytes: cfg.gateway.max_message_bytes
+            traffic_capacity: cfg.gateway.traffic_capacity
+            theme: cfg.gateway.theme
+            hot_reload: cfg.gateway.hot_reload
+            startup_timeout_ms: cfg.gateway.startup_timeout_ms
+            call_timeout_ms: cfg.gateway.call_timeout_ms
+        }
+        servers
+    }
+}
+
+priv fn cfg_err(message: str) -> ConfigError {
+    ConfigError { message: message.clone() }
+}
+
+/// Validates a `GatewayConfig`, failing with `ConfigError` on invalid values.
+pub fn validate_config(cfg: GatewayConfig) fails { ConfigError } {
+    if cfg.gateway.host.trim().is_empty() {
+        fail cfg_err("gateway.host must not be empty")
+    }
+    if cfg.gateway.port == 0u16 {
+        fail cfg_err("gateway.port must be between 1 and 65535")
+    }
+    if cfg.gateway.endpoint.is_empty() || !cfg.gateway.endpoint.starts_with("/") {
+        fail cfg_err("gateway.endpoint must start with '/'")
+    }
+    if cfg.gateway.max_message_bytes == 0u64 {
+        fail cfg_err("gateway.max_message_bytes must be greater than 0")
+    }
+    if cfg.gateway.traffic_capacity == 0u64 {
+        fail cfg_err("gateway.traffic_capacity must be greater than 0")
+    }
+    let seen: Map<str, bool> = Map.new()
+    for s in cfg.servers {
+        let id = s.id.trim()
+        if id.is_empty() {
+            fail cfg_err("server.id must not be empty")
+        }
+        if seen.contains(id) {
+            fail cfg_err("duplicate server id: '$id'")
+        }
+        seen.insert(id.clone(), true)
+        match s.transport {
+            .Stdio { command, .. } => {
+                if command.trim().is_empty() {
+                    fail cfg_err("server '$id': stdio command must not be empty")
+                }
+            }
+            .Http { url, .. } => {
+                let u = url.trim()
+                if u.is_empty() || (!u.starts_with("http://") && !u.starts_with("https://")) {
+                    fail cfg_err("server '$id': http url must start with http:// or https://")
+                }
+            }
+        }
+    }
+}
+
+/// Computes which servers need starting, stopping, reconnecting, or metadata-only catalog updates.
+pub fn diff_configs(old: GatewayConfig, new: GatewayConfig) -> ConfigDiff {
+    let bind_changed = old.gateway.host != new.gateway.host
+        || old.gateway.port != new.gateway.port
+        || old.gateway.endpoint != new.gateway.endpoint
+    let gateway_changed = bind_changed
+        || old.gateway.separator != new.gateway.separator
+        || old.gateway.max_message_bytes != new.gateway.max_message_bytes
+        || old.gateway.traffic_capacity != new.gateway.traffic_capacity
+        || old.gateway.theme != new.gateway.theme
+        || old.gateway.hot_reload != new.gateway.hot_reload
+        || old.gateway.startup_timeout_ms != new.gateway.startup_timeout_ms
+        || old.gateway.call_timeout_ms != new.gateway.call_timeout_ms
+
+    let old_idx: Map<str, u64> = Map.new()
+    for i in 0..old.servers.len() {
+        old_idx.insert(old.servers[i].id.clone(), i)
+    }
+    let new_idx: Map<str, u64> = Map.new()
+    for i in 0..new.servers.len() {
+        new_idx.insert(new.servers[i].id.clone(), i)
+    }
+
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    let transport_changed: Vec<str> = []
+    let metadata_changed: Vec<str> = []
+    let unchanged: Vec<str> = []
+
+    for os in old.servers {
+        if !new_idx.contains(os.id) {
+            removed.push(os.id.clone())
+        }
+    }
+
+    for ns in new.servers {
+        match old_idx.lookup(ns.id) {
+            .None => added.push(ns.id.clone())
+            .Some(oi) => {
+                let os = old.servers[oi]
+                let t_changed = !transport_eq(os.transport, ns.transport)
+                    || os.enabled != ns.enabled
+                    || os.auto_restart != ns.auto_restart
+                    || os.lazy_start != ns.lazy_start
+                let m_changed = os.name != ns.name
+                    || os.prefix != ns.prefix
+                    || os.filters != ns.filters
+                if t_changed {
+                    transport_changed.push(ns.id.clone())
+                } else if m_changed {
+                    metadata_changed.push(ns.id.clone())
+                } else {
+                    unchanged.push(ns.id.clone())
+                }
+            }
+        }
+    }
+
+    ConfigDiff {
+        bind_changed
+        gateway_changed
+        added
+        removed
+        transport_changed
+        metadata_changed
+        unchanged
+    }
+}
+
+/// Returns true if header name represents a secret whose value must be masked in UI/logs.
+pub fn is_secret_header_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower == "authorization"
+        || lower == "proxy-authorization"
+        || lower == "cookie"
+        || lower == "set-cookie"
+        || lower.contains("key")
+        || lower.contains("token")
+        || lower.contains("secret")
+}
+
+/// Masks secret header values while keeping non-sensitive header values readable.
+pub fn redact_headers(headers: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for (k, v) in headers.entries() {
+        let masked = if is_secret_header_name(k) {
+            "••••••••"
+        } else {
+            v.clone()
+        }
+        out.insert(k.clone(), masked)
+    }
+    out
+}
+
+/// Snapshots all current process environment variables into an owned `Map<str, str>`.
+pub fn snapshot_env() -> Map<str, str> needs { std.sys.Env } {
+    let out: Map<str, str> = Map.new()
+    for (k, v) in std.sys.Env.vars() {
+        out.insert(k.clone(), v.clone())
+    }
+    out
+}
+
+/// Expands `${VAR}` placeholders in `value` using an explicit env snapshot map. Unset variables remain literal.
+pub fn expand_env_vars_with(value: str, env_map: Map<str, str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    let n = value.len()
+    while i < n {
+        if i + 1 < n && value.byte(i) == '$' && value.byte(i + 1) == '{' {
+            let start = i + 2
+            match try value.find_from("}", start) {
+                .Ok(close) => {
+                    let var_name = value[start..close].clone()
+                    match env_map.get_view(var_name) {
+                        .Some(resolved) => out.push(resolved)
+                        .None => {
+                            out.push(r"${")
+                            out.push(var_name)
+                            out.push("}")
+                        }
+                    }
+                    i = close + 1
+                }
+                .Err(_) => {
+                    out.push(value[i..n])
+                    i = n
+                }
+            }
+        } else {
+            let next_start = match try value.find_from(r"${", i) {
+                .Ok(pos) => pos
+                .Err(_) => n
+            }
+            if next_start == i {
+                out.push(value[i..i + 1])
+                i = i + 1
+            } else {
+                out.push(value[i..next_start])
+                i = next_start
+            }
+        }
+    }
+    out
+}
+
+/// Expands `${VAR}` placeholders in `value` using `std.sys.Env`. Unset variables remain literal.
+pub fn expand_env_vars(value: str) -> str needs { std.sys.Env } {
+    let env_map = snapshot_env()
+    expand_env_vars_with(value, env_map)
+}
+
+/// Expands `${VAR}` inside every value of a `Map<str, str>`.
+pub fn expand_env_map(m: Map<str, str>) -> Map<str, str> needs { std.sys.Env } {
+    let env_map = snapshot_env()
+    let out: Map<str, str> = Map.new()
+    for (k, v) in m.entries() {
+        out.insert(k.clone(), expand_env_vars_with(v, env_map))
+    }
+    out
+}
+
+priv fn theme_to_str(t: ThemeMode) -> str {
+    match t {
+        .Dark => "dark"
+        .Light => "light"
+    }
+}
+
+priv fn parse_theme(s: str) -> ThemeMode {
+    let lower = std.text.ascii_lower_str(s.trim())
+    if lower == "light" { .Light } else { .Dark }
+}
+
+priv fn toml_str_array(v: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_array(key) is .Some(items) {
+        for item in items {
+            if item is .Str { v: s } {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn toml_str_map(v: toml.Value, key: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if v.get_table(key) is .Some(.Table { entries }) {
+        for ent in entries {
+            if ent.value is .Str { v: s } {
+                out.insert(ent.key.clone(), s.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_toml_filters(v: toml.Value) -> FilterConfig {
+    let fc = FilterConfig {}
+    if v.get_table("filters") is .Some(ft) {
+        fc.allow_tools = toml_str_array(ft, "allow_tools")
+        fc.deny_tools = toml_str_array(ft, "deny_tools")
+        fc.allow_resources = toml_str_array(ft, "allow_resources")
+        fc.deny_resources = toml_str_array(ft, "deny_resources")
+        fc.allow_prompts = toml_str_array(ft, "allow_prompts")
+        fc.deny_prompts = toml_str_array(ft, "deny_prompts")
+        fc.disabled_tools = toml_str_array(ft, "disabled_tools")
+    }
+    fc
+}
+
+priv fn parse_toml_server(id: str, tbl: toml.Value) -> ServerConfig fails { ConfigError } {
+    let name = tbl.get_str("name") ?? id.clone()
+    let enabled = tbl.get_bool("enabled") ?? true
+    let auto_restart = tbl.get_bool("auto_restart") ?? true
+    let lazy_start = tbl.get_bool("lazy_start") ?? false
+    let prefix: Option<str> = match tbl.get_str("prefix") {
+        .Some(p) => .Some(p)
+        .None => .None
+    }
+    let filters = parse_toml_filters(tbl)
+
+    let raw_type = std.text.ascii_lower_str(tbl.get_str("transport") ?? (tbl.get_str("type") ?? ""))
+    let has_url = tbl.get_str("url").is_some()
+    let is_http = raw_type == "http" || raw_type == "sse" || raw_type == "remote" || (raw_type.is_empty() && has_url)
+
+    let transport: TransportConfig = if is_http {
+        let url = tbl.get_str("url") ?? ""
+        let headers = toml_str_map(tbl, "headers")
+        let bearer_env = tbl.get_str("bearer_env")
+        .Http { url, headers, bearer_env }
+    } else {
+        let command = tbl.get_str("command") ?? ""
+        let args = toml_str_array(tbl, "args")
+        let cwd = tbl.get_str("cwd")
+        let env = toml_str_map(tbl, "env")
+        .Stdio { command, args, cwd, env }
+    }
+
+    ServerConfig {
+        id: id.clone()
+        name
+        enabled
+        transport
+        prefix
+        filters
+        auto_restart
+        lazy_start
+    }
+}
+
+/// Parses a `GatewayConfig` from TOML text.
+pub fn parse_toml(text: str) -> GatewayConfig fails { ConfigError } {
+    let doc = try { toml.parse(text)? } catch {
+        e => fail cfg_err("invalid TOML: $e")
+    }
+    let cfg = GatewayConfig {}
+
+    if doc.get_table("gateway") is .Some(gt) {
+        if gt.get_str("host") is .Some(h) { cfg.gateway.host = h }
+        if gt.get_int("port") is .Some(p) {
+            if p <= 0 || p > 65535 {
+                fail cfg_err("gateway.port out of range: $p")
+            }
+            cfg.gateway.port = p.to_u64().to_u16()
+        }
+        if gt.get_str("endpoint") is .Some(ep) { cfg.gateway.endpoint = ep }
+        if gt.get_str("separator") is .Some(sep) { cfg.gateway.separator = sep }
+        if gt.get_int("max_message_bytes") is .Some(mb) && mb > 0 {
+            cfg.gateway.max_message_bytes = mb.to_u64()
+        }
+        if gt.get_int("traffic_capacity") is .Some(tc) && tc > 0 {
+            cfg.gateway.traffic_capacity = tc.to_u64()
+        }
+        if gt.get_str("theme") is .Some(th) { cfg.gateway.theme = parse_theme(th) }
+        if gt.get_bool("hot_reload") is .Some(hr) { cfg.gateway.hot_reload = hr }
+        if gt.get_int("startup_timeout_ms") is .Some(st) && st > 0 {
+            cfg.gateway.startup_timeout_ms = st.to_u64()
+        }
+        if gt.get_int("call_timeout_ms") is .Some(ct) && ct > 0 {
+            cfg.gateway.call_timeout_ms = ct.to_u64()
+        }
+    }
+
+    if doc.get_table("servers") is .Some(.Table { entries }) {
+        for ent in entries {
+            if ent.value is .Table { .. } {
+                let s = parse_toml_server(ent.key, ent.value)?
+                cfg.servers.push(move s)
+            }
+        }
+    }
+
+    validate_config(cfg)?
+    cfg
+}
+
+priv fn escape_toml_str(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push("\\\\")
+        } else if b == '"' {
+            out.push("\\\"")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else {
+            let next = s.floor_char_boundary(i + 1)
+            let end = if next > i { next } else { i + 1 }
+            // Advance across the full UTF-8 scalar.
+            let step: u64 = if b < 0x80u8 { 1 } else if b < 0xE0u8 { 2 } else if b < 0xF0u8 { 3 } else { 4 }
+            let hi = if i + step <= s.len() { i + step } else { s.len() }
+            let _ = end
+            out.push(s[i..hi])
+            i = hi
+            continue
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn push_toml_key(mut out: str, key: str) {
+    let bare = !key.is_empty()
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { bare = false }
+    }
+    if bare {
+        out.push(key)
+    } else {
+        out.push("\"")
+        out.push(escape_toml_str(key))
+        out.push("\"")
+    }
+}
+
+priv fn push_toml_str_array(mut out: str, key: str, items: [str]) {
+    out.push(key)
+    out.push(" = [")
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        out.push("\"")
+        out.push(escape_toml_str(items[i]))
+        out.push("\"")
+    }
+    out.push("]\n")
+}
+
+priv fn push_toml_kv_table(mut out: str, section_header: str, m: Map<str, str>) {
+    if m.len() == 0 {
+        return
+    }
+    out.push("\n[")
+    out.push(section_header)
+    out.push("]\n")
+    let keys = sorted_map_keys(m)
+    for k in keys {
+        if m.get_view(k) is .Some(v) {
+            push_toml_key(mut out, k)
+            out.push(" = \"")
+            out.push(escape_toml_str(v))
+            out.push("\"\n")
+        }
+    }
+}
+
+priv fn has_any_filter(f: FilterConfig) -> bool {
+    !f.allow_tools.is_empty()
+        || !f.deny_tools.is_empty()
+        || !f.allow_resources.is_empty()
+        || !f.deny_resources.is_empty()
+        || !f.allow_prompts.is_empty()
+        || !f.deny_prompts.is_empty()
+        || !f.disabled_tools.is_empty()
+}
+
+/// Encodes a `GatewayConfig` as readable, deterministic TOML without expanding `${VAR}` placeholders.
+pub fn encode_toml(cfg: GatewayConfig) -> str {
+    let out = ""
+    out.push("# Hemogoblin MCP Gateway configuration\n")
+    out.push("[gateway]\n")
+    out.push("host = \"${escape_toml_str(cfg.gateway.host)}\"\n")
+    out.push("port = ${cfg.gateway.port}\n")
+    out.push("endpoint = \"${escape_toml_str(cfg.gateway.endpoint)}\"\n")
+    out.push("separator = \"${escape_toml_str(cfg.gateway.separator)}\"\n")
+    out.push("max_message_bytes = ${cfg.gateway.max_message_bytes}\n")
+    out.push("traffic_capacity = ${cfg.gateway.traffic_capacity}\n")
+    out.push("theme = \"${theme_to_str(cfg.gateway.theme)}\"\n")
+    out.push("hot_reload = ${cfg.gateway.hot_reload}\n")
+    out.push("startup_timeout_ms = ${cfg.gateway.startup_timeout_ms}\n")
+    out.push("call_timeout_ms = ${cfg.gateway.call_timeout_ms}\n")
+
+    for s in cfg.servers {
+        let key_buf = ""
+        push_toml_key(mut key_buf, s.id)
+        out.push("\n[servers.$key_buf]\n")
+        out.push("name = \"${escape_toml_str(s.name)}\"\n")
+        out.push("enabled = ${s.enabled}\n")
+        out.push("auto_restart = ${s.auto_restart}\n")
+        out.push("lazy_start = ${s.lazy_start}\n")
+        if s.prefix is .Some(p) {
+            out.push("prefix = \"${escape_toml_str(p)}\"\n")
+        }
+        match s.transport {
+            .Stdio { command, args, cwd, env } => {
+                out.push("transport = \"stdio\"\n")
+                out.push("command = \"${escape_toml_str(command)}\"\n")
+                if !args.is_empty() {
+                    push_toml_str_array(mut out, "args", args.view_of())
+                }
+                if cwd is .Some(d) {
+                    out.push("cwd = \"${escape_toml_str(d)}\"\n")
+                }
+                push_toml_kv_table(mut out, "servers.$key_buf.env", env)
+            }
+            .Http { url, headers, bearer_env } => {
+                out.push("transport = \"http\"\n")
+                out.push("url = \"${escape_toml_str(url)}\"\n")
+                if bearer_env is .Some(be) {
+                    out.push("bearer_env = \"${escape_toml_str(be)}\"\n")
+                }
+                push_toml_kv_table(mut out, "servers.$key_buf.headers", headers)
+            }
+        }
+        if has_any_filter(s.filters) {
+            out.push("\n[servers.$key_buf.filters]\n")
+            if !s.filters.allow_tools.is_empty() {
+                push_toml_str_array(mut out, "allow_tools", s.filters.allow_tools.view_of())
+            }
+            if !s.filters.deny_tools.is_empty() {
+                push_toml_str_array(mut out, "deny_tools", s.filters.deny_tools.view_of())
+            }
+            if !s.filters.allow_resources.is_empty() {
+                push_toml_str_array(mut out, "allow_resources", s.filters.allow_resources.view_of())
+            }
+            if !s.filters.deny_resources.is_empty() {
+                push_toml_str_array(mut out, "deny_resources", s.filters.deny_resources.view_of())
+            }
+            if !s.filters.allow_prompts.is_empty() {
+                push_toml_str_array(mut out, "allow_prompts", s.filters.allow_prompts.view_of())
+            }
+            if !s.filters.deny_prompts.is_empty() {
+                push_toml_str_array(mut out, "deny_prompts", s.filters.deny_prompts.view_of())
+            }
+            if !s.filters.disabled_tools.is_empty() {
+                push_toml_str_array(mut out, "disabled_tools", s.filters.disabled_tools.view_of())
+            }
+        }
+    }
+    out
+}
+
+priv fn json_str_array(node: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if node.get(key) is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(elem) {
+            if elem.as_str() is .Some(s) {
+                out.push(s)
+            }
+        }
+    }
+    out
+}
+
+priv fn json_str_map(node: std.json.DocNode, key: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if node.get(key) is .Some(obj) && obj.is_object() {
+        let it = obj.fields()
+        while it.next(obj) is .Some(f) {
+            if f.value.as_str() is .Some(s) {
+                out.insert(f.key_str(), s)
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_json_filters(node: std.json.DocNode) -> FilterConfig {
+    let fc = FilterConfig {}
+    if node.get("filters") is .Some(fn_) && fn_.is_object() {
+        fc.allow_tools = json_str_array(fn_, "allow_tools")
+        fc.deny_tools = json_str_array(fn_, "deny_tools")
+        fc.allow_resources = json_str_array(fn_, "allow_resources")
+        fc.deny_resources = json_str_array(fn_, "deny_resources")
+        fc.allow_prompts = json_str_array(fn_, "allow_prompts")
+        fc.deny_prompts = json_str_array(fn_, "deny_prompts")
+        fc.disabled_tools = json_str_array(fn_, "disabled_tools")
+    }
+    fc
+}
+
+priv fn parse_json_server(id: str, obj: std.json.DocNode) -> ServerConfig {
+    let name = if obj.get("name") is .Some(n) { n.as_str() ?? id.clone() } else { id.clone() }
+    let enabled = if obj.get("enabled") is .Some(e) { e.as_bool() ?? true } else { true }
+    let auto_restart = if obj.get("auto_restart") is .Some(ar) { ar.as_bool() ?? true } else { true }
+    let lazy_start = if obj.get("lazy_start") is .Some(ls) { ls.as_bool() ?? false } else { false }
+    let prefix: Option<str> = match obj.get("prefix") {
+        .Some(p) => p.as_str()
+        .None => Option.None
+    }
+    let filters = parse_json_filters(obj)
+
+    let raw_type = if obj.get("transport") is .Some(t) {
+        std.text.ascii_lower_str(t.as_str() ?? "")
+    } else if obj.get("type") is .Some(t) {
+        std.text.ascii_lower_str(t.as_str() ?? "")
+    } else {
+        ""
+    }
+    let has_url = obj.get("url").is_some()
+    let is_http = raw_type == "http" || raw_type == "sse" || raw_type == "remote" || (raw_type.is_empty() && has_url)
+
+    let transport: TransportConfig = if is_http {
+        let url = if obj.get("url") is .Some(u) { u.as_str() ?? "" } else { "" }
+        let headers = json_str_map(obj, "headers")
+        let bearer_env: Option<str> = match obj.get("bearer_env") {
+            .Some(be) => be.as_str()
+            .None => Option.None
+        }
+        .Http { url, headers, bearer_env }
+    } else {
+        let command = if obj.get("command") is .Some(c) { c.as_str() ?? "" } else { "" }
+        let args = json_str_array(obj, "args")
+        let cwd: Option<str> = match obj.get("cwd") {
+            .Some(d) => d.as_str()
+            .None => Option.None
+        }
+        let env = json_str_map(obj, "env")
+        .Stdio { command, args, cwd, env }
+    }
+
+    ServerConfig {
+        id: id.clone()
+        name
+        enabled
+        transport
+        prefix
+        filters
+        auto_restart
+        lazy_start
+    }
+}
+
+/// Parses a `GatewayConfig` from JSON text.
+pub fn parse_json(text: str) -> GatewayConfig fails { ConfigError } {
+    let doc = try { std.json.Doc.parse(text)? } catch {
+        e => fail cfg_err("invalid JSON: $e")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail cfg_err("config root must be a JSON object")
+    }
+    let cfg = GatewayConfig {}
+    if root.get("gateway") is .Some(gt) && gt.is_object() {
+        if gt.get("host") is .Some(h) {
+            if h.as_str() is .Some(hs) { cfg.gateway.host = hs }
+        }
+        if gt.get("port") is .Some(p) {
+            if p.as_i64() is .Some(pi) {
+                if pi <= 0 || pi > 65535 {
+                    fail cfg_err("gateway.port out of range: $pi")
+                }
+                cfg.gateway.port = pi.to_u64().to_u16()
+            }
+        }
+        if gt.get("endpoint") is .Some(ep) {
+            if ep.as_str() is .Some(es) { cfg.gateway.endpoint = es }
+        }
+        if gt.get("separator") is .Some(sp) {
+            if sp.as_str() is .Some(ss) { cfg.gateway.separator = ss }
+        }
+        if gt.get("max_message_bytes") is .Some(mb) {
+            if mb.as_u64() is .Some(m) && m > 0 { cfg.gateway.max_message_bytes = m }
+        }
+        if gt.get("traffic_capacity") is .Some(tc) {
+            if tc.as_u64() is .Some(c) && c > 0 { cfg.gateway.traffic_capacity = c }
+        }
+        if gt.get("theme") is .Some(th) {
+            if th.as_str() is .Some(ts) { cfg.gateway.theme = parse_theme(ts) }
+        }
+        if gt.get("hot_reload") is .Some(hr) {
+            if hr.as_bool() is .Some(hb) { cfg.gateway.hot_reload = hb }
+        }
+        if gt.get("startup_timeout_ms") is .Some(st) {
+            if st.as_u64() is .Some(s) && s > 0 { cfg.gateway.startup_timeout_ms = s }
+        }
+        if gt.get("call_timeout_ms") is .Some(ct) {
+            if ct.as_u64() is .Some(c) && c > 0 { cfg.gateway.call_timeout_ms = c }
+        }
+    }
+    if root.get("servers") is .Some(sv) && sv.is_object() {
+        let it = sv.fields()
+        while it.next(sv) is .Some(f) {
+            if f.value.is_object() {
+                cfg.servers.push(parse_json_server(f.key_str(), f.value))
+            }
+        }
+    }
+    validate_config(cfg)?
+    cfg
+}
+
+/// Appends a JSON-escaped string literal (including quotes) to `buf`.
+pub fn push_json_str(mut buf: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut buf, s)
+}
+
+priv fn push_json_str_vec(mut buf: std.bytes.Bytes, items: [str]) {
+    buf.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { buf.push_byte(',') }
+        std.json.push_str(mut buf, items[i])
+    }
+    buf.push_byte(']')
+}
+
+priv fn push_json_str_map(mut buf: std.bytes.Bytes, m: Map<str, str>) {
+    buf.push_byte('{')
+    let keys = sorted_map_keys(m)
+    for i in 0..keys.len() {
+        if i > 0 { buf.push_byte(',') }
+        std.json.push_str(mut buf, keys[i])
+        buf.push_byte(':')
+        if m.get_view(keys[i]) is .Some(v) {
+            std.json.push_str(mut buf, v)
+        } else {
+            buf.push_str("\"\"")
+        }
+    }
+    buf.push_byte('}')
+}
+
+/// Encodes a `GatewayConfig` as pretty-printed JSON.
+pub fn encode_json(cfg: GatewayConfig) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"gateway\":{")
+    buf.push_str("\"host\":")
+    std.json.push_str(mut buf, cfg.gateway.host)
+    buf.push_str(",\"port\":")
+    buf.push_u64(cfg.gateway.port.to_u64())
+    buf.push_str(",\"endpoint\":")
+    std.json.push_str(mut buf, cfg.gateway.endpoint)
+    buf.push_str(",\"separator\":")
+    std.json.push_str(mut buf, cfg.gateway.separator)
+    buf.push_str(",\"max_message_bytes\":")
+    buf.push_u64(cfg.gateway.max_message_bytes)
+    buf.push_str(",\"traffic_capacity\":")
+    buf.push_u64(cfg.gateway.traffic_capacity)
+    buf.push_str(",\"theme\":")
+    std.json.push_str(mut buf, theme_to_str(cfg.gateway.theme))
+    buf.push_str(",\"hot_reload\":")
+    buf.push_str(if cfg.gateway.hot_reload { "true" } else { "false" })
+    buf.push_str(",\"startup_timeout_ms\":")
+    buf.push_u64(cfg.gateway.startup_timeout_ms)
+    buf.push_str(",\"call_timeout_ms\":")
+    buf.push_u64(cfg.gateway.call_timeout_ms)
+    buf.push_str("},\"servers\":{")
+    for i in 0..cfg.servers.len() {
+        if i > 0 { buf.push_byte(',') }
+        let s = cfg.servers[i]
+        std.json.push_str(mut buf, s.id)
+        buf.push_str(":{\"name\":")
+        std.json.push_str(mut buf, s.name)
+        buf.push_str(",\"enabled\":")
+        buf.push_str(if s.enabled { "true" } else { "false" })
+        buf.push_str(",\"auto_restart\":")
+        buf.push_str(if s.auto_restart { "true" } else { "false" })
+        buf.push_str(",\"lazy_start\":")
+        buf.push_str(if s.lazy_start { "true" } else { "false" })
+        if s.prefix is .Some(p) {
+            buf.push_str(",\"prefix\":")
+            std.json.push_str(mut buf, p)
+        }
+        match s.transport {
+            .Stdio { command, args, cwd, env } => {
+                buf.push_str(",\"transport\":\"stdio\",\"command\":")
+                std.json.push_str(mut buf, command)
+                buf.push_str(",\"args\":")
+                push_json_str_vec(mut buf, args.view_of())
+                if cwd is .Some(d) {
+                    buf.push_str(",\"cwd\":")
+                    std.json.push_str(mut buf, d)
+                }
+                buf.push_str(",\"env\":")
+                push_json_str_map(mut buf, env)
+            }
+            .Http { url, headers, bearer_env } => {
+                buf.push_str(",\"transport\":\"http\",\"url\":")
+                std.json.push_str(mut buf, url)
+                if bearer_env is .Some(be) {
+                    buf.push_str(",\"bearer_env\":")
+                    std.json.push_str(mut buf, be)
+                }
+                buf.push_str(",\"headers\":")
+                push_json_str_map(mut buf, headers)
+            }
+        }
+        buf.push_str(",\"filters\":{\"allow_tools\":")
+        push_json_str_vec(mut buf, s.filters.allow_tools.view_of())
+        buf.push_str(",\"deny_tools\":")
+        push_json_str_vec(mut buf, s.filters.deny_tools.view_of())
+        buf.push_str(",\"allow_resources\":")
+        push_json_str_vec(mut buf, s.filters.allow_resources.view_of())
+        buf.push_str(",\"deny_resources\":")
+        push_json_str_vec(mut buf, s.filters.deny_resources.view_of())
+        buf.push_str(",\"allow_prompts\":")
+        push_json_str_vec(mut buf, s.filters.allow_prompts.view_of())
+        buf.push_str(",\"deny_prompts\":")
+        push_json_str_vec(mut buf, s.filters.deny_prompts.view_of())
+        buf.push_str(",\"disabled_tools\":")
+        push_json_str_vec(mut buf, s.filters.disabled_tools.view_of())
+        buf.push_str("}}")
+    }
+    buf.push_str("}}")
+    let raw = buf.to_str() ?? "{}"
+    std.json.format_pretty(raw) ?? raw
+}
+
+/// Loads a `GatewayConfig` from disk, auto-detecting TOML vs JSON by extension.
+pub fn load_config(path: str) -> GatewayConfig needs { std.sys.Fs } fails { ConfigError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail cfg_err("failed to read config '$path': $kind")
+        std.Malformed { .. } => fail cfg_err("config '$path' is not valid UTF-8")
+    }
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".json") {
+        parse_json(text)?
+    } else {
+        parse_toml(text)?
+    }
+}
+
+/// Atomically writes a `GatewayConfig` to disk in TOML or JSON format (based on file extension).
+pub fn save_config(path: str, cfg: GatewayConfig) needs { std.sys.Fs } fails { ConfigError } {
+    validate_config(cfg)?
+    let lower = std.text.ascii_lower_str(path)
+    let encoded = if lower.ends_with(".json") {
+        encode_json(cfg)
+    } else {
+        encode_toml(cfg)
+    }
+    let tmp = "$path.tmp"
+    try {
+        std.sys.write_text(tmp, encoded)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        e => fail cfg_err("failed to write config '$path': ${e.kind}")
+    }
+}
+
+/// Returns a commented starter `hemogoblin.toml` configuration.
+pub fn starter_toml() -> str {
+    r#"# Hemogoblin — Hungry for context. Not RAM.
+# Edit this file while Hemogoblin is running; changes hot-reload automatically.
+
+[gateway]
+host = "127.0.0.1"
+port = 7420
+endpoint = "/mcp"
+separator = "__"
+max_message_bytes = 16777216
+traffic_capacity = 500
+theme = "dark"
+hot_reload = true
+startup_timeout_ms = 15000
+call_timeout_ms = 30000
+
+# Example local stdio MCP server:
+# [servers.filesystem]
+# name = "Filesystem"
+# enabled = true
+# transport = "stdio"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# [servers.filesystem.filters]
+# deny_tools = ["write_*"]
+
+# Example remote Streamable HTTP MCP server:
+# [servers.context7]
+# name = "Context7"
+# enabled = true
+# transport = "http"
+# url = "https://mcp.context7.com/mcp"
+# bearer_env = "CONTEXT7_API_KEY"
+"#
+}

@@ -1,0 +1,11 @@
+# Blood build & cache artifacts
+target/
+.blood/
+*.tmp
+
+# Local runtime config
+hemogoblin.toml
+
+# OS metadata
+.DS_Store
+Thumbs.db

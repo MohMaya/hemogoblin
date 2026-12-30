@@ -1,0 +1,166 @@
+namespace hemogoblin
+
+/// Renders the ⌘K Quick-Find command palette overlay.
+pub fn draw_quick_find_modal(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
+    let base_bg = ui.Style.plain().with_bg(ui.Color.from_rgb(0x000000u32, 0.45))
+    let backdrop_st = v.style(ui.Style { overlay: true, blocks_input: true, ..base_bg })
+    let panel_st = v.style(
+        ui.Style.plain()
+            .with_bg(p.surface_card)
+            .with_border(1.0, p.border_base)
+            .with_radius(R_XL)
+            .with_corners(.Rounded)
+            .with_pad_all(16.0)
+    )
+    let title_st = v.style(ui.Style.plain().with_font(font_row_title()).with_color(p.text_base))
+    let meta_st = v.style(ui.Style.plain().with_font(font_meta()).with_color(p.text_muted))
+    let f_st = hemo_field_style(mut v, p)
+    let q_low = std.text.ascii_lower_str(s.quick_find_query.trim())
+
+    v.stack("qf_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("qf_modal", ui.Box { w: .Fixed(520.0), h: .Hug, gap: 10.0, style: panel_st }) { mut v =>
+            v.row("qf_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.text("qf_t", "Quick Find", title_st)
+                v.space()
+                ui.kit.button(mut v, "qf_close", "Esc", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, p.theme, .CloseOverlays)
+            }
+            v.field("qf_input", "Jump to pane, server, or tool…", s.quick_find_query, ui.FieldSpec { style: f_st, h: .Fixed(36.0) }) { move q =>
+                .SetQuickFindQuery { query: q }
+            }
+            hemo_divider_h(mut v, "qf_div", p)
+            let panes: [Pane; 6] = [.Overview, .Servers, .Tools, .Inspector, .Import, .Settings]
+            for i in 0..6u64 {
+                let pn = panes[i]
+                if !q_low.is_empty() && !std.text.ascii_lower_str(pn.label()).contains(q_low) {
+                    continue
+                }
+                let r_st = v.style(ui.Style.plain().with_radius(R_SM).with_corners(.Rounded).with_pad(ui.Insets.xy(10.0, 6.0)))
+                v.row("qfp_$i", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, style: r_st }) { mut v =>
+                    v.on_click(.SelectPane { pane: pn })
+                    v.text("l", pn.label(), title_st)
+                    v.space()
+                    v.text("k", "Pane", meta_st)
+                }
+            }
+            for i in 0..s.snapshot.config.servers.len() {
+                let srv = s.snapshot.config.servers[i]
+                if !q_low.is_empty() && !std.text.ascii_lower_str(srv.name).contains(q_low) && !std.text.ascii_lower_str(srv.id).contains(q_low) {
+                    continue
+                }
+                let r_st = v.style(ui.Style.plain().with_radius(R_SM).with_corners(.Rounded).with_pad(ui.Insets.xy(10.0, 6.0)))
+                v.row("qfs_$i", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, style: r_st }) { mut v =>
+                    v.on_click(.SelectServer { id: srv.id.clone() })
+                    v.text("l", srv.name, title_st)
+                    v.space()
+                    v.text("k", "Server", meta_st)
+                }
+            }
+        }
+    }
+}
+
+/// Renders the Add Server modal dialog.
+pub fn draw_add_server_modal(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
+    let base_bg = ui.Style.plain().with_bg(ui.Color.from_rgb(0x000000u32, 0.45))
+    let backdrop_st = v.style(ui.Style { overlay: true, blocks_input: true, ..base_bg })
+    let panel_st = v.style(
+        ui.Style.plain()
+            .with_bg(p.surface_card)
+            .with_border(1.0, p.border_base)
+            .with_radius(R_XL)
+            .with_corners(.Rounded)
+            .with_pad_all(20.0)
+    )
+    let title_st = v.style(ui.Style.plain().with_font(font_pane_title()).with_color(p.text_base))
+    let lbl_st = v.style(ui.Style.plain().with_font(font_meta_medium()).with_color(p.text_muted))
+    let err_st = v.style(ui.Style.plain().with_font(font_desc()).with_color(p.danger))
+    let f_st = hemo_field_style(mut v, p)
+
+    v.stack("add_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.col("add_modal", ui.Box { w: .Fixed(480.0), h: .Hug, gap: 12.0, style: panel_st }) { mut v =>
+            v.text("hdr", "Add MCP Server", title_st)
+            let kind_labels: [str; 2] = ["Local stdio", "Streamable HTTP"]
+            ui.kit.segments(mut v, "add_kind", kind_labels, if s.draft_kind == .Stdio { 0u64 } else { 1u64 }, 260.0, p.theme) { idx =>
+                .SetDraftKind { kind: if idx == 0u64 { .Stdio } else { .Http } }
+            }
+            v.col("f_id", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("l", "Server ID", lbl_st)
+                v.field("id_in", "e.g. filesystem", s.draft_id, ui.FieldSpec { style: f_st, h: .Fixed(34.0) }) { move t => .SetDraftId { text: t } }
+            }
+            v.col("f_name", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("l", "Display Name (optional)", lbl_st)
+                v.field("name_in", "e.g. Local Files", s.draft_name, ui.FieldSpec { style: f_st, h: .Fixed(34.0) }) { move t => .SetDraftName { text: t } }
+            }
+            v.col("f_tgt", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("l", if s.draft_kind == .Stdio { "Executable Command" } else { "Endpoint URL" }, lbl_st)
+                v.field(
+                    "tgt_in",
+                    if s.draft_kind == .Stdio { "e.g. npx" } else { "https://mcp.example.com/mcp" },
+                    s.draft_target,
+                    ui.FieldSpec { style: f_st, h: .Fixed(34.0) }
+                ) { move t => .SetDraftTarget { text: t } }
+            }
+            if s.draft_kind == .Stdio {
+                v.col("f_args", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.text("l", "Arguments (space-separated)", lbl_st)
+                    v.field("args_in", "-y @modelcontextprotocol/server-filesystem .", s.draft_args, ui.FieldSpec { style: f_st, h: .Fixed(34.0) }) { move t => .SetDraftArgs { text: t } }
+                }
+            }
+            v.col("f_pref", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("l", "Namespace Prefix (optional)", lbl_st)
+                v.field("pref_in", "Defaults to Server ID", s.draft_prefix, ui.FieldSpec { style: f_st, h: .Fixed(34.0) }) { move t => .SetDraftPrefix { text: t } }
+            }
+            if s.draft_error is .Some(err) {
+                v.text("add_err", err, err_st)
+            }
+            v.row("add_btns", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
+                ui.kit.button(mut v, "add_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, p.theme, .CloseOverlays)
+                ui.kit.button(mut v, "add_submit", "Add Server", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, p.theme, .SubmitAddServer)
+            }
+        }
+    }
+}
+
+/// Top-level draw function composing the sidebar, raised content panel, toast, and modals.
+pub fn draw_app(s: UiState, mut v: ui.View<UiMsg>) {
+    let p = hex_palette(s.theme)
+    let root_st = v.style(ui.Style.plain().with_bg(p.bg_deep))
+    let base_content = ui.Style.plain()
+        .with_bg(p.bg_base)
+        .with_border(1.0, p.border_muted)
+        .with_radius(R_LG)
+        .with_corners(.Rounded)
+    let content_st = v.style(ui.Style { clip_children: true, ..base_content })
+
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenQuickFind)
+        v.key(.Escape, ui.Mods {}, .CloseOverlays)
+
+        v.row("shell", ui.Box { w: .Fill, h: .Fill, gap: SHELL_MARGIN, pad: ui.Insets.all(SHELL_MARGIN) }) { mut v =>
+            draw_sidebar(mut v, s, p)
+            v.col("content", ui.Box { w: .Fill, h: .Fill, style: content_st }) { mut v =>
+                match s.pane {
+                    .Overview => draw_overview_pane(mut v, s, p)
+                    .Servers => draw_servers_pane(mut v, s, p)
+                    .Tools => draw_tools_pane(mut v, s, p)
+                    .Inspector => draw_inspector_pane(mut v, s, p)
+                    .Import => draw_import_pane(mut v, s, p)
+                    .Settings => draw_settings_pane(mut v, s, p)
+                }
+            }
+        }
+
+        if s.toast is .Some(t) {
+            let tone: ui.kit.FeedbackTone = if t.is_error { .Danger } else { .Ok }
+            v.col("toast_pos", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .End, pad: ui.Insets.all(20.0) }) { mut v =>
+                ui.kit.toast(mut v, "toast", tone, t.message, "Dismiss", p.theme, .Some(.DismissToast))
+            }
+        }
+
+        if s.quick_find_open {
+            draw_quick_find_modal(mut v, s, p)
+        } else if s.add_server_open {
+            draw_add_server_modal(mut v, s, p)
+        }
+    }
+}

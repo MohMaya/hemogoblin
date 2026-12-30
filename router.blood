@@ -1,0 +1,378 @@
+namespace hemogoblin
+
+/// Item category used for per-server allow/deny filtering.
+@derive(Copy, Eq, Show)
+pub enum ItemKind {
+    Tool
+    Resource
+    Prompt
+}
+
+/// Iterative O(N*M) glob matcher supporting `*` and `?` wildcards (no regex backtracking).
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+    let plen = pattern.len()
+    let tlen = text.len()
+
+    while ti < tlen {
+        if pi < plen && (pattern.byte(pi) == '?' || pattern.byte(pi) == text.byte(ti)) {
+            pi = pi + 1
+            ti = ti + 1
+        } else if pi < plen && pattern.byte(pi) == '*' {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi = pi + 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti = star_ti + 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < plen && pattern.byte(pi) == '*' {
+        pi = pi + 1
+    }
+    pi == plen
+}
+
+priv fn matches_any(patterns: [str], name: str) -> bool {
+    for pat in patterns {
+        if glob_match(pat, name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns whether `rules` allows exposing `name` of `kind`.
+/// Deny rules and `disabled_tools` always win over allow rules.
+pub fn filter_allows(rules: FilterConfig, kind: ItemKind, name: str) -> bool {
+    match kind {
+        .Tool => {
+            if matches_any(rules.disabled_tools.view_of(), name) {
+                return false
+            }
+            if matches_any(rules.deny_tools.view_of(), name) {
+                return false
+            }
+            if rules.allow_tools.is_empty() {
+                true
+            } else {
+                matches_any(rules.allow_tools.view_of(), name)
+            }
+        }
+        .Resource => {
+            if matches_any(rules.deny_resources.view_of(), name) {
+                return false
+            }
+            if rules.allow_resources.is_empty() {
+                true
+            } else {
+                matches_any(rules.allow_resources.view_of(), name)
+            }
+        }
+        .Prompt => {
+            if matches_any(rules.deny_prompts.view_of(), name) {
+                return false
+            }
+            if rules.allow_prompts.is_empty() {
+                true
+            } else {
+                matches_any(rules.allow_prompts.view_of(), name)
+            }
+        }
+    }
+}
+
+/// Discovered upstream MCP inventory for a single server.
+pub struct ServerInventory {
+    pub tools: Vec<mcp.Tool> = []
+    pub resources: Vec<mcp.Resource> = []
+    pub resource_templates: Vec<mcp.Resource.Template> = []
+    pub prompts: Vec<mcp.Prompt> = []
+}
+
+/// Creates an empty `ServerInventory`.
+pub fn ServerInventory.new() -> ServerInventory {
+    ServerInventory {}
+}
+
+/// Clones a `ServerInventory`.
+pub fn ServerInventory.clone_val(inv: ServerInventory) -> ServerInventory {
+    ServerInventory {
+        tools: inv.tools.clone()
+        resources: inv.resources.clone()
+        resource_templates: inv.resource_templates.clone()
+        prompts: inv.prompts.clone()
+    }
+}
+
+/// Routing entry for one upstream tool (including suppressed tools for UI & context accounting).
+pub struct ToolRoute {
+    pub public_name: str
+    pub server_id: str
+    pub upstream_name: str
+    pub description: str
+    pub enabled: bool
+    pub schema_bytes: u64
+    pub est_tokens: u64
+    pub input_schema_json: str
+}
+
+/// Routing entry for one upstream prompt.
+pub struct PromptRoute {
+    pub public_name: str
+    pub server_id: str
+    pub upstream_name: str
+    pub description: str
+}
+
+/// Routing entry for one upstream resource URI.
+pub struct ResourceRoute {
+    pub public_uri: str
+    pub server_id: str
+    pub upstream_uri: str
+    pub name: str
+}
+
+/// Context token accounting for one upstream server.
+@derive(Eq, Show)
+pub struct ServerContextStats {
+    pub server_id: str
+    pub active_tokens: u64 = 0u64
+    pub suppressed_tokens: u64 = 0u64
+    pub active_tool_count: u64 = 0u64
+    pub total_tool_count: u64 = 0u64
+}
+
+/// Aggregate context footprint across the gateway.
+@derive(Eq, Show)
+pub struct ContextReport {
+    pub per_server: Vec<ServerContextStats> = []
+    pub total_active_tokens: u64 = 0u64
+    pub total_saved_tokens: u64 = 0u64
+    pub active_tools: u64 = 0u64
+    pub suppressed_tools: u64 = 0u64
+}
+
+/// Complete resolved route table backing both HTTP and stdio gateway endpoints.
+pub struct RouteTable {
+    pub tools: Map<str, ToolRoute> = Map.new()
+    pub tool_list: Vec<ToolRoute> = []
+    pub prompts: Map<str, PromptRoute> = Map.new()
+    pub resources: Map<str, ResourceRoute> = Map.new()
+    pub resource_template_servers: Vec<(str, str)> = []
+    pub context: ContextReport = ContextReport {}
+}
+
+/// Result of compiling gateway config + discovered server inventories into routes and an `mcp.Catalog`.
+pub struct BuiltCatalog {
+    pub routes: RouteTable
+    pub catalog: mcp.Catalog
+}
+
+/// Estimates prompt context tokens consumed by advertising one tool definition.
+pub fn estimate_tool_tokens(name: str, description: str, schema_json: str) -> u64 {
+    (name.len() + description.len() + schema_json.len() + 3u64) / 4u64
+}
+
+priv fn make_namespaced(prefix: str, sep: str, raw_name: str) -> str {
+    if prefix.is_empty() {
+        raw_name.clone()
+    } else {
+        "$prefix$sep$raw_name"
+    }
+}
+
+priv fn disambiguate_name(candidate: str, used: Map<str, bool>) -> str {
+    if !used.contains(candidate) {
+        return candidate.clone()
+    }
+    let n: u64 = 2
+    loop {
+        let next = "${candidate}_$n"
+        if !used.contains(next) {
+            return next
+        }
+        n = n + 1
+    }
+}
+
+/// Builds the complete `RouteTable`, context savings report, and validated `mcp.Catalog`.
+pub fn build_route_table(
+    cfg: GatewayConfig,
+    inventories: Map<str, ServerInventory>,
+) -> BuiltCatalog fails { mcp.Error } {
+    let routes = RouteTable {}
+    let used_tools: Map<str, bool> = Map.new()
+    let used_prompts: Map<str, bool> = Map.new()
+    let used_resources: Map<str, bool> = Map.new()
+
+    let catalog_tools: Vec<mcp.Tool> = []
+    let catalog_resources: Vec<mcp.Resource> = []
+    let catalog_templates: Vec<mcp.Resource.Template> = []
+    let catalog_prompts: Vec<mcp.Prompt> = []
+
+    let sep = cfg.gateway.separator
+
+    for srv in cfg.servers {
+        let stats = ServerContextStats { server_id: srv.id.clone() }
+        let prefix = srv.effective_prefix()
+
+        if inventories.get_view(srv.id) is .Some(inv) {
+            for tool in inv.tools {
+                let raw_name = tool.name.clone()
+                let desc = tool.description.clone() ?? ""
+                let schema_text: str = tool.input_schema.as_str().to_owned()
+                let schema_bytes = schema_text.len()
+                let allowed = srv.enabled && filter_allows(srv.filters, .Tool, raw_name)
+                let base_name = make_namespaced(prefix, sep, raw_name)
+                let public_name = disambiguate_name(base_name, used_tools)
+                used_tools.insert(public_name.clone(), true)
+                let est_tokens = estimate_tool_tokens(public_name, desc, schema_text)
+
+                stats.total_tool_count = stats.total_tool_count + 1
+                if allowed {
+                    stats.active_tool_count = stats.active_tool_count + 1
+                    stats.active_tokens = stats.active_tokens + est_tokens
+                    routes.context.active_tools = routes.context.active_tools + 1
+                    routes.context.total_active_tokens = routes.context.total_active_tokens + est_tokens
+                } else {
+                    stats.suppressed_tokens = stats.suppressed_tokens + est_tokens
+                    routes.context.suppressed_tools = routes.context.suppressed_tools + 1
+                    routes.context.total_saved_tokens = routes.context.total_saved_tokens + est_tokens
+                }
+
+                let tr = ToolRoute {
+                    public_name: public_name.clone()
+                    server_id: srv.id.clone()
+                    upstream_name: raw_name.clone()
+                    description: desc.clone()
+                    enabled: allowed
+                    schema_bytes
+                    est_tokens
+                    input_schema_json: schema_text
+                }
+                routes.tools.insert(public_name.clone(), tr.clone())
+                routes.tool_list.push(move tr)
+
+                if allowed {
+                    let rebuilt = mcp.Tool {
+                        name: public_name
+                        title: tool.title.clone()
+                        description: tool.description.clone()
+                        input_schema: tool.input_schema.clone()
+                        output_schema: tool.output_schema.clone()
+                        annotations: tool.annotations.clone()
+                        meta: tool.meta.clone()
+                        visibility: tool.visibility
+                    }
+                    catalog_tools.push(move rebuilt)
+                }
+            }
+
+            if srv.enabled {
+                for res in inv.resources {
+                    if filter_allows(srv.filters, .Resource, res.uri) {
+                        let pub_uri = if !used_resources.contains(res.uri) {
+                            res.uri.clone()
+                        } else {
+                            "hemo://${srv.id}/${res.uri}"
+                        }
+                        used_resources.insert(pub_uri.clone(), true)
+                        routes.resources.insert(pub_uri.clone(), ResourceRoute {
+                            public_uri: pub_uri.clone()
+                            server_id: srv.id.clone()
+                            upstream_uri: res.uri.clone()
+                            name: res.name.clone()
+                        })
+                        let rebuilt_res = mcp.Resource {
+                            uri: pub_uri
+                            name: res.name.clone()
+                            title: res.title.clone()
+                            description: res.description.clone()
+                            mime_type: res.mime_type.clone()
+                            size: res.size
+                        }
+                        catalog_resources.push(move rebuilt_res)
+                    }
+                }
+
+                for tmpl in inv.resource_templates {
+                    if filter_allows(srv.filters, .Resource, tmpl.uri_template) {
+                        let base_prefix = match try tmpl.uri_template.find("{") {
+                            .Ok(idx) => tmpl.uri_template[0..idx].clone()
+                            .Err(_) => tmpl.uri_template.clone()
+                        }
+                        routes.resource_template_servers.push((base_prefix, srv.id.clone()))
+                        catalog_templates.push(tmpl.clone())
+                    }
+                }
+
+                for pr in inv.prompts {
+                    if filter_allows(srv.filters, .Prompt, pr.name) {
+                        let base_name = make_namespaced(prefix, sep, pr.name)
+                        let public_name = disambiguate_name(base_name, used_prompts)
+                        used_prompts.insert(public_name.clone(), true)
+                        routes.prompts.insert(public_name.clone(), PromptRoute {
+                            public_name: public_name.clone()
+                            server_id: srv.id.clone()
+                            upstream_name: pr.name.clone()
+                            description: pr.description.clone() ?? ""
+                        })
+                        let rebuilt_pr = mcp.Prompt {
+                            name: public_name
+                            title: pr.title.clone()
+                            description: pr.description.clone()
+                            arguments: pr.arguments.clone()
+                        }
+                        catalog_prompts.push(move rebuilt_pr)
+                    }
+                }
+            }
+        }
+        routes.context.per_server.push(move stats)
+    }
+
+    let resource_src: mcp.Resource.Source = if catalog_resources.is_empty() && catalog_templates.is_empty() {
+        .Disabled
+    } else {
+        .Static { items: catalog_resources }
+    }
+    let prompt_src: mcp.Prompt.Source = if catalog_prompts.is_empty() {
+        .Disabled
+    } else {
+        .Static { items: catalog_prompts }
+    }
+
+    let catalog = mcp.Catalog.new(
+        tools: catalog_tools
+        resources: resource_src
+        resource_templates: catalog_templates
+        prompts: prompt_src
+    )?
+    BuiltCatalog { routes, catalog }
+}
+
+/// Resolves a resource URI by exact match first, then longest template prefix match.
+pub fn RouteTable.resolve_resource(r: RouteTable, uri: str) -> Option<(str, str)> {
+    if r.resources.get_view(uri) is .Some(exact) {
+        return .Some((exact.server_id.clone(), exact.upstream_uri.clone()))
+    }
+    let best_len: u64 = 0
+    let best_server: Option<str> = .None
+    for (pref, srv_id) in r.resource_template_servers {
+        if uri.starts_with(pref) && pref.len() >= best_len {
+            best_len = pref.len()
+            best_server = .Some(srv_id.clone())
+        }
+    }
+    match best_server {
+        .Some(sid) => .Some((sid, uri.clone()))
+        .None => .None
+    }
+}

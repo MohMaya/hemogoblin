@@ -1,0 +1,143 @@
+namespace hemogoblin
+
+/// Syncs pending `UiAction`s from `s` into `eng`, then refreshes `s.snapshot` if revision changed.
+pub fn flush_ui_actions(
+    mut s: UiState,
+    eng: GatewayEngine,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client } {
+    if !s.pending_actions.is_empty() {
+        let actions: Vec<UiAction> = []
+        for a in s.pending_actions {
+            actions.push(a.clone())
+        }
+        s.pending_actions.clear()
+        for act in actions {
+            match act.clone() {
+                .ToggleServer { id } => eng.toggle_server(id)
+                .RestartServer { id } => eng.connect_server(id)
+                .DeleteServer { id } => eng.delete_server(id)
+                .AddServer { server } => {
+                    match try eng.add_server(move server) {
+                        .Ok(()) => ()
+                        .Err(e) => s.toast = .Some(ToastNote { message: e.message, is_error: true })
+                    }
+                }
+                .ToggleTool { server_id, upstream_name } => eng.toggle_tool(server_id, upstream_name)
+                .ClearTraffic => eng.clear_traffic()
+                .RescanImports => s.import_previews = discover_client_configs()
+                .ImportSourceServers { source, overwrite } => {
+                    let found_res: Option<ImportResult> = .None
+                    for pr in s.import_previews {
+                        if pr.source == source {
+                            found_res = .Some(pr.clone())
+                            break
+                        }
+                    }
+                    if found_res is .Some(res) && res.found {
+                        let candidate = std.sync.Shared.with_mutex(eng.state) { mut st =>
+                            let c = st.config.clone_val()
+                            let _ = merge_imported_servers(mut c, res.servers, overwrite)
+                            c
+                        }
+                        match try eng.apply_config(move candidate) {
+                            .Ok(()) => {
+                                eng.persist_config()
+                                s.toast = .Some(ToastNote { message: "Imported from ${source.label()}" })
+                            }
+                            .Err(e) => s.toast = .Some(ToastNote { message: e.message, is_error: true })
+                        }
+                    }
+                }
+                .ReloadConfig => {
+                    if s.snapshot.config_path is .Some(path) {
+                        let _ = eng.reload_from_disk(path)
+                    }
+                }
+                .SaveSettings { separator, hot_reload, theme } => {
+                    eng.update_settings(separator, hot_reload, theme)
+                }
+            }
+        }
+        s.snapshot = eng.snapshot()
+        return
+    }
+    let cur_rev = std.sync.Shared.with_mutex(eng.state) { mut st => st.revision }
+    if cur_rev != s.snapshot.revision {
+        s.snapshot = eng.snapshot()
+    }
+}
+
+/// Launches the Hemogoblin native desktop UI window (`anomalyco/hex` layout)
+/// alongside the background Streamable HTTP gateway and config hot-reload watcher.
+pub fn run_desktop_ui(
+    eng: GatewayEngine,
+    config_path: Option<str>,
+) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys } {
+    let initial_snap = eng.snapshot()
+    let imports = discover_client_configs()
+    let ui_state = UiState.new(move initial_snap, move imports)
+
+    let http_eng = eng.share()
+    let http_thread = std.sys.Thread.spawn(move http_eng) { move e =>
+        run_http_worker(e)
+        e.release()
+    }
+
+    let watch_thread: Option<std.sys.Thread<()>> = match config_path {
+        .Some(path) => {
+            let w_eng = eng.share()
+            let wp = path.clone()
+            let env_snap = snapshot_env()
+            let wt = std.sys.Thread.spawn((move w_eng, wp, env_snap)) { move triple =>
+                let (e, p, env_m) = move triple
+                run_watch_worker(e, p, env_m)
+                e.release()
+            }
+            match move wt {
+                .Ok(t) => .Some(move t)
+                .Err(err) => {
+                    let std.sys.Thread.SpawnError { arg: (e, _, _), .. } = move err
+                    e.release()
+                    .None
+                }
+            }
+        }
+        .None => .None
+    }
+
+    let runner = ui.app.Runner.open<ui.app.Main, UiMsg>()
+    defer runner.close()
+
+    while runner.next(
+        mut ui_state,
+        { _st, mut sh =>
+            sh.window(
+                ui.app.MAIN,
+                "Hemogoblin — MCP Gateway",
+                1120.0,
+                720.0
+            )
+            sh.every("sync", std.time.millis(250), .Noop)
+        },
+        { _, st, mut v => draw_app(st, mut v) },
+        { mut st, move msg, mut cmds =>
+            ui_update(mut st, move msg, mut cmds)
+        }
+    ) {
+        flush_ui_actions(mut ui_state, eng)
+    }
+
+    eng.request_stop()
+    if move watch_thread is .Some(wt) {
+        std.sys.Thread.join(move wt)
+    }
+    match move http_thread {
+        .Ok(ht) => std.sys.Thread.join(move ht)
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: e, .. } = move err
+            e.release()
+        }
+    }
+    eng.shutdown_stdio_all()
+    0u8
+}

@@ -1,0 +1,73 @@
+namespace hemogoblin
+
+priv fn test_tool(name: str, desc: str) -> mcp.Tool {
+    let schema = try mcp.Schema.parse(r#"{"type":"object","properties":{"path":{"type":"string"}}}"#)
+    let sc = match schema {
+        .Ok(s) => s
+        .Err(_) => mcp.Schema.empty_object()
+    }
+    mcp.Tool.new(name.clone(), desc.clone(), move sc)
+}
+
+test "glob_match handles wildcards, question marks, and literals" {
+    assert glob_match("*", "anything")
+    assert glob_match("read_*", "read_file")
+    assert !glob_match("read_*", "write_file")
+    assert glob_match("*_file", "delete_file")
+    assert glob_match("a?c", "abc")
+    assert !glob_match("a?c", "abbc")
+    assert glob_match("exact", "exact")
+    assert !glob_match("exact", "exact2")
+    assert glob_match("a*b*c", "axxxbyyyc")
+    assert !glob_match("a*b*c", "axxxbyyy")
+}
+
+test "filter_allows gives deny and disabled precedence over allow" {
+    let f = FilterConfig {
+        allow_tools: ["read_*", "list_*"]
+        deny_tools: ["read_secret"]
+        disabled_tools: ["list_hidden"]
+    }
+    assert filter_allows(f, .Tool, "read_file")
+    assert !filter_allows(f, .Tool, "read_secret")
+    assert !filter_allows(f, .Tool, "list_hidden")
+    assert !filter_allows(f, .Tool, "write_file")
+}
+
+test "build_route_table namespaces, disambiguates collisions, and computes context savings" {
+    let cfg = GatewayConfig {}
+    cfg.servers.push(ServerConfig {
+        id: "fs"
+        name: "Files"
+        transport: .Stdio { command: "fs-mcp" }
+        filters: FilterConfig { deny_tools: ["delete_*"] }
+    })
+    cfg.servers.push(ServerConfig {
+        id: "fs2"
+        name: "Files 2"
+        transport: .Stdio { command: "fs-mcp-2" }
+        prefix: .Some("fs")
+    })
+
+    let inv1 = ServerInventory.new()
+    inv1.tools.push(test_tool("read_file", "Read a file from disk."))
+    inv1.tools.push(test_tool("delete_file", "Dangerously remove a file."))
+
+    let inv2 = ServerInventory.new()
+    inv2.tools.push(test_tool("read_file", "Read a file from mirror."))
+
+    let invs: Map<str, ServerInventory> = Map.new()
+    invs.insert("fs", move inv1)
+    invs.insert("fs2", move inv2)
+
+    let built = build_route_table(cfg, invs)?
+    assert built.routes.context.active_tools == 2u64
+    assert built.routes.context.suppressed_tools == 1u64
+    assert built.routes.context.total_active_tokens > 0u64
+    assert built.routes.context.total_saved_tokens > 0u64
+    assert built.routes.tools.contains("fs__read_file")
+    assert built.routes.tools.contains("fs__read_file_2")
+    assert built.routes.tool_list.len() == 3u64
+    assert built.routes.tools.len() == 3u64
+    let _ = built.catalog
+}

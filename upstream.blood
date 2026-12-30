@@ -1,0 +1,655 @@
+namespace hemogoblin
+
+/// Live lifecycle status of an upstream MCP server connection.
+@derive(Eq, Show)
+pub enum ServerStatus {
+    Stopped
+    Starting
+    Connected
+    Error { message: str }
+}
+
+/// Returns a short display label for `ServerStatus`.
+pub fn ServerStatus.label(st: ServerStatus) -> str {
+    match st {
+        .Stopped => "Stopped"
+        .Starting => "Starting"
+        .Connected => "Connected"
+        .Error { .. } => "Error"
+    }
+}
+
+/// Result of attempting to discover inventory from an upstream MCP server.
+pub struct UpstreamDiscovery {
+    pub inventory: ServerInventory
+    pub pid: Option<i32> = .None
+    pub stderr_tail: Option<str> = .None
+    pub protocol_version: Option<str> = .None
+}
+
+/// Error returned by an upstream MCP call or connection attempt.
+@derive(Eq, Show)
+pub struct UpstreamError {
+    pub message: str
+    pub is_timeout: bool = false
+    pub stderr_tail: Option<str> = .None
+}
+
+/// Deterministic mock response definition for tests without sockets or subprocesses.
+pub struct MockServerDef {
+    pub inventory: ServerInventory
+    pub reply_prefix: str = "mock"
+    pub resource_text: str = "mock resource body"
+    pub prompt_text: str = "mock prompt message"
+}
+
+/// Converts a client-decoded `mcp.client.Tool` into a server-facing `mcp.Tool`.
+pub fn client_tool_to_server_tool(ct: mcp.client.Tool) -> mcp.Tool {
+    let schema = match try mcp.Schema.parse(ct.input_schema.as_str()) {
+        .Ok(s) => s
+        .Err(_) => mcp.Schema.empty_object()
+    }
+    let t = mcp.Tool.new(ct.name.clone(), ct.description.clone() ?? "", move schema)
+    if ct.title is .Some(title) {
+        t = t.with_title(title.clone())
+    }
+    if ct.output_schema is .Some(os) {
+        t = t.with_output_schema(os.clone())
+    }
+    if ct.annotations is .Some(ann) {
+        t = t.with_annotations(ann.clone())
+    }
+    if ct.meta is .Some(meta) {
+        t = t.with_meta(meta.clone())
+    }
+    t
+}
+
+/// Converts client `mcp.client.Content` blocks into server `mcp.Content` blocks.
+pub fn client_content_to_server_content(c: mcp.client.Content) -> mcp.Content {
+    match c {
+        .Text { text } => .Text { text: text.clone() }
+        .Image { data_base64, mime_type } => .Image { data_base64: data_base64.clone(), mime_type: mime_type.clone() }
+        .Audio { data_base64, mime_type } => .Audio { data_base64: data_base64.clone(), mime_type: mime_type.clone() }
+        .Resource { resource } => .Resource { resource: resource.clone() }
+        .ResourceLink { uri, name, description, mime_type } => .ResourceLink {
+            uri: uri.clone()
+            name: name.clone()
+            description: description.clone()
+            mime_type: mime_type.clone()
+        }
+        .Unknown { kind, raw } => .Text { text: "[$kind] ${raw.as_str()}" }
+    }
+}
+
+/// Converts a client `mcp.client.ToolResult` into a server `mcp.Tool.Result`.
+pub fn client_tool_result_to_server(tr: mcp.client.ToolResult) -> mcp.Tool.Result {
+    let blocks: Vec<mcp.Content> = []
+    for item in tr.content {
+        blocks.push(client_content_to_server_content(item))
+    }
+    let status: mcp.Tool.Status = if tr.is_error { .Error } else { .Ok }
+    mcp.Tool.Result {
+        content: blocks
+        structured: tr.structured.clone()
+        status
+        meta: tr.meta.clone()
+    }
+}
+
+/// Converts a client `mcp.client.PromptResult` into a server `mcp.Prompt.Result`.
+pub fn client_prompt_result_to_server(pr: mcp.client.PromptResult) -> mcp.Prompt.Result {
+    let msgs: Vec<mcp.Prompt.Message> = []
+    for m in pr.messages {
+        msgs.push(mcp.Prompt.Message {
+            role: m.role
+            content: client_content_to_server_content(m.content)
+        })
+    }
+    mcp.Prompt.Result {
+        description: pr.description.clone()
+        messages: msgs
+    }
+}
+
+/// Builds a `std.sys.Command` from stdio transport config with `${VAR}` expansion from an explicit env snapshot.
+pub fn build_stdio_command_with_env(
+    command: str,
+    args: [str],
+    cwd: Option<str>,
+    env: Map<str, str>,
+    parent_env: Map<str, str>,
+) -> std.sys.Command {
+    let cmd = std.sys.command(expand_env_vars_with(command, parent_env))
+    for a in args {
+        cmd.args.push(expand_env_vars_with(a, parent_env))
+    }
+    if cwd is .Some(dir) && !dir.is_empty() {
+        cmd.cwd = expand_env_vars_with(dir, parent_env)
+    }
+    if env.len() > 0 {
+        let merged: Map<str, str> = Map.new()
+        for (pk, pv) in parent_env.entries() {
+            merged.insert(pk.clone(), pv.clone())
+        }
+        for (k, v) in env.entries() {
+            merged.insert(k.clone(), expand_env_vars_with(v, parent_env))
+        }
+        let entries: Vec<str> = []
+        for (k, v) in merged.entries() {
+            entries.push("$k=$v")
+        }
+        cmd.env = .Some(entries)
+    }
+    cmd
+}
+
+/// Builds a `std.sys.Command` from stdio transport config with `${VAR}` expansion.
+pub fn build_stdio_command(
+    command: str,
+    args: [str],
+    cwd: Option<str>,
+    env: Map<str, str>,
+) -> std.sys.Command needs { std.sys.Env } {
+    build_stdio_command_with_env(command, args, cwd, env, snapshot_env())
+}
+
+/// Builds an `mcp.http.Client.Config` from HTTP transport config with `${VAR}` expansion from an explicit env snapshot.
+pub fn build_http_client_config_with_env(
+    url: str,
+    headers: Map<str, str>,
+    bearer_env: Option<str>,
+    startup_timeout_ms: u64,
+    call_timeout_ms: u64,
+    max_message_bytes: u64,
+    parent_env: Map<str, str>,
+) -> mcp.http.Client.Config fails { mcp.http.Error } {
+    let client_cfg = mcp.client.Client.Config.new("hemogoblin", "0.1.0")
+    client_cfg.max_message_bytes = max_message_bytes
+    let hdrs: Vec<mcp.http.Header> = []
+    for (k, v) in headers.entries() {
+        let expanded = expand_env_vars_with(v, parent_env)
+        hdrs.push(mcp.http.Header.new(k.clone(), expanded)?)
+    }
+    let bearer: Option<str> = match bearer_env {
+        .Some(var_name) if !var_name.trim().is_empty() => match parent_env.get_view(var_name.trim()) {
+            .Some(tok) => Option.Some(tok.to_owned())
+            .None => Option.None
+        }
+        _ => Option.None
+    }
+    let call_dur = std.time.millis(call_timeout_ms.to_i64())
+    mcp.http.Client.Config {
+        endpoint: expand_env_vars_with(url, parent_env)
+        client: client_cfg
+        headers: hdrs
+        bearer
+        startup_timeout: .Some(std.time.millis(startup_timeout_ms.to_i64()))
+        read_timeout: .Some(std.time.millis(call_timeout_ms.to_i64()))
+        list_all_timeout: .Some(std.time.millis(startup_timeout_ms.to_i64()))
+        call_timeout: mcp.client.CallTimeout {
+            idle: .Some(call_dur)
+            total: .Some(call_dur)
+        }
+    }
+}
+
+/// Builds an `mcp.http.Client.Config` from HTTP transport config with `${VAR}` expansion.
+pub fn build_http_client_config(
+    url: str,
+    headers: Map<str, str>,
+    bearer_env: Option<str>,
+    startup_timeout_ms: u64,
+    call_timeout_ms: u64,
+    max_message_bytes: u64,
+) -> mcp.http.Client.Config needs { std.sys.Env } fails { mcp.http.Error } {
+    build_http_client_config_with_env(url, headers, bearer_env, startup_timeout_ms, call_timeout_ms, max_message_bytes, snapshot_env())?
+}
+
+priv fn wait_stdio_response(
+    mut child: mcp.process.Child,
+    mut client: mcp.client.Client,
+    target_id: mcp.client.CallId,
+    timeout: std.time.Duration,
+) -> mcp.client.Response needs { std.sys.Process, std.sys.Clock } fails { UpstreamError } {
+    let start_ns = std.sys.Clock.now()
+    let budget_ns = if timeout.ns > 0 { timeout.ns.to_u64() } else { 15_000_000_000u64 }
+    loop {
+        let elapsed = std.sys.Clock.now().saturating_sub(start_ns)
+        if elapsed >= budget_ns {
+            fail UpstreamError {
+                message: "upstream stdio request timed out"
+                is_timeout: true
+                stderr_tail: child.stderr_tail()
+            }
+        }
+        let rem = std.time.nanos(budget_ns - elapsed)
+        let step = try { child.next(mut client, .Some(rem))? } catch {
+            e => fail UpstreamError {
+                message: "upstream stdio error: $e"
+                stderr_tail: child.stderr_tail()
+            }
+        }
+        match move step {
+            .Timeout => {
+                fail UpstreamError {
+                    message: "upstream stdio request timed out"
+                    is_timeout: true
+                    stderr_tail: child.stderr_tail()
+                }
+            }
+            .Closed { exit } => {
+                fail UpstreamError {
+                    message: "upstream stdio closed unexpectedly ($exit)"
+                    stderr_tail: child.stderr_tail()
+                }
+            }
+            .Event { event } => {
+                match move event {
+                    .Response { call, response } if call == target_id => return response
+                    .Failed { call, error } if call == target_id => {
+                        fail UpstreamError {
+                            message: "upstream stdio failed: $error"
+                            stderr_tail: child.stderr_tail()
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+}
+
+/// Discovers tools, resources, templates, and prompts over a live stdio child connection.
+pub fn discover_stdio_inventory(
+    mut child: mcp.process.Child,
+    mut client: mcp.client.Client,
+    timeout: std.time.Duration,
+) -> UpstreamDiscovery needs { std.sys.Process, std.sys.Clock } fails { UpstreamError } {
+    let inv = ServerInventory.new()
+
+    // Tools (paginated)
+    let cursor: Option<str> = .None
+    loop (pages: u64 = 0) {
+        if pages >= 32 { break }
+        let cid = try { client.list_tools_page(cursor)? } catch {
+            e => fail UpstreamError { message: "tools/list failed: $e", stderr_tail: child.stderr_tail() }
+        }
+        let resp = wait_stdio_response(mut child, mut client, cid, timeout)?
+        match move resp {
+            .Tools { page } => {
+                for ct in page.tools {
+                    inv.tools.push(client_tool_to_server_tool(ct))
+                }
+                match page.next_cursor {
+                    .Some(nc) if !nc.is_empty() => {
+                        cursor = .Some(nc.clone())
+                        continue(pages + 1)
+                    }
+                    _ => break
+                }
+            }
+            _ => break
+        }
+    }
+
+    // Resources (best effort if server supports them)
+    let r_res = try {
+        let rid = client.list_resources_page(.None) catch { _ => fail UpstreamError { message: "skip" } }
+        wait_stdio_response(mut child, mut client, rid, timeout)?
+    }
+    if r_res is .Ok(.Resources { page }) {
+        for r in page.resources {
+            inv.resources.push(r.clone())
+        }
+    }
+
+    // Resource templates (best effort)
+    let t_res = try {
+        let tid = client.list_resource_templates_page(.None) catch { _ => fail UpstreamError { message: "skip" } }
+        wait_stdio_response(mut child, mut client, tid, timeout)?
+    }
+    if t_res is .Ok(.ResourceTemplates { page }) {
+        for tmpl in page.templates {
+            inv.resource_templates.push(tmpl.clone())
+        }
+    }
+
+    // Prompts (best effort)
+    let p_res = try {
+        let pid_call = client.list_prompts_page(.None) catch { _ => fail UpstreamError { message: "skip" } }
+        wait_stdio_response(mut child, mut client, pid_call, timeout)?
+    }
+    if p_res is .Ok(.Prompts { page }) {
+        for pr in page.prompts {
+            inv.prompts.push(pr.clone())
+        }
+    }
+
+    let child_pid = child.pid()
+    let pid_opt: Option<i32> = if child_pid > 0 { .Some(child_pid.to_i32()) } else { .None }
+    UpstreamDiscovery {
+        inventory: inv
+        pid: pid_opt
+        stderr_tail: child.stderr_tail()
+        protocol_version: client.protocol_version()
+    }
+}
+
+/// Discovers tools, resources, templates, and prompts over a live Streamable HTTP MCP client.
+pub fn discover_http_inventory(
+    mut client: mcp.http.Client,
+) -> UpstreamDiscovery needs { http.Client, std.sys.Clock } fails { UpstreamError } {
+    let inv = ServerInventory.new()
+    let tools = try { client.list_tools()? } catch {
+        e => fail UpstreamError { message: "http tools/list failed: $e" }
+    }
+    for ct in tools {
+        inv.tools.push(client_tool_to_server_tool(ct))
+    }
+
+    if (try client.list_resources_page(.None)) is .Ok(rpage) {
+        for r in rpage.resources {
+            inv.resources.push(r.clone())
+        }
+    }
+    if (try client.list_resource_templates_page(.None)) is .Ok(tpage) {
+        for tmpl in tpage.templates {
+            inv.resource_templates.push(tmpl.clone())
+        }
+    }
+    if (try client.list_prompts_page(.None)) is .Ok(ppage) {
+        for pr in ppage.prompts {
+            inv.prompts.push(pr.clone())
+        }
+    }
+
+    UpstreamDiscovery {
+        inventory: inv
+        pid: .None
+        stderr_tail: .None
+        protocol_version: client.protocol_version()
+    }
+}
+
+/// Opens a live stdio upstream MCP subprocess using an explicit env snapshot and completes discovery.
+pub fn open_stdio_upstream_with_env(
+    command: str,
+    args: [str],
+    cwd: Option<str>,
+    env: Map<str, str>,
+    startup_timeout_ms: u64,
+    call_timeout_ms: u64,
+    max_message_bytes: u64,
+    parent_env: Map<str, str>,
+) -> (mcp.process.Child, mcp.client.Client, UpstreamDiscovery)
+    needs { std.sys.Process, std.sys.Clock }
+    fails { UpstreamError }
+{
+    let cmd = build_stdio_command_with_env(command, args, cwd, env, parent_env)
+    let client_cfg = mcp.client.Client.Config.new("hemogoblin", "0.1.0")
+    client_cfg.max_message_bytes = max_message_bytes
+    let proc_cfg = mcp.process.Config {
+        startup_timeout: std.time.millis(startup_timeout_ms.to_i64())
+        read_timeout: std.time.millis(call_timeout_ms.to_i64())
+    }
+    let (child, client) = try { mcp.process.connect(cmd, move client_cfg, proc_cfg)? } catch {
+        e => fail UpstreamError { message: "failed to connect stdio server '$command': $e" }
+    }
+    let disc = try { discover_stdio_inventory(mut child, mut client, std.time.millis(startup_timeout_ms.to_i64()))? } catch {
+        ue => {
+            let _ = child.close(mut client)
+            fail ue
+        }
+    }
+    (move child, move client, disc)
+}
+
+/// Opens a live stdio upstream MCP subprocess and completes discovery.
+pub fn open_stdio_upstream(
+    command: str,
+    args: [str],
+    cwd: Option<str>,
+    env: Map<str, str>,
+    startup_timeout_ms: u64,
+    call_timeout_ms: u64,
+    max_message_bytes: u64,
+) -> (mcp.process.Child, mcp.client.Client, UpstreamDiscovery)
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock }
+    fails { UpstreamError }
+{
+    open_stdio_upstream_with_env(command, args, cwd, env, startup_timeout_ms, call_timeout_ms, max_message_bytes, snapshot_env())?
+}
+
+/// Invokes a tool on a live stdio upstream child connection.
+pub fn stdio_call_tool(
+    mut child: mcp.process.Child,
+    mut client: mcp.client.Client,
+    name: str,
+    arguments_raw: str,
+    timeout_ms: u64,
+) -> (mcp.Tool.Result, Option<str>) needs { std.sys.Process, std.sys.Clock } fails { UpstreamError } {
+    let args_obj: Option<mcp.JsonObject> = if arguments_raw.trim().is_empty() || arguments_raw.trim() == "{}" {
+        .None
+    } else {
+        match try mcp.JsonObject.parse(arguments_raw) {
+            .Ok(obj) => .Some(obj)
+            .Err(e) => fail UpstreamError { message: "invalid tool arguments JSON: $e" }
+        }
+    }
+    let cid = try { client.call_tool(name, args_obj)? } catch {
+        e => fail UpstreamError { message: "tools/call send failed: $e", stderr_tail: child.stderr_tail() }
+    }
+    let resp = wait_stdio_response(mut child, mut client, cid, std.time.millis(timeout_ms.to_i64()))?
+    match move resp {
+        .CallTool { outcome: .Complete { result } } => (client_tool_result_to_server(result), child.stderr_tail())
+        .CallTool { outcome: .InputRequired { .. } } => {
+            (mcp.Tool.Result.error("upstream requested interactive input_required (not yet supported)"), child.stderr_tail())
+        }
+        .CallTool { outcome: .Other { result_type, .. } } => {
+            (mcp.Tool.Result.error("upstream returned unsupported resultType '$result_type'"), child.stderr_tail())
+        }
+        _ => fail UpstreamError { message: "unexpected response to tools/call", stderr_tail: child.stderr_tail() }
+    }
+}
+
+/// Reads a resource URI from a live stdio upstream child connection.
+pub fn stdio_read_resource(
+    mut child: mcp.process.Child,
+    mut client: mcp.client.Client,
+    uri: str,
+    timeout_ms: u64,
+) -> (Vec<mcp.Resource.Contents>, Option<str>) needs { std.sys.Process, std.sys.Clock } fails { UpstreamError } {
+    let cid = try { client.read_resource(uri)? } catch {
+        e => fail UpstreamError { message: "resources/read send failed: $e", stderr_tail: child.stderr_tail() }
+    }
+    let resp = wait_stdio_response(mut child, mut client, cid, std.time.millis(timeout_ms.to_i64()))?
+    match move resp {
+        .ReadResource { result } => (result.contents, child.stderr_tail())
+        _ => fail UpstreamError { message: "unexpected response to resources/read", stderr_tail: child.stderr_tail() }
+    }
+}
+
+/// Fetches a prompt from a live stdio upstream child connection.
+pub fn stdio_get_prompt(
+    mut child: mcp.process.Child,
+    mut client: mcp.client.Client,
+    name: str,
+    arguments: [(str, str)],
+    timeout_ms: u64,
+) -> (mcp.Prompt.Result, Option<str>) needs { std.sys.Process, std.sys.Clock } fails { UpstreamError } {
+    let cid = try { client.get_prompt(name, arguments)? } catch {
+        e => fail UpstreamError { message: "prompts/get send failed: $e", stderr_tail: child.stderr_tail() }
+    }
+    let resp = wait_stdio_response(mut child, mut client, cid, std.time.millis(timeout_ms.to_i64()))?
+    match move resp {
+        .GetPrompt { result } => (client_prompt_result_to_server(result), child.stderr_tail())
+        _ => fail UpstreamError { message: "unexpected response to prompts/get", stderr_tail: child.stderr_tail() }
+    }
+}
+
+/// One request sent to a dedicated upstream stdio actor thread.
+pub enum StdioActorOp {
+    CallTool { name: str, args_raw: str, timeout_ms: u64 }
+    ReadResource { uri: str, timeout_ms: u64 }
+    GetPrompt { name: str, args: Vec<(str, str)>, timeout_ms: u64 }
+    Shutdown
+}
+
+/// One response returned by a dedicated upstream stdio actor thread.
+pub enum StdioActorReply {
+    Tool { result: Result<mcp.Tool.Result, UpstreamError>, stderr_tail: Option<str> }
+    Resource { result: Result<Vec<mcp.Resource.Contents>, UpstreamError>, stderr_tail: Option<str> }
+    Prompt { result: Result<mcp.Prompt.Result, UpstreamError>, stderr_tail: Option<str> }
+    Closed
+}
+
+/// Request envelope pairing an operation with its one-shot reply sink.
+pub linear struct StdioActorMsg {
+    pub op: StdioActorOp
+    pub reply: std.sync.Sink<StdioActorReply>
+}
+
+/// Linear handle to a running upstream stdio actor thread (safe to share behind a `Mutex`).
+pub linear struct StdioActorHandle {
+    pub pid: Option<i32>
+    pub req_tx: std.sync.Sink<StdioActorMsg>
+}
+
+/// Linear slot holding one running upstream stdio actor sink and its joinable worker thread.
+pub linear struct LiveStdioSlot {
+    pub server_id: str
+    pub pid: Option<i32>
+    pub tx: std.sync.Sink<StdioActorMsg>
+    pub thread: std.sys.Thread<()>
+}
+
+/// Releases one `LiveStdioSlot`, signaling graceful shutdown and joining its worker thread.
+pub fn shutdown_stdio_slot(move slot: LiveStdioSlot) {
+    let LiveStdioSlot { server_id: _, pid: _, tx, thread } = move slot
+    let reply_ch: std.sync.Channel<StdioActorReply> = std.sync.Channel.new(1u64)
+    match tx.try_send(StdioActorMsg { op: .Shutdown, reply: reply_ch.sink() }) {
+        .Ok(()) => {
+            let _ = try reply_ch.recv()
+        }
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            let StdioActorMsg { op: _, reply } = move item
+            std.sync.Sink.release(move reply)
+        }
+    }
+    std.sync.Channel.release(move reply_ch)
+    std.sync.Sink.close(tx)
+    std.sync.Sink.release(move tx)
+    std.sys.Thread.join(move thread)
+}
+
+/// Sends one request to a running stdio actor and waits for its reply.
+pub fn call_stdio_slot(
+    slot: LiveStdioSlot,
+    move op: StdioActorOp,
+) -> StdioActorReply {
+    let reply_ch: std.sync.Channel<StdioActorReply> = std.sync.Channel.new(1u64)
+    match slot.tx.send(StdioActorMsg { op, reply: reply_ch.sink() }) {
+        .Ok(()) => {
+            let resp = match try reply_ch.recv() {
+                .Ok(r) => r
+                .Err(_) => .Closed
+            }
+            std.sync.Channel.release(move reply_ch)
+            resp
+        }
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            let StdioActorMsg { op: _, reply } = move item
+            std.sync.Sink.release(move reply)
+            std.sync.Channel.release(move reply_ch)
+            .Closed
+        }
+    }
+}
+
+priv struct StdioActorBoot {
+    pub child: mcp.process.Child
+    pub client: mcp.client.Client
+    pub rx: std.sync.Channel<StdioActorMsg>
+}
+
+/// Spawns a dedicated worker thread owning `(child, client)` for one stdio MCP server.
+pub fn spawn_stdio_actor(
+    server_id: str,
+    pid: Option<i32>,
+    move child: mcp.process.Child,
+    move client: mcp.client.Client,
+) -> LiveStdioSlot needs { std.sys.Threads, std.sys.Process, std.sys.Clock } fails { UpstreamError } {
+    let ch: std.sync.Channel<StdioActorMsg> = std.sync.Channel.new(16u64)
+    let tx = ch.sink()
+    let boot = StdioActorBoot { child: move child, client: move client, rx: move ch }
+    let spawned = std.sys.Thread.spawn(move boot) { move b =>
+        let StdioActorBoot { child: c, client: cl, rx } = move b
+        loop {
+            let msg = match try rx.recv() {
+                .Ok(m) => m
+                .Err(_) => break
+            }
+            let StdioActorMsg { op, reply } = move msg
+            match move op {
+                .CallTool { name, args_raw, timeout_ms } => {
+                    let out = try { stdio_call_tool(mut c, mut cl, name, args_raw, timeout_ms)? }
+                    let tail = c.stderr_tail()
+                    let mapped: Result<mcp.Tool.Result, UpstreamError> = match move out {
+                        .Ok((tr, _)) => .Ok(tr)
+                        .Err(e) => .Err(e)
+                    }
+                    let _ = reply.send(.Tool { result: move mapped, stderr_tail: tail })
+                    std.sync.Sink.release(move reply)
+                }
+                .ReadResource { uri, timeout_ms } => {
+                    let out = try { stdio_read_resource(mut c, mut cl, uri, timeout_ms)? }
+                    let tail = c.stderr_tail()
+                    let mapped: Result<Vec<mcp.Resource.Contents>, UpstreamError> = match move out {
+                        .Ok((contents, _)) => .Ok(contents)
+                        .Err(e) => .Err(e)
+                    }
+                    let _ = reply.send(.Resource { result: move mapped, stderr_tail: tail })
+                    std.sync.Sink.release(move reply)
+                }
+                .GetPrompt { name, args, timeout_ms } => {
+                    let out = try { stdio_get_prompt(mut c, mut cl, name, args.view_of(), timeout_ms)? }
+                    let tail = c.stderr_tail()
+                    let mapped: Result<mcp.Prompt.Result, UpstreamError> = match move out {
+                        .Ok((pr, _)) => .Ok(pr)
+                        .Err(e) => .Err(e)
+                    }
+                    let _ = reply.send(.Prompt { result: move mapped, stderr_tail: tail })
+                    std.sync.Sink.release(move reply)
+                }
+                .Shutdown => {
+                    let _ = reply.send(.Closed)
+                    std.sync.Sink.release(move reply)
+                    break
+                }
+            }
+        }
+        let _ = c.close(mut cl)
+        std.sync.Channel.close_drain(move rx) { move item =>
+            let StdioActorMsg { op: _, reply } = move item
+            let _ = reply.try_send(.Closed)
+            std.sync.Sink.release(move reply)
+        }
+    }
+    match move spawned {
+        .Ok(thr) => LiveStdioSlot { server_id: server_id.clone(), pid, tx: move tx, thread: move thr }
+        .Err(err) => {
+            std.sync.Sink.release(move tx)
+            let std.sys.Thread.SpawnError { arg: b, .. } = move err
+            let StdioActorBoot { child: c, client: cl, rx } = move b
+            let _ = c.close(mut cl)
+            std.sync.Channel.close_drain(move rx) { move item =>
+                let StdioActorMsg { op: _, reply } = move item
+                let _ = reply.try_send(.Closed)
+                std.sync.Sink.release(move reply)
+            }
+            fail UpstreamError { message: "failed to spawn stdio actor thread" }
+        }
+    }
+}
+

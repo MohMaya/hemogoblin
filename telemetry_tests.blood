@@ -1,0 +1,69 @@
+namespace hemogoblin
+
+test "TrafficRing enforces capacity and returns newest first" {
+    let ring = TrafficRing.new(3u64)
+    for i in 0..5u64 {
+        let _ = ring.record(TrafficEntry {
+            seq: 0u64
+            timestamp_ms: i * 100
+            transport: .Http
+            server_id: "srv"
+            method: "tools/call"
+            target: "tool_$i"
+            status: .Ok
+            latency_us: i * 10
+            req_bytes: 10u64
+            res_bytes: 20u64
+            est_tokens: 5u64
+            request_preview: "req $i"
+            response_preview: "res $i"
+            error_message: .None
+        })
+    }
+    assert ring.len() == 3u64
+    let snap = ring.snapshot_newest_first()
+    assert snap.len() == 3
+    assert snap[0].target == "tool_4"
+    assert snap[0].seq == 5u64
+    assert snap[2].target == "tool_2"
+    assert snap[2].seq == 3u64
+}
+
+test "TrafficRing redacts bearer tokens and bounds huge previews" {
+    let huge = ""
+    for _ in 0..400 {
+        huge.push("abcdef0123")
+    }
+    let truncated = truncate_utf8(huge, 128u64)
+    assert truncated.len() <= 132u64
+    let redacted = redact_preview("{\"auth\":\"Bearer sk-live-secret12345\",\"ok\":true}")
+    assert !redacted.contains("sk-live-secret12345")
+    assert redacted.contains("Bearer ••••••••")
+}
+
+test "ServerMetrics computes p50 and p95 latency" {
+    let m = ServerMetrics.new()
+    for i in 1..=20u64 {
+        m.record_call(.Ok, i * 100u64, 10u64, 20u64, .None)
+    }
+    assert m.total_calls == 20u64
+    assert m.error_calls == 0u64
+    assert m.p50_us() == 1000u64
+    assert m.p95_us() == 1900u64
+    m.record_call(.Error, 5000u64, 5u64, 0u64, .Some("boom"))
+    assert m.error_calls == 1u64
+    assert m.last_error == .Some("boom")
+}
+
+test "parse_proc_status_rss_kb extracts VmRSS KiB" {
+    let sample = "Name:\themo\nPid:\t1234\nVmSize:\t  45120 kB\nVmRSS:\t   4608 kB\nThreads:\t2\n"
+    assert parse_proc_status_rss_kb(sample) == .Some(4608u64)
+    assert parse_proc_status_rss_kb("Name:\tother\n") == .None
+}
+
+test "read_process_rss_kb returns non-zero RSS for self on Linux" {
+    provide { std.sys.SystemFs } {
+        let assert .Some(kb) = read_process_rss_kb(.None)
+        assert kb > 0u64
+    }
+}

@@ -1,0 +1,168 @@
+namespace hemogoblin
+
+test "TOML config round-trips stdio and http servers with filters" {
+    let input = r#"
+[gateway]
+host = "127.0.0.1"
+port = 8420
+endpoint = "/gateway"
+separator = "::"
+theme = "light"
+hot_reload = false
+
+[servers.fs]
+name = "Local Files"
+enabled = true
+transport = "stdio"
+command = "node"
+args = ["server.js", "--root", "/tmp"]
+cwd = "/tmp"
+prefix = "files"
+auto_restart = true
+lazy_start = false
+
+[servers.fs.env]
+NODE_ENV = "production"
+API_KEY = "${LOCAL_KEY}"
+
+[servers.fs.filters]
+allow_tools = ["read_*", "list_*"]
+deny_tools = ["delete_*"]
+disabled_tools = ["list_hidden"]
+
+[servers.remote]
+name = "Remote API"
+transport = "http"
+url = "https://mcp.example.com/mcp"
+bearer_env = "REMOTE_TOKEN"
+
+[servers.remote.headers]
+X-Tenant = "acme"
+"#
+    let parsed = parse_toml(input)?
+    assert parsed.gateway.port == 8420u16
+    assert parsed.gateway.endpoint == "/gateway"
+    assert parsed.gateway.separator == "::"
+    assert parsed.gateway.theme == .Light
+    assert !parsed.gateway.hot_reload
+    assert parsed.servers.len() == 2
+
+    let encoded = encode_toml(parsed)
+    let reparsed = parse_toml(encoded)?
+    assert reparsed.gateway.port == parsed.gateway.port
+    assert reparsed.gateway.endpoint == parsed.gateway.endpoint
+    assert reparsed.gateway.theme == parsed.gateway.theme
+    assert reparsed.servers.len() == 2
+    assert reparsed.servers[0].id == "fs"
+    assert reparsed.servers[0].effective_prefix() == "files"
+    assert reparsed.servers[0].filters.disabled_tools == ["list_hidden"]
+    assert reparsed.servers[1].id == "remote"
+    assert reparsed.servers[1].effective_prefix() == "remote"
+}
+
+test "JSON config round-trips cleanly" {
+    let cfg = GatewayConfig {}
+    let env: Map<str, str> = Map.new()
+    env.insert("FOO", "bar")
+    cfg.servers.push(ServerConfig {
+        id: "alpha"
+        name: "Alpha Server"
+        transport: .Stdio { command: "python3", args: ["-m", "srv"], cwd: .None, env }
+        prefix: .Some("")
+        filters: FilterConfig { deny_tools: ["danger_*"] }
+    })
+    let json = encode_json(cfg)
+    let parsed = parse_json(json)?
+    assert parsed.servers.len() == 1
+    assert parsed.servers[0].id == "alpha"
+    assert parsed.servers[0].effective_prefix() == ""
+    assert parsed.servers[0].filters.deny_tools == ["danger_*"]
+}
+
+test "validation rejects duplicate ids, empty command, and bad port" {
+    let dup = r#"
+[servers.a]
+command = "echo"
+[servers.a]
+command = "cat"
+"#
+    assert (try parse_toml(dup)).is_err()
+
+    let bad_port = "[gateway]\nport = 0\n"
+    assert (try parse_toml(bad_port)).is_err()
+
+    let empty_cmd = "[servers.bad]\ntransport = \"stdio\"\ncommand = \"\"\n"
+    assert (try parse_toml(empty_cmd)).is_err()
+
+    let bad_url = "[servers.bad]\ntransport = \"http\"\nurl = \"ftp://nope\"\n"
+    assert (try parse_toml(bad_url)).is_err()
+}
+
+test "diff_configs classifies added, removed, transport, metadata, and unchanged servers" {
+    let old_toml = r#"
+[servers.keep]
+command = "keep-bin"
+
+[servers.meta]
+command = "meta-bin"
+name = "Old Name"
+
+[servers.reconn]
+command = "old-bin"
+
+[servers.gone]
+command = "gone-bin"
+"#
+    let new_toml = r#"
+[gateway]
+port = 9999
+
+[servers.keep]
+command = "keep-bin"
+
+[servers.meta]
+command = "meta-bin"
+name = "New Name"
+[servers.meta.filters]
+deny_tools = ["secret"]
+
+[servers.reconn]
+command = "new-bin"
+
+[servers.fresh]
+url = "https://example.com/mcp"
+"#
+    let d = diff_configs(parse_toml(old_toml)?, parse_toml(new_toml)?)
+    assert d.bind_changed
+    assert d.added == ["fresh"]
+    assert d.removed == ["gone"]
+    assert d.transport_changed == ["reconn"]
+    assert d.metadata_changed == ["meta"]
+    assert d.unchanged == ["keep"]
+}
+
+test "expand_env_vars resolves set variables and keeps unset placeholders" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HEMO_TOKEN", "s3cr3t")
+        assert expand_env_vars(r"Bearer ${HEMO_TOKEN} / ${MISSING_VAR}") == r"Bearer s3cr3t / ${MISSING_VAR}"
+    }
+}
+
+test "redact_headers masks sensitive header names" {
+    let h: Map<str, str> = Map.new()
+    h.insert("Authorization", "Bearer top-secret")
+    h.insert("X-API-Key", "abc123")
+    h.insert("X-Tenant", "acme")
+    let masked = redact_headers(h)
+    assert masked.lookup("Authorization") == .Some("••••••••")
+    assert masked.lookup("X-API-Key") == .Some("••••••••")
+    assert masked.lookup("X-Tenant") == .Some("acme")
+}
+
+test "starter_toml parses as valid default config" {
+    let cfg = parse_toml(starter_toml())?
+    assert cfg.gateway.host == "127.0.0.1"
+    assert cfg.gateway.port == 7420u16
+    assert cfg.gateway.endpoint == "/mcp"
+    assert cfg.servers.is_empty()
+}

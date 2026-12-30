@@ -1,0 +1,120 @@
+namespace hemogoblin
+
+test "parse_opencode_json handles local and remote servers" {
+    let raw = r#"{
+  "mcp": {
+    "filesystem": {
+      "type": "local",
+      "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "."],
+      "environment": { "LOG_LEVEL": "warn" },
+      "enabled": true
+    },
+    "docs": {
+      "type": "remote",
+      "url": "https://mcp.context7.com/mcp",
+      "headers": { "Authorization": "Bearer abc" },
+      "enabled": false
+    }
+  }
+}"#
+    let res = parse_opencode_json(raw)
+    assert res.warnings.is_empty()
+    assert res.servers.len() == 2
+    assert res.servers[0].id == "filesystem"
+    assert res.servers[0].enabled
+    match res.servers[0].transport {
+        .Stdio { command, args, env, .. } => {
+            assert command == "npx"
+            assert args.len() == 3
+            assert env.lookup("LOG_LEVEL") == .Some("warn")
+        }
+        .Http { .. } => assert false
+    }
+    assert res.servers[1].id == "docs"
+    assert !res.servers[1].enabled
+}
+
+test "parse_claude_json and parse_cursor_json import mcpServers" {
+    let raw = r#"{
+  "mcpServers": {
+    "github": {
+      "command": "gh-mcp",
+      "args": ["--readonly"],
+      "env": { "GITHUB_TOKEN": "${GH_TOKEN}" }
+    },
+    "linear": {
+      "url": "https://mcp.linear.app/sse"
+    }
+  }
+}"#
+    let claude = parse_claude_json(raw)
+    assert claude.source == .ClaudeDesktop
+    assert claude.servers.len() == 2
+    let cursor = parse_cursor_json(raw)
+    assert cursor.source == .Cursor
+    assert cursor.servers.len() == 2
+}
+
+test "parse_vscode_json supports servers and nested mcp.servers" {
+    let v1 = r#"{
+  "servers": {
+    "sqlite": { "type": "stdio", "command": "uvx", "args": ["mcp-server-sqlite"] },
+    "remote": { "type": "http", "url": "https://example.com/mcp" }
+  }
+}"#
+    let r1 = parse_vscode_json(v1)
+    assert r1.servers.len() == 2
+
+    let v2 = r#"{
+  "mcp": {
+    "servers": {
+      "nested": { "command": "my-mcp" }
+    }
+  }
+}"#
+    let r2 = parse_vscode_json(v2)
+    assert r2.servers.len() == 1
+    assert r2.servers[0].id == "nested"
+}
+
+test "malformed import JSON produces warnings without panicking" {
+    let res = parse_opencode_json("{not valid json")
+    assert res.servers.is_empty()
+    assert !res.warnings.is_empty()
+}
+
+test "merge_imported_servers respects overwrite flag" {
+    let cfg = GatewayConfig {}
+    cfg.servers.push(ServerConfig {
+        id: "dup"
+        name: "Original"
+        transport: .Stdio { command: "old-cmd" }
+    })
+    let incoming: Vec<ServerConfig> = [
+        ServerConfig { id: "dup", name: "Updated", transport: .Stdio { command: "new-cmd" } },
+        ServerConfig { id: "brand_new", name: "Fresh", transport: .Http { url: "https://example.com/mcp" } },
+    ]
+    let skip_sum = merge_imported_servers(mut cfg, incoming, false)
+    assert skip_sum.added == ["brand_new"]
+    assert skip_sum.skipped == ["dup"]
+    assert cfg.servers[0].name == "Original"
+
+    let incoming2: Vec<ServerConfig> = [
+        ServerConfig { id: "dup", name: "Updated", transport: .Stdio { command: "new-cmd" } },
+    ]
+    let ow_sum = merge_imported_servers(mut cfg, incoming2, true)
+    assert ow_sum.updated == ["dup"]
+    assert cfg.servers[0].name == "Updated"
+}
+
+test "generate_client_snippet emits valid JSON for all clients" {
+    let sources: [ImportSource; 4] = [.OpenCode, .ClaudeDesktop, .Cursor, .VsCode]
+    for src in sources {
+        let http_snip = generate_client_snippet(src, "127.0.0.1", 7420u16, "/mcp", false)
+        assert (try std.json.Doc.parse(http_snip)).is_ok()
+        assert http_snip.contains("http://127.0.0.1:7420/mcp")
+        let stdio_snip = generate_client_snippet(src, "127.0.0.1", 7420u16, "/mcp", true)
+        assert (try std.json.Doc.parse(stdio_snip)).is_ok()
+        assert stdio_snip.contains("hemogoblin")
+    }
+}
