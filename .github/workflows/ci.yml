@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check-test-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      BLOOD_VERSION: v0.0.28
+      BLOOD_TARBALL: blood-0.0.28-linux-x86_64.tar.gz
+      BLOOD_CC: clang-20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang 20 (C23 #embed)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-20
+          clang-20 --version
+
+      - name: Cache Blood toolchain and package cache
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-v0.0.28-linux-x86_64-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-v0.0.28-linux-x86_64-
+
+      - name: Install Blood v0.0.28
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            TMPDIR="$(mktemp -d)"
+            trap 'rm -rf "$TMPDIR"' EXIT
+            BASE="https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}"
+            curl -fsSL "$BASE/${BLOOD_TARBALL}" -o "$TMPDIR/${BLOOD_TARBALL}"
+            curl -fsSL "$BASE/SHA256SUMS.txt" -o "$TMPDIR/SHA256SUMS.txt"
+            (cd "$TMPDIR" && grep " ${BLOOD_TARBALL}$" SHA256SUMS.txt | sha256sum -c -)
+            mkdir -p "$HOME/.blood/v0.0.28" "$HOME/.blood/bin" "$TMPDIR/extract"
+            tar -xzf "$TMPDIR/${BLOOD_TARBALL}" -C "$TMPDIR/extract"
+            EXTRACTED="$(find "$TMPDIR/extract" -mindepth 1 -maxdepth 2 -type f -name blood | head -n 1)"
+            cp -a "$(dirname "$EXTRACTED")"/. "$HOME/.blood/v0.0.28/"
+            ln -sf "$HOME/.blood/v0.0.28/blood" "$HOME/.blood/bin/blood"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure Blood is on PATH
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch packages
+        run: blood pkg fetch
+
+      - name: Type check
+        run: blood check
+
+      - name: Run test suite
+        run: blood test --show-output
+
+      - name: Build release binary
+        run: |
+          mkdir -p target
+          blood build --release -o target/hemogoblin
+          ls -lh target/hemogoblin
+
+      - name: Smoke-test CLI
+        run: |
+          ./target/hemogoblin --version
+          ./target/hemogoblin --help
