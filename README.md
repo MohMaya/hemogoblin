@@ -15,6 +15,7 @@
   </p>
 
   <p>
+    <a href="https://github.com/MohMaya/hemogoblin/actions/workflows/ci.yml"><img src="https://github.com/MohMaya/hemogoblin/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square" alt="License: MIT" /></a>
     <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.28"><img src="https://img.shields.io/badge/Blood-v0.0.28-e8605b.svg?style=flat-square" alt="Blood v0.0.28" /></a>
     <img src="https://img.shields.io/badge/binary-7.7%20MB-1c1c1c.svg?style=flat-square" alt="Release binary 7.7 MB" />
