@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Custom cover banner, UI preview visuals, vector emblem, and OSS community templates (`CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, issue and PR templates).
 
+### Changed
+- Reorganized repository layout into `src/` (`config/`, `gateway/`, `ui/`, `main.blood`), `tests/`, and `examples/`.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

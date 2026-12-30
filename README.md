@@ -83,7 +83,7 @@ Hemogoblin ships with a native GPU-rendered desktop UI built with Blood's `pkg/u
 | **Import** | One-click discovery and merge from OpenCode, Claude Desktop, Cursor, and VS Code |
 | **Settings** | Namespace separator, hot-reload toggle, Dark/Light theme switcher, and About info |
 
-*Note: On headless Linux hosts without a Wayland/X11 + Vulkan display, all 6 panes and both modals (`⌘K` Quick-Find and Add Server) are tested headlessly via Blood's `ui.FakeShell` in [`ui_tests.blood`](ui_tests.blood).*
+*Note: On headless Linux hosts without a Wayland/X11 + Vulkan display, all 6 panes and both modals (`⌘K` Quick-Find and Add Server) are tested headlessly via Blood's `ui.FakeShell` in [`tests/ui_tests.blood`](tests/ui_tests.blood).*
 
 ## Features
 
@@ -255,7 +255,7 @@ Point any Streamable HTTP client at `http://127.0.0.1:7420/mcp`, or wire `stdio`
 
 ## Configuration
 
-Hemogoblin reads `.toml` or `.json` files (see [`hemogoblin.example.toml`](hemogoblin.example.toml)). `${VAR}` placeholders in commands, args, cwd, env values, URLs, and headers expand from the process environment (unset variables remain literal).
+Hemogoblin reads `.toml` or `.json` files (see [`examples/hemogoblin.example.toml`](examples/hemogoblin.example.toml)). `${VAR}` placeholders in commands, args, cwd, env values, URLs, and headers expand from the process environment (unset variables remain literal).
 
 ```toml
 [gateway]
@@ -329,16 +329,30 @@ blood build --release -o target/hemogoblin
 
 ## Project Layout
 
-| Module | Description |
-| --- | --- |
-| [`config.blood`](config.blood) | TOML/JSON parsing, atomic persistence, validation, diffing, `${VAR}` expansion |
-| [`importer.blood`](importer.blood) | OpenCode, Claude Desktop, Cursor, and VS Code config parsers & discovery |
-| [`router.blood`](router.blood) | Glob filtering, namespacing, collision disambiguation, token estimation, `mcp.Catalog` compilation |
-| [`telemetry.blood`](telemetry.blood) | Bounded redacted traffic ring, latency percentiles, `/proc/<pid>/status` RSS reader |
-| [`upstream.blood`](upstream.blood) | Pooled `stdio` actor threads + HTTP client configuration & inventory discovery |
-| [`gateway.blood`](gateway.blood) | `GatewayEngine`, Streamable HTTP server (`/mcp`, `/health`, `/api/status`), `stdio` runner, `pkg/watch` hot reload |
-| [`ui_theme.blood`](ui_theme.blood) · [`ui_state.blood`](ui_state.blood) · [`ui_sidebar.blood`](ui_sidebar.blood) · [`ui_panes.blood`](ui_panes.blood) · [`ui_inspector.blood`](ui_inspector.blood) · [`ui_modals.blood`](ui_modals.blood) · [`ui_app.blood`](ui_app.blood) | Native `anomalyco/hex`-inspired desktop UI (`pkg/ui`) |
-| [`main.blood`](main.blood) | CLI entrypoint (`ui`, `serve`, `stdio`, `import`, `inspect`, `init`) |
+```text
+hemogoblin/
+├── src/
+│   ├── main.blood              # CLI entrypoint (ui, serve, stdio, import, inspect, init)
+│   ├── config/
+│   │   ├── config.blood        # TOML/JSON parsing, atomic persistence, validation, diffing, ${VAR} expansion
+│   │   └── importer.blood      # OpenCode, Claude Desktop, Cursor, and VS Code config parsers & discovery
+│   ├── gateway/
+│   │   ├── gateway.blood       # GatewayEngine, Streamable HTTP (/mcp, /health, /api/status), stdio, hot reload
+│   │   ├── router.blood        # Glob filtering, namespacing, collision disambiguation, token estimation
+│   │   ├── telemetry.blood     # Bounded redacted traffic ring, latency percentiles, /proc RSS reader
+│   │   └── upstream.blood      # Pooled stdio actor threads + HTTP client discovery
+│   └── ui/                     # Native anomalyco/hex-inspired desktop UI (pkg/ui)
+│       ├── app.blood           # Runner loop & GatewayEngine sync
+│       ├── inspector.blood     # Live JSON-RPC split-view inspector
+│       ├── modals.blood        # ⌘K Quick-Find, Add Server modal, shell, toasts
+│       ├── panes.blood         # Overview, Servers, Tools & Context, Import, Settings
+│       ├── sidebar.blood       # 216 pt navigation sidebar & footer status pill
+│       ├── state.blood         # Elm-style UI state & reducer
+│       └── theme.blood         # Dark & Light OpenCode v2 / Hex design tokens
+├── tests/                      # Unit, live Python stdio MCP, and headless ui.FakeShell tests
+├── examples/                   # Sample configuration (hemogoblin.example.toml)
+└── docs/assets/                # Cover banner, UI previews, and vector emblem
+```
 
 ## Contributing & Community
 

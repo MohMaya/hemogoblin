@@ -31,18 +31,20 @@ Quick smoke checks against the built binary:
 
 ## Architecture
 
-Hemogoblin uses a flat package layout matching `blood new`:
+Hemogoblin separates source modules, tests, examples, and documentation cleanly:
 
-| File(s) | Responsibility |
+| Path | Responsibility |
 | --- | --- |
-| `config.blood`, `config_tests.blood` | TOML/JSON parsing, atomic persistence, validation, diffing, `${VAR}` expansion |
-| `importer.blood`, `importer_tests.blood` | OpenCode, Claude Desktop, Cursor, and VS Code config parsers & discovery |
-| `router.blood`, `router_tests.blood` | Glob filtering, namespacing, collision disambiguation, token estimation, `mcp.Catalog` compilation |
-| `telemetry.blood`, `telemetry_tests.blood` | Bounded redacted traffic ring, `p50`/`p95` latency percentiles, `/proc/<pid>/status` RSS reader |
-| `upstream.blood` | Pooled `stdio` subprocess actor threads + HTTP client configuration and discovery |
-| `gateway.blood`, `gateway_tests.blood` | `GatewayEngine`, Streamable HTTP server (`/mcp`, `/health`, `/api/status`), `stdio` runner, `pkg/watch` hot reload |
-| `ui_*.blood`, `ui_tests.blood` | Native `anomalyco/hex`-inspired desktop UI (`pkg/ui`) and headless `ui.FakeShell` tests |
-| `main.blood` | CLI entrypoint (`ui`, `serve`, `stdio`, `import`, `inspect`, `init`) |
+| `src/main.blood` | CLI entrypoint (`ui`, `serve`, `stdio`, `import`, `inspect`, `init`) |
+| `src/config/config.blood` | TOML/JSON parsing, atomic persistence, validation, diffing, `${VAR}` expansion |
+| `src/config/importer.blood` | OpenCode, Claude Desktop, Cursor, and VS Code config parsers & discovery |
+| `src/gateway/router.blood` | Glob filtering, namespacing, collision disambiguation, token estimation, `mcp.Catalog` compilation |
+| `src/gateway/telemetry.blood` | Bounded redacted traffic ring, `p50`/`p95` latency percentiles, `/proc/<pid>/status` RSS reader |
+| `src/gateway/upstream.blood` | Pooled `stdio` subprocess actor threads + HTTP client configuration and discovery |
+| `src/gateway/gateway.blood` | `GatewayEngine`, Streamable HTTP server (`/mcp`, `/health`, `/api/status`), `stdio` runner, `pkg/watch` hot reload |
+| `src/ui/` | Native `anomalyco/hex`-inspired desktop UI (`pkg/ui`: `theme`, `state`, `sidebar`, `panes`, `inspector`, `modals`, `app`) |
+| `tests/*_tests.blood` | Unit, integration (including live Python `stdio` MCP subprocess), and headless `ui.FakeShell` tests |
+| `examples/` | Sample configuration (`hemogoblin.example.toml`) |
 
 ## Engineering Conventions
 
@@ -50,11 +52,11 @@ Hemogoblin uses a flat package layout matching `blood new`:
 - **Keep `stdio` stdout clean:** when running `hemogoblin stdio`, logs and diagnostics must go exclusively to `stderr` so JSON-RPC framing on `stdout` is never corrupted.
 - **Verify signatures against Blood directly:** use `blood map --sig <pkg>` and `blood show --docs <sym>` rather than guessing APIs across Blood releases.
 - **Redact secrets everywhere:** never log or expose raw bearer tokens or secret headers in the traffic inspector, UI previews, or tests.
-- **Keep changes tested:** add focused unit tests in the matching `*_tests.blood` file and ensure `blood check` and `blood test --show-output` pass.
+- **Keep changes tested:** add focused unit tests in the matching `tests/*_tests.blood` file and ensure `blood check` and `blood test --show-output` pass.
 - **No build artifacts or secrets:** never commit `target/`, `.blood/`, `hemogoblin.toml`, or temporary scratch files.
 
 ## Pull Requests
 
 1. Keep PRs focused on a single bug fix, feature, or documentation improvement.
 2. Describe the motivation, behavioral change, and exact verification commands run.
-3. For UI changes, verify both Dark and Light themes in `ui_tests.blood` (and describe desktop rendering verification if tested on a Wayland/X11/macOS display).
+3. For UI changes, verify both Dark and Light themes in `tests/ui_tests.blood` (and describe desktop rendering verification if tested on a Wayland/X11/macOS display).
