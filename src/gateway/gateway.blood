@@ -246,6 +246,20 @@ pub fn GatewayEngine.shutdown_stdio_all(eng: GatewayEngine) {
     Vec.drain_with(move drained) { move slot => shutdown_stdio_slot(move slot) }
 }
 
+/// Joins all background OAuth login worker threads during shutdown.
+pub fn GatewayEngine.shutdown_oauth_all(eng: GatewayEngine) {
+    let drained: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    std.sync.Shared.with_mutex(eng.oauth_threads) { mut threads =>
+        while threads.len_linear() > 0 {
+            match try threads.pop_linear() {
+                .Ok(thr) => drained.push_linear(move thr)
+                .Err(_) => break
+            }
+        }
+    }
+    Vec.drain_with(move drained) { move thr => std.sys.Thread.join(move thr) }
+}
+
 priv fn take_stdio_slot(eng: GatewayEngine, server_id: str) -> Option<LiveStdioSlot> {
     let found: Option<LiveStdioSlot> = .None
     std.sync.Shared.with_mutex(eng.stdio_pool) { mut pool =>
@@ -695,7 +709,7 @@ pub fn GatewayEngine.connect_server_with_env(
             let store_path = ""
             std.sync.Shared.with_mutex(eng.state) { mut st =>
                 store_path = st.oauth_store_path.clone()
-                if st.oauth_records.get_view(server_id) is .Some(r) {
+                if st.oauth_records.get_view(server_id) is .Some(r) && stored_record_matches_url(r, url) {
                     stored_opt = .Some(r.clone_val())
                 }
             }
@@ -1252,12 +1266,52 @@ pub fn GatewayEngine.apply_config_with_env(
     validate_config(new_cfg)?
     let dbg_on = new_cfg.gateway.debug || eng.is_debug_enabled()
     let sp = DebugSpan.begin(dbg_on)
+    let now_s = now_unix_secs()
     let diff = ConfigDiff {}
+    let purge_oauth_ids: Vec<str> = []
+    let store_path = ""
     std.sync.Shared.with_mutex(eng.state) { mut st =>
+        store_path = st.oauth_store_path.clone()
         diff = diff_configs(st.config, new_cfg)
+        for id in diff.removed {
+            purge_oauth_ids.push(id.clone())
+        }
+        for id in diff.transport_changed {
+            let old_url_opt: Option<str> = .None
+            for os in st.config.servers {
+                if os.id == id {
+                    if os.transport is .Http { url, .. } {
+                        old_url_opt = .Some(url.clone())
+                    }
+                    break
+                }
+            }
+            let new_url_opt: Option<str> = .None
+            for ns in new_cfg.servers {
+                if ns.id == id {
+                    if ns.transport is .Http { url, .. } {
+                        new_url_opt = .Some(url.clone())
+                    }
+                    break
+                }
+            }
+            let endpoint_changed = match (old_url_opt, new_url_opt) {
+                (.Some(ou), .Some(nu)) => normalize_endpoint_key(ou) != normalize_endpoint_key(nu)
+                (.None, .None) => false
+                _ => true
+            }
+            if endpoint_changed {
+                purge_oauth_ids.push(id.clone())
+            }
+        }
         st.debug.configure(new_cfg.gateway.debug, new_cfg.gateway.debug_log, new_cfg.gateway.debug_capacity)
         st.config = new_cfg.clone_val()
         st.last_reload_error = .None
+        for id in purge_oauth_ids {
+            st.oauth_records.remove(id)
+            st.http_clients.remove(id)
+            st.inventories.remove(id)
+        }
         for id in diff.removed {
             st.statuses.remove(id)
             st.auth.remove(id)
@@ -1267,21 +1321,47 @@ pub fn GatewayEngine.apply_config_with_env(
             st.http_clients.remove(id)
             st.mocks.remove(id)
         }
+        for id in diff.transport_changed {
+            if purge_oauth_ids.contains(id) {
+                for s in new_cfg.servers {
+                    if s.id == id {
+                        st.auth.insert(id.clone(), compute_static_auth_info(s, parent_env, .None, now_s))
+                        break
+                    }
+                }
+            }
+        }
         for id in diff.added {
             st.statuses.insert(id.clone(), .Stopped)
             st.metrics.insert(id.clone(), ServerMetrics.new())
             for s in new_cfg.servers {
                 if s.id == id {
-                    let rec_opt: Option<StoredOAuthRecord> = match st.oauth_records.get_view(id) {
-                        .Some(r) => .Some(r.clone_val())
-                        .None => .None
+                    let rec_opt: Option<StoredOAuthRecord> = match s.transport {
+                        .Http { url, .. } => match st.oauth_records.get_view(id) {
+                            .Some(r) if stored_record_matches_url(r, url) => .Some(r.clone_val())
+                            _ => .None
+                        }
+                        .Stdio { .. } => .None
                     }
-                    st.auth.insert(id.clone(), compute_static_auth_info(s, parent_env, rec_opt, 0i64))
+                    st.auth.insert(id.clone(), compute_static_auth_info(s, parent_env, rec_opt, now_s))
                     break
                 }
             }
         }
         let _ = try st.rebuild_catalog()
+    }
+    if !purge_oauth_ids.is_empty() {
+        std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+            for id in purge_oauth_ids {
+                let next = match gm.get_view(id) { .Some(v) => v + 1u64, .None => 1u64 }
+                gm.insert(id.clone(), next)
+            }
+        }
+        if !store_path.is_empty() {
+            for id in purge_oauth_ids {
+                let _ = try delete_oauth_record(store_path, id)
+            }
+        }
     }
     for id in diff.removed {
         eng.stop_stdio_server(id)
@@ -1604,24 +1684,59 @@ priv fn run_oauth_worker(
 
         match move flow_res {
             .Ok(rec) => {
+                let still_current = !eng.should_stop() && std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+                    match gm.get_view(server_id) {
+                        .Some(cur) => cur == my_gen
+                        .None => false
+                    }
+                }
+                if !still_current {
+                    return
+                }
                 let save_res = try upsert_oauth_record(resolved_store, server_id, rec.clone_val())
                 let _ = save_res
-                std.sync.Shared.with_mutex(eng.state) { mut st =>
-                    st.oauth_store_path = resolved_store.clone()
-                    st.oauth_records.insert(server_id.clone(), rec.clone_val())
-                    st.auth.insert(server_id.clone(), ServerAuthInfo {
-                        kind: .OAuth
-                        status: .Authenticated
-                        account_label: srv.account.clone()
-                        scope: rec.scope.clone()
-                        expires_at_secs: rec.expires_at_secs
-                        has_refresh_token: rec.refresh_token.is_some()
-                        issuer: .Some(rec.issuer.clone())
-                    })
-                    st.revision = st.revision + 1
+                let still_after_save = !eng.should_stop() && std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+                    match gm.get_view(server_id) {
+                        .Some(cur) => cur == my_gen
+                        .None => false
+                    }
                 }
-                eng.record_debug("oauth", "oauth.login", server_id, "ok", DebugSample {}, "authenticated")
-                eng.connect_server_with_env(server_id, parent_env)
+                if !still_after_save {
+                    let _ = try delete_oauth_record(resolved_store, server_id)
+                    return
+                }
+                let applied = std.sync.Shared.with_mutex(eng.state) { mut st =>
+                    let matches_cfg = false
+                    for s in st.config.servers {
+                        if s.id == server_id {
+                            if s.transport is .Http { url: cur_url, .. } && stored_record_matches_url(rec, cur_url) {
+                                matches_cfg = true
+                            }
+                            break
+                        }
+                    }
+                    if !matches_cfg {
+                        false
+                    } else {
+                        st.oauth_store_path = resolved_store.clone()
+                        st.oauth_records.insert(server_id.clone(), rec.clone_val())
+                        st.auth.insert(server_id.clone(), ServerAuthInfo {
+                            kind: .OAuth
+                            status: .Authenticated
+                            account_label: srv.account.clone()
+                            scope: rec.scope.clone()
+                            expires_at_secs: rec.expires_at_secs
+                            has_refresh_token: rec.refresh_token.is_some()
+                            issuer: .Some(rec.issuer.clone())
+                        })
+                        st.revision = st.revision + 1
+                        true
+                    }
+                }
+                if applied {
+                    eng.record_debug("oauth", "oauth.login", server_id, "ok", DebugSample {}, "authenticated")
+                    eng.connect_server_with_env(server_id, parent_env)
+                }
             }
             .Err(oe) => {
                 let still_current = std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
@@ -1673,7 +1788,15 @@ pub fn GatewayEngine.start_oauth_login(
         })
         st.revision = st.revision + 1
     }
-    let w_eng = eng.share()
+    // Give the worker an isolated empty oauth_threads handle so joining cannot self-deadlock.
+    let empty_othreads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let w_eng = GatewayEngine {
+        state: eng.state.share()
+        stdio_pool: eng.stdio_pool.share()
+        stop_flag: eng.stop_flag.share()
+        auth_gens: eng.auth_gens.share()
+        oauth_threads: std.sync.Shared.new_mutex(move empty_othreads)
+    }
     let sid = server_id.clone()
     let env_snap = snapshot_env()
     let spawned = std.sys.Thread.spawn((move w_eng, sid, my_gen, env_snap, resolved_store)) { move args_tup =>
@@ -1748,7 +1871,7 @@ pub fn GatewayEngine.add_server_account(
         }
         let clean_hdrs: Map<str, str> = Map.new()
         for (hk, hv) in headers.entries() {
-            if std.text.ascii_lower_str(hk) != "authorization" {
+            if !is_secret_header_name(hk) {
                 clean_hdrs.insert(hk.clone(), hv.clone())
             }
         }

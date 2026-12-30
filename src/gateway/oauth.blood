@@ -246,45 +246,81 @@ pub fn load_oauth_store(path: str) -> Map<str, StoredOAuthRecord> needs { std.sy
     }
 }
 
-/// Atomically writes the OAuth token store and locks file permissions to `0600` on macOS.
+priv fn ensure_oauth_store_dir(path: str) needs { std.sys.Fs } fails { ConfigError } {
+    try {
+        if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    } catch {
+        e => fail ConfigError { message: "failed to create oauth token store directory for '$path': ${e.kind}" }
+    }
+}
+
+/// Atomically writes the OAuth token store with owner-only `0600` permissions on macOS and Linux.
 pub fn save_oauth_store(
     path: str,
     records: Map<str, StoredOAuthRecord>,
 ) needs { std.sys.Fs, ProcessMetricsSys } fails { ConfigError } {
     let encoded = encode_oauth_store_json(records)
-    let bytes: [u8] = encoded
-    try {
-        if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
-            std.sys.Fs.make_dir_all(parent)?
-        }
-        std.sys.Fs.write_atomic(path, bytes)?
-    } catch {
-        e => fail ConfigError { message: "failed to write oauth token store '$path': ${e.kind}" }
+    ensure_oauth_store_dir(path)?
+    if !write_private_file(path, encoded) {
+        fail ConfigError { message: "failed to write private oauth token store '$path'" }
     }
-    harden_private_file(path)
 }
 
-/// Inserts or updates a single server's OAuth record in the private store.
+/// Inserts or updates a single server's OAuth record in the locked private store.
 pub fn upsert_oauth_record(
     path: str,
     server_id: str,
     rec: StoredOAuthRecord,
 ) needs { std.sys.Fs, ProcessMetricsSys } fails { ConfigError } {
-    let records = load_oauth_store(path)
-    records.insert(server_id.clone(), rec.clone_val())
-    save_oauth_store(path, records)?
+    ensure_oauth_store_dir(path)?
+    let lock_path = "$path.lock"
+    let lock_res = try {
+        std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive) {
+            let records = load_oauth_store(path)
+            records.insert(server_id.clone(), rec.clone_val())
+            try save_oauth_store(path, records)
+        }?
+    }
+    match lock_res {
+        .Ok(.Ok(())) => ()
+        .Ok(.Err(ce)) => fail ce
+        .Err(io_err) => fail ConfigError { message: "failed to lock oauth token store '$path': ${io_err.kind}" }
+    }
 }
 
-/// Removes a single server's OAuth record from the private store.
+/// Removes a single server's OAuth record from the locked private store.
 pub fn delete_oauth_record(
     path: str,
     server_id: str,
 ) needs { std.sys.Fs, ProcessMetricsSys } fails { ConfigError } {
-    let records = load_oauth_store(path)
-    if records.contains(server_id) {
-        records.remove(server_id)
-        save_oauth_store(path, records)?
+    let lock_path = "$path.lock"
+    if !(std.sys.Fs.exists(path) ?? false) && !(std.sys.Fs.exists(lock_path) ?? false) {
+        return
     }
+    ensure_oauth_store_dir(path)?
+    let lock_res = try {
+        std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive) {
+            let records = load_oauth_store(path)
+            if records.contains(server_id) {
+                records.remove(server_id)
+                try save_oauth_store(path, records)
+            } else {
+                Result.Ok(())
+            }
+        }?
+    }
+    match lock_res {
+        .Ok(.Ok(())) => ()
+        .Ok(.Err(ce)) => fail ce
+        .Err(io_err) => fail ConfigError { message: "failed to lock oauth token store '$path': ${io_err.kind}" }
+    }
+}
+
+/// Returns true when a stored OAuth record is bound to the same normalized MCP endpoint URL.
+pub fn stored_record_matches_url(rec: StoredOAuthRecord, url: str) -> bool {
+    !rec.endpoint_url.trim().is_empty() && normalize_endpoint_key(rec.endpoint_url) == normalize_endpoint_key(url)
 }
 
 /// Finds the first header name that appears to carry an API key or auth credential.
@@ -311,8 +347,8 @@ pub fn compute_static_auth_info(
             status: .NotRequired
             account_label: srv.account.clone()
         }
-        .Http { headers, bearer_env, .. } => {
-            if stored is .Some(rec) {
+        .Http { url, headers, bearer_env, .. } => {
+            if stored is .Some(rec) && stored_record_matches_url(rec, url) {
                 let action = try mcp.oauth.token_action(
                     .Some(rec.to_token_set()),
                     now_secs,
@@ -377,6 +413,179 @@ priv fn join_spaces(items: [str]) -> str {
         out.push(items[i])
     }
     out
+}
+
+priv fn extract_url_scheme_and_host(url: str) -> Option<(str, str)> {
+    let trimmed = url.trim()
+    let (scheme, rest) = if trimmed.starts_with("https://") {
+        ("https", trimmed[8..trimmed.len()].clone())
+    } else if trimmed.starts_with("http://") {
+        ("http", trimmed[7..trimmed.len()].clone())
+    } else {
+        return .None
+    }
+    let rb: [u8] = rest
+    let auth_end = rb.len()
+    for i in 0..rb.len() {
+        let ch = rb[i]
+        if ch == '/' || ch == '?' || ch == '#' {
+            auth_end = i
+            break
+        }
+        if ch == '@' || ch == '\\' || ch <= ' ' {
+            return .None
+        }
+    }
+    if auth_end == 0u64 {
+        return .None
+    }
+    let authority = std.text.ascii_lower_str(rest[0..auth_end].clone())
+    if authority.starts_with("[") {
+        match try authority.find_from("]", 1u64) {
+            .Ok(close_idx) => {
+                if close_idx == 1u64 {
+                    return .None
+                }
+                let after = close_idx + 1u64
+                if after < authority.len() {
+                    let ab: [u8] = authority
+                    if ab[after] != ':' {
+                        return .None
+                    }
+                }
+                .Some((scheme, authority[0..after].clone()))
+            }
+            .Err(_) => .None
+        }
+    } else {
+        match try authority.find_from(":", 0u64) {
+            .Ok(colon_idx) => {
+                if colon_idx == 0u64 {
+                    .None
+                } else {
+                    .Some((scheme, authority[0..colon_idx].clone()))
+                }
+            }
+            .Err(_) => .Some((scheme, authority))
+        }
+    }
+}
+
+priv fn parse_strict_ipv4(host: str) -> Option<(u8, u8, u8, u8)> {
+    let bytes: [u8] = host
+    let octets: Vec<u16> = []
+    let idx: u64 = 0u64
+    let seg_len: u64 = 0u64
+    let val: u16 = 0u16
+    let leading_zero = false
+    while idx <= bytes.len() {
+        let at_end = idx == bytes.len()
+        if at_end || bytes[idx] == '.' {
+            if seg_len == 0u64 || seg_len > 3u64 || (leading_zero && seg_len > 1u64) || val > 255u16 {
+                return .None
+            }
+            octets.push(val)
+            seg_len = 0u64
+            val = 0u16
+            leading_zero = false
+        } else {
+            let b = bytes[idx]
+            if b < '0' || b > '9' {
+                return .None
+            }
+            if seg_len >= 3u64 {
+                return .None
+            }
+            if seg_len == 0u64 && b == '0' {
+                leading_zero = true
+            }
+            val = val * 10u16 + (b - '0').to_u16()
+            seg_len = seg_len + 1u64
+        }
+        idx = idx + 1u64
+    }
+    if octets.len() != 4u64 {
+        return .None
+    }
+    .Some((octets[0].to_u8(), octets[1].to_u8(), octets[2].to_u8(), octets[3].to_u8()))
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 { return false }
+    for ch in b {
+        if ch < '0' || ch > '9' { return false }
+    }
+    true
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") || host == "[::1]" {
+        return true
+    }
+    match parse_strict_ipv4(host) {
+        .Some((127u8, _, _, _)) => true
+        _ => false
+    }
+}
+
+priv fn is_loopback_or_private_host(host: str) -> bool {
+    if host.is_empty() || is_loopback_host(host) {
+        return true
+    }
+    if host == "0.0.0.0" || host == "[::]" || host == "[0:0:0:0:0:0:0:0]" {
+        return true
+    }
+    if host.starts_with("[fc") || host.starts_with("[fd") || host.starts_with("[fe80") || host.starts_with("[::ffff:") || host.starts_with("[0:0:0:0:0:ffff:") {
+        return true
+    }
+    if host.starts_with("[") {
+        // Non-loopback IPv6 literals are disallowed for remote OAuth discovery.
+        return false
+    }
+    if !host.contains(".") || host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".") {
+        return true
+    }
+    match parse_strict_ipv4(host) {
+        .Some((a, b, _, _)) => {
+            a == 0u8
+                || a == 10u8
+                || a == 127u8
+                || (a == 169u8 && b == 254u8)
+                || (a == 172u8 && b >= 16u8 && b <= 31u8)
+                || (a == 192u8 && b == 168u8)
+                || (a == 100u8 && b >= 64u8 && b <= 127u8)
+        }
+        .None => {
+            // Reject alternative IPv4 notations (octal/hex/shortened) whose last label is numeric or 0x-prefixed.
+            let hb: [u8] = host
+            let last_dot: u64 = 0u64
+            for i in 0..hb.len() {
+                if hb[i] == '.' { last_dot = i + 1u64 }
+            }
+            let last_label = host[last_dot..host.len()].clone()
+            is_all_digits(last_label) || last_label.starts_with("0x")
+        }
+    }
+}
+
+/// Validates an OAuth discovery, registration, authorization, or token URL against SSRF.
+/// Remote MCP endpoints require `https://` and a public host; loopback MCP endpoints may use loopback URLs.
+pub fn is_safe_oauth_discovery_url(mcp_endpoint_url: str, candidate_url: str) -> bool {
+    let .Some((cand_scheme, cand_host)) = extract_url_scheme_and_host(candidate_url) else {
+        return false
+    }
+    if cand_scheme != "https" && cand_scheme != "http" {
+        return false
+    }
+    let mcp_is_loopback = match extract_url_scheme_and_host(mcp_endpoint_url) {
+        .Some((ms, mh)) => (ms == "http" || ms == "https") && is_loopback_host(mh)
+        .None => false
+    }
+    if mcp_is_loopback && is_loopback_host(cand_host) {
+        return true
+    }
+    cand_scheme == "https" && !is_loopback_or_private_host(cand_host)
 }
 
 priv fn origin_of_url(url: str) -> Option<str> {
@@ -467,7 +676,7 @@ pub fn discover_oauth_metadata(
     }
 
     let prm_opt: Option<mcp.oauth.ProtectedResourceMetadata> = .None
-    if challenge_prm_url is .Some(rm_url) {
+    if challenge_prm_url is .Some(rm_url) && is_safe_oauth_discovery_url(endpoint_url, rm_url) {
         if (try http.Client.get(rm_url)) is .Ok(resp) && resp.status >= 200u16 && resp.status < 300u16 {
             if (try resp.text()) is .Ok(body) {
                 if (try mcp.oauth.parse_protected_resource_metadata(body, canonical_res)) is .Ok(parsed) {
@@ -479,6 +688,9 @@ pub fn discover_oauth_metadata(
     if prm_opt.is_none() {
         if (try mcp.oauth.protected_resource_metadata_candidates(endpoint_url)) is .Ok(cands) {
             for cand in cands {
+                if !is_safe_oauth_discovery_url(endpoint_url, cand.url) {
+                    continue
+                }
                 if (try http.Client.get(cand.url)) is .Ok(resp) && resp.status >= 200u16 && resp.status < 300u16 {
                     if (try resp.text()) is .Ok(body) {
                         if (try mcp.oauth.parse_protected_resource_metadata(body, cand.expected_resource)) is .Ok(parsed) {
@@ -498,12 +710,18 @@ pub fn discover_oauth_metadata(
     let .Some(issuer) = issuer_opt else {
         fail oauth_err("could not determine OAuth authorization server issuer for $endpoint_url")
     }
+    if !is_safe_oauth_discovery_url(endpoint_url, issuer) {
+        fail oauth_err("refused unsafe OAuth authorization server issuer '$issuer'")
+    }
 
     let as_meta_opt: Option<mcp.oauth.AuthServerMetadata> = .None
     let as_urls = try { mcp.oauth.auth_server_metadata_urls(issuer)? } catch {
         e => fail oauth_err("invalid authorization server issuer '$issuer': ${e.message}")
     }
     for u in as_urls {
+        if !is_safe_oauth_discovery_url(endpoint_url, u) {
+            continue
+        }
         if (try http.Client.get(u)) is .Ok(resp) && resp.status >= 200u16 && resp.status < 300u16 {
             if (try resp.text()) is .Ok(body) {
                 if (try mcp.oauth.parse_auth_server_metadata(body, issuer)) is .Ok(parsed) {
@@ -515,6 +733,15 @@ pub fn discover_oauth_metadata(
     }
     let .Some(as_meta) = as_meta_opt else {
         fail oauth_err("server did not advertise OAuth 2.1 authorization server metadata at $issuer")
+    }
+    if !is_safe_oauth_discovery_url(endpoint_url, as_meta.authorization_endpoint) {
+        fail oauth_err("refused unsafe OAuth authorization endpoint")
+    }
+    if !is_safe_oauth_discovery_url(endpoint_url, as_meta.token_endpoint) {
+        fail oauth_err("refused unsafe OAuth token endpoint")
+    }
+    if as_meta.registration_endpoint is .Some(reg_ep) && !is_safe_oauth_discovery_url(endpoint_url, reg_ep) {
+        fail oauth_err("refused unsafe OAuth registration endpoint")
     }
 
     let resource_uri = match prm_opt {
@@ -577,6 +804,9 @@ pub fn register_oauth_client(
         .PreRegistered { credentials } => credentials
         .Cimd { .. } => fail oauth_err("CIMD-only OAuth servers require a pre-registered client_id")
         .Dynamic { registration_endpoint } => {
+            if !is_safe_oauth_discovery_url(as_meta.issuer, registration_endpoint) {
+                fail oauth_err("refused unsafe OAuth registration endpoint")
+            }
             let method = pick_token_auth_method(as_meta)
             let dcr_req = mcp.oauth.DcrRequest {
                 client_name: "Hemogoblin MCP Gateway"
@@ -623,6 +853,9 @@ pub fn register_oauth_client(
 pub fn refresh_oauth_token(
     rec: StoredOAuthRecord,
 ) -> StoredOAuthRecord needs { http.Client, std.sys.Clock } fails { OAuthError } {
+    if !is_safe_oauth_discovery_url(rec.endpoint_url, rec.token_endpoint) {
+        fail oauth_err("refused unsafe OAuth token refresh endpoint")
+    }
     let .Some(rt) = rec.refresh_token else {
         fail oauth_err("no refresh token stored; please re-authenticate")
     }
@@ -693,10 +926,29 @@ priv struct OAuthCallbackState {
     pub result: Option<Result<str, str>> = .None
 }
 
+/// Escapes HTML special characters for safe interpolation into callback HTML.
+pub fn html_escape(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let bytes: [u8] = s
+    for b in bytes {
+        match b {
+            '&' => buf.push_str("&amp;")
+            '<' => buf.push_str("&lt;")
+            '>' => buf.push_str("&gt;")
+            '"' => buf.push_str("&quot;")
+            '\'' => buf.push_str("&#39;")
+            _ => buf.push_byte(b)
+        }
+    }
+    buf.to_str() ?? ""
+}
+
 priv fn callback_html(title: str, detail: str, ok: bool) -> str {
     let badge_color = if ok { "#4ade80" } else { "#e5615b" }
     let badge_text = if ok { "Connected" } else { "Sign-in failed" }
-    "<!doctype html><html><head><meta charset=\"utf-8\"><title>Hemogoblin — $title</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0a0c;color:#f5f5f5;font-family:-apple-system,BlinkMacSystemFont,sans-serif}.card{max-width:420px;padding:28px 32px;border:1px solid rgba(255,255,255,.12);border-radius:14px;background:#141417}.pill{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;color:$badge_color;background:rgba(255,255,255,.06);margin-bottom:12px}h1{margin:0 0 8px;font-size:20px}p{margin:0;color:#a1a1aa;font-size:14px;line-height:1.5}</style></head><body><div class=\"card\"><div class=\"pill\">$badge_text</div><h1>$title</h1><p>$detail</p></div></body></html>"
+    let esc_title = html_escape(title)
+    let esc_detail = html_escape(detail)
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>Hemogoblin — $esc_title</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0a0c;color:#f5f5f5;font-family:-apple-system,BlinkMacSystemFont,sans-serif}.card{max-width:420px;padding:28px 32px;border:1px solid rgba(255,255,255,.12);border-radius:14px;background:#141417}.pill{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;color:$badge_color;background:rgba(255,255,255,.06);margin-bottom:12px}h1{margin:0 0 8px;font-size:20px}p{margin:0;color:#a1a1aa;font-size:14px;line-height:1.5}</style></head><body><div class=\"card\"><div class=\"pill\">$badge_text</div><h1>$esc_title</h1><p>$esc_detail</p></div></body></html>"
 }
 
 priv layer OAuthCallbackApp(
@@ -713,27 +965,29 @@ priv layer OAuthCallbackApp(
         }
         let query_str = std.text.from_utf8_slice(req.query()) ?? ""
         let raw_cb = if query_str.is_empty() { "/callback" } else { "/callback?$query_str" }
-        let (ok, sname, err_txt) = std.sync.Shared.with_mutex(cb_state) { mut st =>
+        let (ok, should_finish, sname, err_txt) = std.sync.Shared.with_mutex(cb_state) { mut st =>
             let val_res = try {
                 mcp.oauth.validate_callback(raw_cb, st.expected_state, st.expected_issuer, st.require_iss)?
             }
             match val_res {
                 .Ok(.Authorized { code, .. }) => {
                     st.result = .Some(.Ok(code))
-                    (true, st.server_name.clone(), "")
+                    (true, true, st.server_name.clone(), "")
                 }
                 .Ok(.Denied { error, .. }) => {
                     let msg = error.error_description ?? error.error
                     st.result = .Some(.Err(msg.clone()))
-                    (false, st.server_name.clone(), msg)
+                    (false, true, st.server_name.clone(), msg)
                 }
                 .Err(e) => {
-                    st.result = .Some(.Err(e.message.clone()))
-                    (false, st.server_name.clone(), e.message)
+                    // Reject stray/invalid-state callback hits without aborting an active login.
+                    (false, false, st.server_name.clone(), e.message)
                 }
             }
         }
-        done_flag.with { a => a.store(true, .Release) }
+        if should_finish {
+            done_flag.with { a => a.store(true, .Release) }
+        }
         if ok {
             http.Response.ok(callback_html(
                 "Signed in to $sname",
@@ -795,7 +1049,7 @@ pub fn wait_oauth_callback(
         tick_ms: .Some(100u64)
         drain_ms: 1_000u64
     }
-    let _serve_res: Option<()> = try {
+    let serve_err: Option<str> = try {
         provide { OAuthCallbackApp(app_cb, app_done) } {
             // `http.serve_on` passes monotonic clock milliseconds (`now_ms`), not a tick count.
             http.serve_on(listener, opts) { now_ms =>
@@ -815,6 +1069,15 @@ pub fn wait_oauth_callback(
                 }
             }?
         }
+        Option.None
+    } catch {
+        std.sys.IoError { kind, path: ep_p } => Option.Some("IO error ($kind): $ep_p")
+        http.RouteConflict.Duplicate { .. }
+            | http.RouteConflict.AmbiguousParam { .. }
+            | http.RouteConflict.AmbiguousAffix { .. }
+            | http.RouteConflict.DuplicateRouteId { .. }
+            | http.RouteConflict.InvalidPattern { .. }
+            | http.RouteConflict.BacktrackLimitExceeded { .. } => Option.Some("callback route conflict")
     }
 
     let cb_res: Option<Result<str, str>> = std.sync.Shared.with_mutex(cb_state) { mut st =>
@@ -824,6 +1087,9 @@ pub fn wait_oauth_callback(
         .Some(.Ok(c)) => c
         .Some(.Err(msg)) => fail oauth_err("authorization failed: $msg")
         .None => {
+            if serve_err is .Some(se) {
+                fail oauth_err("OAuth callback server failed: $se")
+            }
             let cancelled = std.sync.Shared.with_mutex(auth_gens) { mut gm =>
                 match gm.get_view(server_id) {
                     .Some(cur) => cur != my_gen
@@ -928,6 +1194,9 @@ pub fn run_interactive_oauth_flow(
         })?
     } catch {
         e => fail oauth_err("failed to build token exchange request: ${e.message}")
+    }
+    if !is_safe_oauth_discovery_url(endpoint_url, as_meta.token_endpoint) {
+        fail oauth_err("refused unsafe OAuth token endpoint")
     }
     let hdrs = build_token_headers(creds)?
     let resp = try {

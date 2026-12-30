@@ -184,6 +184,7 @@ pub fn run_desktop_ui(
     }
 
     eng.request_stop()
+    eng.shutdown_oauth_all()
     if move watch_thread is .Some(wt) {
         std.sys.Thread.join(move wt)
     }

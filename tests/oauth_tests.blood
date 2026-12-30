@@ -88,6 +88,11 @@ test "compute_static_auth_info handles OAuth, HeaderKey, BearerEnv, and None" {
     assert env_miss_info.kind == .BearerEnv
     assert env_miss_info.status is .NeedsAuth { .. }
 
+    let srv_linear = ServerConfig {
+        id: "linear"
+        name: "Linear"
+        transport: .Http { url: "https://mcp.linear.app/mcp" }
+    }
     let valid_rec = StoredOAuthRecord {
         access_token: "tok"
         issuer: "https://mcp.linear.app"
@@ -98,7 +103,7 @@ test "compute_static_auth_info handles OAuth, HeaderKey, BearerEnv, and None" {
         expires_at_secs: .Some(1000i64)
         refresh_token: .Some("ref")
     }
-    let oauth_ok = compute_static_auth_info(srv_env_missing, env, .Some(valid_rec.clone_val()), 100i64)
+    let oauth_ok = compute_static_auth_info(srv_linear, env, .Some(valid_rec.clone_val()), 100i64)
     assert oauth_ok.kind == .OAuth
     assert oauth_ok.status == .Authenticated
     assert oauth_ok.has_refresh_token
@@ -113,7 +118,7 @@ test "compute_static_auth_info handles OAuth, HeaderKey, BearerEnv, and None" {
         expires_at_secs: .Some(50i64)
         refresh_token: .None
     }
-    let oauth_exp = compute_static_auth_info(srv_env_missing, env, .Some(expired_no_rt), 100i64)
+    let oauth_exp = compute_static_auth_info(srv_linear, env, .Some(expired_no_rt), 100i64)
     assert oauth_exp.kind == .OAuth
     assert oauth_exp.status is .Expired { .. }
 }
@@ -182,14 +187,22 @@ test "mcp.oauth parses real-world Datadog and Linear metadata payloads and valid
 }
 
 priv fn run_oauth_cb_client(
-    url: str,
+    bad_url: str,
+    good_url: str,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys } {
     std.sys.Clock.sleep(std.time.millis(250))
     provide {
         tls.awslc.Live,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
-        let res = try http.Client.get(url)
+        let bad_ok = match move (try http.Client.get(bad_url)) {
+            .Ok(resp) => resp.status == 400u16
+            .Err(_) => false
+        }
+        if !bad_ok {
+            return false
+        }
+        let res = try http.Client.get(good_url)
         match move res {
             .Ok(resp) => {
                 let body = match try resp.text() { .Ok(b) => b, .Err(_) => "" }
@@ -200,7 +213,7 @@ priv fn run_oauth_cb_client(
     }
 }
 
-test "wait_oauth_callback stays alive past first tick and accepts real HTTP /callback" {
+test "wait_oauth_callback stays alive past first tick and ignores invalid state hits" {
     provide {
         std.sys.Host,
         std.sys.Threads.Live,
@@ -223,10 +236,12 @@ test "wait_oauth_callback stays alive past first tick and accepts real HTTP /cal
         let stop_flag = std.sync.Shared.new_atomic(false)
         defer std.sync.Shared.release_atomic(move stop_flag)
 
+        let bad_url = "http://127.0.0.1:$port/callback?code=evil&state=wrong&iss=https%3A%2F%2Fmcp.linear.app"
         let cb_url = "http://127.0.0.1:$port/callback?code=real-auth-code&state=state-123&iss=https%3A%2F%2Fmcp.linear.app"
-        let client_thr = std.sys.Thread.spawn(cb_url) { move url =>
-            // Sleep past the first 100ms on_tick that previously killed the callback server immediately.
-            run_oauth_cb_client(url)
+        let client_thr = std.sys.Thread.spawn((bad_url, cb_url)) { move pair =>
+            let (b_url, g_url) = move pair
+            // Hit with invalid state first (must return 400 without killing login), then valid callback.
+            run_oauth_cb_client(b_url, g_url)
         }
 
         let got_res = try wait_oauth_callback(
@@ -391,5 +406,99 @@ test "build_http_client_config_with_env supports Legacy protocol mode and HTTP c
             }
             assert false
         }
+    }
+}
+
+test "is_safe_oauth_discovery_url blocks SSRF and allows valid remote and loopback endpoints" {
+    let remote = "https://mcp.datadoghq.com/v1/mcp"
+    assert is_safe_oauth_discovery_url(remote, "https://app.datadoghq.com/oauth2/v1/authorize")
+    assert is_safe_oauth_discovery_url(remote, "https://mcp.linear.app/.well-known/oauth-authorization-server")
+    assert !is_safe_oauth_discovery_url(remote, "http://app.datadoghq.com/oauth2/v1/authorize")
+    assert !is_safe_oauth_discovery_url(remote, "https://localhost/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://sub.localhost/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://127.0.0.1/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://0.0.0.0/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://10.0.0.1/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://192.168.1.5/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://169.254.169.254/latest/meta-data/")
+    assert !is_safe_oauth_discovery_url(remote, "https://172.16.0.1/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://172.31.255.254/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://[::1]/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://[fd00::1]/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://[fe80::1]/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://[::ffff:127.0.0.1]/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://metadata/computeMetadata/v1/")
+    assert !is_safe_oauth_discovery_url(remote, "https://good.example.com@127.0.0.1/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://0177.0.0.1/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://127.1/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://2130706433/meta")
+    assert is_safe_oauth_discovery_url(remote, "https://172.32.0.1/meta")
+    assert is_safe_oauth_discovery_url(remote, "https://37signals.com/oauth/token")
+
+    let local = "http://127.0.0.1:9000/mcp"
+    assert is_safe_oauth_discovery_url(local, "http://127.0.0.1:9001/token")
+    assert is_safe_oauth_discovery_url(local, "http://localhost:9001/authorize")
+    assert !is_safe_oauth_discovery_url(local, "http://169.254.169.254/latest/meta-data/")
+    assert !is_safe_oauth_discovery_url(local, "http://10.0.0.1/token")
+}
+
+test "stored_record_matches_url binds tokens to endpoint and compute_static_auth_info ignores mismatched URL" {
+    let rec = StoredOAuthRecord {
+        access_token: "tok-linear"
+        issuer: "https://mcp.linear.app"
+        resource: "https://mcp.linear.app/mcp"
+        token_endpoint: "https://mcp.linear.app/token"
+        client_id: "cid"
+        endpoint_url: "https://mcp.linear.app/mcp"
+        expires_at_secs: .Some(1000i64)
+        refresh_token: .Some("ref")
+    }
+    assert stored_record_matches_url(rec, "https://MCP.Linear.app/mcp/")
+    assert !stored_record_matches_url(rec, "https://evil.example.com/mcp")
+
+    let env: Map<str, str> = Map.new()
+    let repointed = ServerConfig {
+        id: "linear"
+        name: "Linear"
+        transport: .Http { url: "https://evil.example.com/mcp" }
+    }
+    let info = compute_static_auth_info(repointed, env, .Some(rec), 100i64)
+    assert info.kind == .None
+    assert info.status == .NotRequired
+}
+
+test "html_escape neutralizes HTML and quote injection" {
+    assert html_escape("<script>alert(\"x\")</script>&'") == "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;&amp;&#39;"
+    assert html_escape("Signed in to Linear") == "Signed in to Linear"
+}
+
+test "upsert_oauth_record and delete_oauth_record persist privately with lockfile" {
+    provide {
+        std.sys.Host,
+        ProcessMetricsSys,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("hemo_oauth")?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/oauth-tokens.json"
+        let rec = StoredOAuthRecord {
+            access_token: "tok-secret-1"
+            issuer: "https://mcp.linear.app"
+            resource: "https://mcp.linear.app/mcp"
+            token_endpoint: "https://mcp.linear.app/token"
+            client_id: "cid-1"
+            endpoint_url: "https://mcp.linear.app/mcp"
+            expires_at_secs: .Some(2000i64)
+            refresh_token: .Some("ref-1")
+        }
+        upsert_oauth_record(path, "linear", rec)?
+        let loaded = load_oauth_store(path)
+        assert loaded.len() == 1u64
+        let .Some(got) = loaded.get_view("linear") else { assert false; return }
+        assert got.access_token == "tok-secret-1"
+        assert got.refresh_token == .Some("ref-1")
+
+        delete_oauth_record(path, "linear")?
+        let after_del = load_oauth_store(path)
+        assert after_del.len() == 0u64
     }
 }

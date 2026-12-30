@@ -284,7 +284,7 @@ priv struct DarwinRusageInfoV4 {
 priv const DARWIN_RUSAGE_INFO_V4: i32 = 4i32
 priv const DARWIN_RI_RESIDENT_SIZE_WORD: u64 = 8u64
 
-/// Platform process-memory and macOS desktop FFI seam (`proc_pid_rusage`, `hemo_macos_*` on macOS, `getpid` on Linux).
+/// Platform process-memory and desktop FFI seam (`proc_pid_rusage`, `hemo_macos_*` on macOS, `getpid` on Linux, POSIX `0600` writer everywhere).
 pub shareable extern service ProcessMetricsSys {
     @target(os: "macos")
     fn proc_pid_rusage(pid: i32, flavor: i32, mut out: DarwinRusageInfoV4) -> i32 = "proc_pid_rusage"
@@ -292,8 +292,7 @@ pub shareable extern service ProcessMetricsSys {
     fn set_app_icon() = "hemo_macos_set_app_icon"
     @target(os: "macos")
     fn open_url(url: [u8]) -> i32 = "hemo_macos_open_url"
-    @target(os: "macos")
-    fn chmod_0600(path: [u8]) -> i32 = "hemo_macos_chmod_0600"
+    fn write_private_file_0600(path: [u8], data: [u8]) -> i32 = "hemo_write_private_file_0600"
     @target(os: "linux")
     fn getpid() -> i32 = "getpid"
 }
@@ -318,18 +317,17 @@ pub fn open_external_url(url: str) -> bool needs { std.sys.Process, ProcessMetri
         let cmd = std.sys.command("xdg-open")
         cmd.args.push(u)
         match try std.sys.Process.run_status(cmd) {
-            .Ok(_) => true
-            .Err(_) => false
+            .Ok(out) => out.status is .Code { code: 0u8 }
+            _ => false
         }
     }
 }
 
-/// Tightens a credential/token file to owner-only read/write (`0600`) on macOS.
-pub fn harden_private_file(path: str) needs { ProcessMetricsSys } {
-    if std.os.target() is .MacOs {
-        let bytes: [u8] = path
-        let _ = ProcessMetricsSys.chmod_0600(bytes)
-    }
+/// Atomically writes `data` to `path` with owner-only `0600` permissions (no world-readable window) on macOS and Linux.
+pub fn write_private_file(path: str, data: str) -> bool needs { ProcessMetricsSys } {
+    let pb: [u8] = path
+    let db: [u8] = data
+    ProcessMetricsSys.write_private_file_0600(pb, db) == 0i32
 }
 
 /// Converts a byte count to KiB for RSS display, rounding positive sub-KiB values up to `1 KB`.

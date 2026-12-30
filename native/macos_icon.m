@@ -4,8 +4,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <sys/stat.h>
 
 static CGColorRef hemo_srgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -252,17 +250,6 @@ int32_t hemo_macos_open_url(const uint8_t *url, size_t len) {
         if (u == nil) return -1;
         return [[NSWorkspace sharedWorkspace] openURL:u] ? 0 : -1;
     }
-}
-
-int32_t hemo_macos_chmod_0600(const uint8_t *path, size_t len) {
-    if (path == NULL || len == 0 || len > 4096) return -1;
-    char *buf = (char *)malloc(len + 1);
-    if (buf == NULL) return -1;
-    memcpy(buf, path, len);
-    buf[len] = '\0';
-    int rc = chmod(buf, 0600);
-    free(buf);
-    return rc == 0 ? 0 : -1;
 }
 
 #ifdef HEMO_ICON_GEN_MAIN
