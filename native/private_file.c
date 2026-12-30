@@ -1,3 +1,7 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
@@ -9,8 +13,9 @@
 #include <unistd.h>
 
 // Atomically writes `data` to `path` with owner-only 0600 permissions on POSIX (macOS & Linux).
-// The temp file is created directly with mode 0600 and O_NOFOLLOW before any secret bytes are written,
-// so there is never a world-readable window. Returns 0 on success, -1 on failure.
+// Uses `mkstemp` (O_CREAT | O_EXCL, mode 0600) plus `fchmod` before writing any secret bytes,
+// so there is never a world-readable window, symlink follow, or concurrent temp-file collision.
+// Returns 0 on success, -1 on failure.
 int32_t hemo_write_private_file_0600(
     const uint8_t *path,
     size_t path_len,
@@ -34,20 +39,20 @@ int32_t hemo_write_private_file_0600(
     memcpy(dest, path, path_len);
     dest[path_len] = '\0';
 
-    size_t tmp_cap = path_len + 48;
+    size_t tmp_cap = path_len + 16;
     char *tmp = (char *)malloc(tmp_cap);
     if (tmp == NULL) {
         free(dest);
         return -1;
     }
-    int n = snprintf(tmp, tmp_cap, "%s.tmp.%ld", dest, (long)getpid());
+    int n = snprintf(tmp, tmp_cap, "%s.tmp.XXXXXX", dest);
     if (n < 0 || (size_t)n >= tmp_cap) {
         free(tmp);
         free(dest);
         return -1;
     }
 
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, (mode_t)0600);
+    int fd = mkstemp(tmp);
     if (fd < 0) {
         free(tmp);
         free(dest);

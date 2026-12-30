@@ -89,7 +89,7 @@ test "gateway routes tools, resources, prompts, filters live, and records traffi
 }
 
 test "gateway reload_from_disk applies valid TOML and preserves last-good config on bad TOML" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-reload-")?
         defer { let _ = try tmp.close() }
         let cfg_path = tmp.join("hemogoblin.toml")?
@@ -121,7 +121,7 @@ test "gateway reload_from_disk applies valid TOML and preserves last-good config
 }
 
 test "gateway connects to a real upstream stdio MCP subprocess and routes tools/call" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-stdio-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("mock_mcp.py")?
@@ -200,7 +200,7 @@ for line in sys.stdin:
 }
 
 test "gateway connect_all connects multiple upstream stdio servers concurrently" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-par-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("mock_mcp.py")?

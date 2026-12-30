@@ -427,6 +427,10 @@ test "is_safe_oauth_discovery_url blocks SSRF and allows valid remote and loopba
     assert !is_safe_oauth_discovery_url(remote, "https://[fd00::1]/meta")
     assert !is_safe_oauth_discovery_url(remote, "https://[fe80::1]/meta")
     assert !is_safe_oauth_discovery_url(remote, "https://[::ffff:127.0.0.1]/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://[::ffff:7f00:1]/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://[0:0:0:0:0:0:0:1]/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://[fe81::1]/meta")
+    assert !is_safe_oauth_discovery_url(remote, "https://[64:ff9b::169.254.169.254]/meta")
     assert !is_safe_oauth_discovery_url(remote, "https://metadata/computeMetadata/v1/")
     assert !is_safe_oauth_discovery_url(remote, "https://good.example.com@127.0.0.1/meta")
     assert !is_safe_oauth_discovery_url(remote, "https://0177.0.0.1/meta")
@@ -491,14 +495,88 @@ test "upsert_oauth_record and delete_oauth_record persist privately with lockfil
             refresh_token: .Some("ref-1")
         }
         upsert_oauth_record(path, "linear", rec)?
+        let st = std.sys.Fs.lstat(path)?
+        assert (st.mode & 0o777u16) == 0o600u16
         let loaded = load_oauth_store(path)
         assert loaded.len() == 1u64
         let .Some(got) = loaded.get_view("linear") else { assert false; return }
         assert got.access_token == "tok-secret-1"
         assert got.refresh_token == .Some("ref-1")
 
+        // Conditional delete must NOT wipe a newer token.
+        delete_oauth_record_if_token_matches(path, "linear", "stale-old-tok")?
+        let after_stale = load_oauth_store(path)
+        assert after_stale.len() == 1u64
+
+        // Conditional delete removes the record when the token matches.
+        delete_oauth_record_if_token_matches(path, "linear", "tok-secret-1")?
+        let after_match = load_oauth_store(path)
+        assert after_match.len() == 0u64
+
+        upsert_oauth_record(path, "linear", StoredOAuthRecord {
+            access_token: "tok-secret-2"
+            issuer: "https://mcp.linear.app"
+            resource: "https://mcp.linear.app/mcp"
+            token_endpoint: "https://mcp.linear.app/token"
+            client_id: "cid-1"
+            endpoint_url: "https://mcp.linear.app/mcp"
+        })?
         delete_oauth_record(path, "linear")?
         let after_del = load_oauth_store(path)
         assert after_del.len() == 0u64
+    }
+}
+
+priv fn upsert_worker_loop(
+    path: str,
+    server_id: str,
+    token_prefix: str,
+) -> bool needs { std.sys.Fs, ProcessMetricsSys } {
+    for i in 0..8u64 {
+        let rec = StoredOAuthRecord {
+            access_token: "${token_prefix}_$i"
+            issuer: "https://mcp.linear.app"
+            resource: "https://mcp.linear.app/mcp"
+            token_endpoint: "https://mcp.linear.app/token"
+            client_id: "cid-$token_prefix"
+            endpoint_url: "https://mcp.linear.app/mcp"
+        }
+        match try upsert_oauth_record(path, server_id, rec) {
+            .Ok(()) => ()
+            .Err(_) => return false
+        }
+    }
+    true
+}
+
+test "upsert_oauth_record preserves concurrent updates under flock and keeps 0600 mode" {
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        ProcessMetricsSys,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("hemo_oauth_conc")?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/oauth-tokens.json"
+
+        let thr = std.sys.Thread.spawn(path.clone()) { move p =>
+            upsert_worker_loop(p, "linear_work", "tok_work")
+        }
+        let main_ok = upsert_worker_loop(path, "linear_personal", "tok_personal")
+        let thr_ok = match move thr {
+            .Ok(t) => std.sys.Thread.join(move t)
+            .Err(_) => false
+        }
+        assert main_ok
+        assert thr_ok
+
+        let loaded = load_oauth_store(path)
+        assert loaded.len() == 2u64
+        let .Some(w) = loaded.get_view("linear_work") else { assert false; return }
+        let .Some(p) = loaded.get_view("linear_personal") else { assert false; return }
+        assert w.access_token == "tok_work_7"
+        assert p.access_token == "tok_personal_7"
+        let st = std.sys.Fs.lstat(path)?
+        assert (st.mode & 0o777u16) == 0o600u16
     }
 }

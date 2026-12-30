@@ -305,22 +305,53 @@ priv fn cmd_auth(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net
     let auth_gens = std.sync.Shared.new_mutex(move gens)
     defer std.sync.Shared.release_mutex(move auth_gens)
 
-    let flow_res = try {
-        run_interactive_oauth_flow(
-            target_id,
-            srv.name,
-            url,
-            .None,
-            oauth_client_id,
-            pre_secret,
-            oauth_scopes.view_of(),
-            auth_gens,
-            0u64,
-            stop_flag,
-            { auth_url =>
-                std.sys.Stdio.eprintln("Opening browser for $target_id sign-in:\n  $auth_url")
+    let flow_res = if is_loopback_http_endpoint(url) {
+        provide {
+            tls.awslc.Live,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            try {
+                run_interactive_oauth_flow(
+                    target_id,
+                    srv.name,
+                    url,
+                    .None,
+                    oauth_client_id,
+                    pre_secret,
+                    oauth_scopes.view_of(),
+                    auth_gens,
+                    0u64,
+                    stop_flag,
+                    { auth_url =>
+                        std.sys.Stdio.eprintln("Opening browser for $target_id sign-in:\n  $auth_url")
+                    }
+                )?
             }
-        )?
+        }
+    } else {
+        // Enforce HTTPS and reject DNS-resolved private/loopback/link-local IPs at dial time.
+        provide {
+            tls.awslc.Live,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }),
+        } {
+            try {
+                run_interactive_oauth_flow(
+                    target_id,
+                    srv.name,
+                    url,
+                    .None,
+                    oauth_client_id,
+                    pre_secret,
+                    oauth_scopes.view_of(),
+                    auth_gens,
+                    0u64,
+                    stop_flag,
+                    { auth_url =>
+                        std.sys.Stdio.eprintln("Opening browser for $target_id sign-in:\n  $auth_url")
+                    }
+                )?
+            }
+        }
     }
     match move flow_res {
         .Ok(rec) => {
@@ -485,7 +516,7 @@ priv fn cmd_serve(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Ne
     rc
 }
 
-priv fn cmd_stdio(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.tasks.Tasks, std.sys.Stdio, http.Client, ProcessMetricsSys } {
+priv fn cmd_stdio(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Stdio, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
     let cfg_path = flag_value(args, "--config") ?? resolve_default_config_path()
     let load_sp = DebugSpan.begin(has_flag(args, "--debug") || env_truthy("HEMOGOBLIN_DEBUG"))
     let (cfg, path_opt) = load_or_default_config(cfg_path)

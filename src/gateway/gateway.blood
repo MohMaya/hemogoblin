@@ -583,12 +583,58 @@ priv fn attempt_http_connect(
     }
 }
 
+priv fn refresh_oauth_token_scoped(
+    rec: StoredOAuthRecord,
+) -> StoredOAuthRecord needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys } fails { OAuthError } {
+    if is_loopback_http_endpoint(rec.endpoint_url) {
+        provide {
+            tls.awslc.Live,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            refresh_oauth_token(rec)?
+        }
+    } else {
+        // Enforce HTTPS and block DNS-resolved private/loopback/link-local IPs at dial time.
+        provide {
+            tls.awslc.Live,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }),
+        } {
+            refresh_oauth_token(rec)?
+        }
+    }
+}
+
+priv fn auth_gen_of(eng: GatewayEngine, server_id: str) -> u64 {
+    std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+        match gm.get_view(server_id) {
+            .Some(cur) => cur
+            .None => 0u64
+        }
+    }
+}
+
+priv fn server_matches_http_url(st: GatewayState, server_id: str, url: str) -> bool {
+    let target = normalize_endpoint_key(url)
+    for s in st.config.servers {
+        if s.id == server_id {
+            if !s.enabled {
+                return false
+            }
+            return match s.transport {
+                .Http { url: cur_url, .. } => normalize_endpoint_key(cur_url) == target
+                .Stdio { .. } => false
+            }
+        }
+    }
+    false
+}
+
 /// Connects (or reconnects) one configured upstream server using an explicit env snapshot.
 pub fn GatewayEngine.connect_server_with_env(
     eng: GatewayEngine,
     server_id: str,
     parent_env: Map<str, str>,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client, ProcessMetricsSys } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
     let dbg_on = eng.is_debug_enabled()
     let conn_sp = DebugSpan.begin(dbg_on)
     let srv_opt: Option<ServerConfig> = .None
@@ -705,6 +751,7 @@ pub fn GatewayEngine.connect_server_with_env(
             }
         }
         .Http { url, headers, bearer_env, .. } => {
+            let my_gen = auth_gen_of(eng, server_id)
             let stored_opt: Option<StoredOAuthRecord> = Option.None
             let store_path = ""
             std.sync.Shared.with_mutex(eng.state) { mut st =>
@@ -720,15 +767,34 @@ pub fn GatewayEngine.connect_server_with_env(
                 match act {
                     .Ok(.Use) => oauth_tok = .Some(rec.access_token.clone())
                     .Ok(.Refresh) => {
-                        match try refresh_oauth_token(rec.clone_val()) {
+                        match try refresh_oauth_token_scoped(rec.clone_val()) {
                             .Ok(refreshed) => {
+                                let still_valid = std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+                                    let cur_gen = match gm.get_view(server_id) { .Some(v) => v, .None => 0u64 }
+                                    if cur_gen != my_gen {
+                                        false
+                                    } else {
+                                        std.sync.Shared.with_mutex(eng.state) { mut st =>
+                                            if server_matches_http_url(st, server_id, url) {
+                                                st.oauth_records.insert(server_id.clone(), refreshed.clone_val())
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                    }
+                                }
+                                if !still_valid {
+                                    return
+                                }
                                 oauth_tok = .Some(refreshed.access_token.clone())
                                 stored_opt = .Some(refreshed.clone_val())
-                                std.sync.Shared.with_mutex(eng.state) { mut st =>
-                                    st.oauth_records.insert(server_id.clone(), refreshed.clone_val())
-                                }
                                 if !store_path.is_empty() {
-                                    let _ = try upsert_oauth_record(store_path, server_id, refreshed)
+                                    let _ = try upsert_oauth_record(store_path, server_id, refreshed.clone_val())
+                                    if auth_gen_of(eng, server_id) != my_gen {
+                                        let _ = try delete_oauth_record_if_token_matches(store_path, server_id, refreshed.access_token)
+                                        return
+                                    }
                                 }
                             }
                             .Err(_) => {
@@ -749,14 +815,33 @@ pub fn GatewayEngine.connect_server_with_env(
                     let refreshed_retry: Option<Result<(mcp.http.Client, UpstreamDiscovery), (str, Option<str>, bool, Option<u16>)>> = .None
                     if is_auth {
                         if stored_opt is .Some(rec) && rec.refresh_token.is_some() {
-                            if (try refresh_oauth_token(rec)) is .Ok(refreshed) {
+                            if (try refresh_oauth_token_scoped(rec)) is .Ok(refreshed) {
+                                let still_valid = std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+                                    let cur_gen = match gm.get_view(server_id) { .Some(v) => v, .None => 0u64 }
+                                    if cur_gen != my_gen {
+                                        false
+                                    } else {
+                                        std.sync.Shared.with_mutex(eng.state) { mut st =>
+                                            if server_matches_http_url(st, server_id, url) {
+                                                st.oauth_records.insert(server_id.clone(), refreshed.clone_val())
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                    }
+                                }
+                                if !still_valid {
+                                    return
+                                }
                                 let new_tok = refreshed.access_token.clone()
                                 stored_opt = .Some(refreshed.clone_val())
-                                std.sync.Shared.with_mutex(eng.state) { mut st =>
-                                    st.oauth_records.insert(server_id.clone(), refreshed.clone_val())
-                                }
                                 if !store_path.is_empty() {
-                                    let _ = try upsert_oauth_record(store_path, server_id, refreshed)
+                                    let _ = try upsert_oauth_record(store_path, server_id, refreshed.clone_val())
+                                    if auth_gen_of(eng, server_id) != my_gen {
+                                        let _ = try delete_oauth_record_if_token_matches(store_path, server_id, refreshed.access_token)
+                                        return
+                                    }
                                 }
                                 refreshed_retry = .Some(attempt_http_connect(url, headers, bearer_env, startup_ms, call_ms, max_bytes, parent_env, .Some(new_tok)))
                             }
@@ -772,73 +857,87 @@ pub fn GatewayEngine.connect_server_with_env(
             match move final_res {
                 .Ok((hc, disc)) => {
                     let info_after = compute_static_auth_info(srv, parent_env, stored_opt, now_unix_secs())
-                    std.sync.Shared.with_mutex(eng.state) { mut st =>
-                        let tool_cnt = disc.inventory.tools.len()
-                        st.http_clients.insert(server_id.clone(), hc)
-                        st.inventories.insert(server_id.clone(), disc.inventory)
-                        st.statuses.insert(server_id.clone(), .Connected)
-                        st.auth.insert(server_id.clone(), info_after)
-                        if disc.protocol_version is .Some(pv) {
-                            st.protocol_versions.insert(server_id.clone(), pv)
-                        }
-                        let m = match st.metrics.get_view(server_id) {
-                            .Some(ex) => ex.clone_val()
-                            .None => ServerMetrics.new()
-                        }
-                        m.last_error = .None
-                        st.metrics.insert(server_id.clone(), move m)
-                        let _ = try st.rebuild_catalog()
-                        if st.debug.enabled {
-                            let smp = conn_sp.finish()
-                            let _ = st.debug.record("upstream", "upstream.connect", server_id, "ok", smp, "transport=http tools=$tool_cnt")
+                    std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+                        let cur_gen = match gm.get_view(server_id) { .Some(v) => v, .None => 0u64 }
+                        if cur_gen == my_gen {
+                            std.sync.Shared.with_mutex(eng.state) { mut st =>
+                                if server_matches_http_url(st, server_id, url) {
+                                    let tool_cnt = disc.inventory.tools.len()
+                                    st.http_clients.insert(server_id.clone(), hc)
+                                    st.inventories.insert(server_id.clone(), disc.inventory)
+                                    st.statuses.insert(server_id.clone(), .Connected)
+                                    st.auth.insert(server_id.clone(), info_after)
+                                    if disc.protocol_version is .Some(pv) {
+                                        st.protocol_versions.insert(server_id.clone(), pv)
+                                    }
+                                    let m = match st.metrics.get_view(server_id) {
+                                        .Some(ex) => ex.clone_val()
+                                        .None => ServerMetrics.new()
+                                    }
+                                    m.last_error = .None
+                                    st.metrics.insert(server_id.clone(), move m)
+                                    let _ = try st.rebuild_catalog()
+                                    if st.debug.enabled {
+                                        let smp = conn_sp.finish()
+                                        let _ = st.debug.record("upstream", "upstream.connect", server_id, "ok", smp, "transport=http tools=$tool_cnt")
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 .Err((emsg, www_opt, is_auth, code_opt)) => {
-                    std.sync.Shared.with_mutex(eng.state) { mut st =>
-                        if is_auth {
-                            let code = code_opt ?? 401u16
-                            let _ = mcp.oauth.classify_auth_response(code, www_opt.clone())
-                            let reason = if stored_opt.is_some() {
-                                "Session expired (HTTP $code) — re-authenticate"
-                            } else {
-                                "Sign in required (HTTP $code)"
-                            }
-                            st.statuses.insert(server_id.clone(), .NeedsAuth { message: reason.clone() })
-                            st.auth.insert(server_id.clone(), ServerAuthInfo {
-                                kind: .OAuth
-                                status: .NeedsAuth { reason: reason.clone() }
-                                account_label: srv.account.clone()
-                                scope: match stored_opt { .Some(r) => r.scope.clone(), .None => .None }
-                                expires_at_secs: match stored_opt { .Some(r) => r.expires_at_secs, .None => .None }
-                                has_refresh_token: match stored_opt { .Some(r) => r.refresh_token.is_some(), .None => false }
-                                issuer: match stored_opt { .Some(r) => .Some(r.issuer.clone()), .None => .None }
-                                www_authenticate: www_opt
-                                last_error: .Some(reason.clone())
-                            })
-                            let m = match st.metrics.get_view(server_id) {
-                                .Some(ex) => ex.clone_val()
-                                .None => ServerMetrics.new()
-                            }
-                            m.last_error = .Some(reason)
-                            st.metrics.insert(server_id.clone(), move m)
-                            st.revision = st.revision + 1
-                            if st.debug.enabled {
-                                let smp = conn_sp.finish()
-                                let _ = st.debug.record("upstream", "upstream.connect", server_id, "needs_auth", smp, "transport=http status=$code")
-                            }
-                        } else {
-                            st.statuses.insert(server_id.clone(), .Error { message: emsg.clone() })
-                            let m = match st.metrics.get_view(server_id) {
-                                .Some(ex) => ex.clone_val()
-                                .None => ServerMetrics.new()
-                            }
-                            m.last_error = .Some(emsg.clone())
-                            st.metrics.insert(server_id.clone(), move m)
-                            st.revision = st.revision + 1
-                            if st.debug.enabled {
-                                let smp = conn_sp.finish()
-                                let _ = st.debug.record("upstream", "upstream.connect", server_id, "error", smp, "transport=http err=$emsg")
+                    std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+                        let cur_gen = match gm.get_view(server_id) { .Some(v) => v, .None => 0u64 }
+                        if cur_gen == my_gen {
+                            std.sync.Shared.with_mutex(eng.state) { mut st =>
+                                if server_matches_http_url(st, server_id, url) {
+                                    if is_auth {
+                                        let code = code_opt ?? 401u16
+                                        let _ = mcp.oauth.classify_auth_response(code, www_opt.clone())
+                                        let reason = if stored_opt.is_some() {
+                                            "Session expired (HTTP $code) — re-authenticate"
+                                        } else {
+                                            "Sign in required (HTTP $code)"
+                                        }
+                                        st.statuses.insert(server_id.clone(), .NeedsAuth { message: reason.clone() })
+                                        st.auth.insert(server_id.clone(), ServerAuthInfo {
+                                            kind: .OAuth
+                                            status: .NeedsAuth { reason: reason.clone() }
+                                            account_label: srv.account.clone()
+                                            scope: match stored_opt { .Some(r) => r.scope.clone(), .None => .None }
+                                            expires_at_secs: match stored_opt { .Some(r) => r.expires_at_secs, .None => .None }
+                                            has_refresh_token: match stored_opt { .Some(r) => r.refresh_token.is_some(), .None => false }
+                                            issuer: match stored_opt { .Some(r) => .Some(r.issuer.clone()), .None => .None }
+                                            www_authenticate: www_opt
+                                            last_error: .Some(reason.clone())
+                                        })
+                                        let m = match st.metrics.get_view(server_id) {
+                                            .Some(ex) => ex.clone_val()
+                                            .None => ServerMetrics.new()
+                                        }
+                                        m.last_error = .Some(reason)
+                                        st.metrics.insert(server_id.clone(), move m)
+                                        st.revision = st.revision + 1
+                                        if st.debug.enabled {
+                                            let smp = conn_sp.finish()
+                                            let _ = st.debug.record("upstream", "upstream.connect", server_id, "needs_auth", smp, "transport=http status=$code")
+                                        }
+                                    } else {
+                                        st.statuses.insert(server_id.clone(), .Error { message: emsg.clone() })
+                                        let m = match st.metrics.get_view(server_id) {
+                                            .Some(ex) => ex.clone_val()
+                                            .None => ServerMetrics.new()
+                                        }
+                                        m.last_error = .Some(emsg.clone())
+                                        st.metrics.insert(server_id.clone(), move m)
+                                        st.revision = st.revision + 1
+                                        if st.debug.enabled {
+                                            let smp = conn_sp.finish()
+                                            let _ = st.debug.record("upstream", "upstream.connect", server_id, "error", smp, "transport=http err=$emsg")
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -852,14 +951,14 @@ pub fn GatewayEngine.connect_server_with_env(
 pub fn GatewayEngine.connect_server(
     eng: GatewayEngine,
     server_id: str,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client, ProcessMetricsSys } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
     eng.connect_server_with_env(server_id, snapshot_env())
 }
 
 /// Connects all enabled servers in the gateway config (concurrently when more than one server is enabled).
 pub fn GatewayEngine.connect_all(
     eng: GatewayEngine,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.tasks.Tasks, http.Client, ProcessMetricsSys } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
     let ids: Vec<str> = []
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         for s in st.config.servers {
@@ -1262,7 +1361,7 @@ pub fn GatewayEngine.apply_config_with_env(
     eng: GatewayEngine,
     move new_cfg: GatewayConfig,
     parent_env: Map<str, str>,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client, ProcessMetricsSys } fails { ConfigError } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } fails { ConfigError } {
     validate_config(new_cfg)?
     let dbg_on = new_cfg.gateway.debug || eng.is_debug_enabled()
     let sp = DebugSpan.begin(dbg_on)
@@ -1270,97 +1369,97 @@ pub fn GatewayEngine.apply_config_with_env(
     let diff = ConfigDiff {}
     let purge_oauth_ids: Vec<str> = []
     let store_path = ""
-    std.sync.Shared.with_mutex(eng.state) { mut st =>
-        store_path = st.oauth_store_path.clone()
-        diff = diff_configs(st.config, new_cfg)
-        for id in diff.removed {
-            purge_oauth_ids.push(id.clone())
-        }
-        for id in diff.transport_changed {
-            let old_url_opt: Option<str> = .None
-            for os in st.config.servers {
-                if os.id == id {
-                    if os.transport is .Http { url, .. } {
-                        old_url_opt = .Some(url.clone())
-                    }
-                    break
-                }
-            }
-            let new_url_opt: Option<str> = .None
-            for ns in new_cfg.servers {
-                if ns.id == id {
-                    if ns.transport is .Http { url, .. } {
-                        new_url_opt = .Some(url.clone())
-                    }
-                    break
-                }
-            }
-            let endpoint_changed = match (old_url_opt, new_url_opt) {
-                (.Some(ou), .Some(nu)) => normalize_endpoint_key(ou) != normalize_endpoint_key(nu)
-                (.None, .None) => false
-                _ => true
-            }
-            if endpoint_changed {
+    // Lock order across the engine is strictly auth_gens -> state so start_oauth_login
+    // cannot interleave between config replacement and auth_gens invalidation.
+    std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            store_path = st.oauth_store_path.clone()
+            diff = diff_configs(st.config, new_cfg)
+            for id in diff.removed {
                 purge_oauth_ids.push(id.clone())
             }
-        }
-        st.debug.configure(new_cfg.gateway.debug, new_cfg.gateway.debug_log, new_cfg.gateway.debug_capacity)
-        st.config = new_cfg.clone_val()
-        st.last_reload_error = .None
-        for id in purge_oauth_ids {
-            st.oauth_records.remove(id)
-            st.http_clients.remove(id)
-            st.inventories.remove(id)
-        }
-        for id in diff.removed {
-            st.statuses.remove(id)
-            st.auth.remove(id)
-            st.inventories.remove(id)
-            st.metrics.remove(id)
-            st.stderr_tails.remove(id)
-            st.http_clients.remove(id)
-            st.mocks.remove(id)
-        }
-        for id in diff.transport_changed {
-            if purge_oauth_ids.contains(id) {
+            for id in diff.transport_changed {
+                let old_url_opt: Option<str> = .None
+                for os in st.config.servers {
+                    if os.id == id {
+                        if os.transport is .Http { url, .. } {
+                            old_url_opt = .Some(url.clone())
+                        }
+                        break
+                    }
+                }
+                let new_url_opt: Option<str> = .None
+                for ns in new_cfg.servers {
+                    if ns.id == id {
+                        if ns.transport is .Http { url, .. } {
+                            new_url_opt = .Some(url.clone())
+                        }
+                        break
+                    }
+                }
+                let endpoint_changed = match (old_url_opt, new_url_opt) {
+                    (.Some(ou), .Some(nu)) => normalize_endpoint_key(ou) != normalize_endpoint_key(nu)
+                    (.None, .None) => false
+                    _ => true
+                }
+                if endpoint_changed {
+                    purge_oauth_ids.push(id.clone())
+                }
+            }
+            st.debug.configure(new_cfg.gateway.debug, new_cfg.gateway.debug_log, new_cfg.gateway.debug_capacity)
+            st.config = new_cfg.clone_val()
+            st.last_reload_error = .None
+            for id in purge_oauth_ids {
+                st.oauth_records.remove(id)
+                st.http_clients.remove(id)
+                st.inventories.remove(id)
+            }
+            for id in diff.removed {
+                st.statuses.remove(id)
+                st.auth.remove(id)
+                st.inventories.remove(id)
+                st.metrics.remove(id)
+                st.stderr_tails.remove(id)
+                st.http_clients.remove(id)
+                st.mocks.remove(id)
+            }
+            for id in diff.transport_changed {
+                if purge_oauth_ids.contains(id) {
+                    for s in new_cfg.servers {
+                        if s.id == id {
+                            st.auth.insert(id.clone(), compute_static_auth_info(s, parent_env, .None, now_s))
+                            break
+                        }
+                    }
+                }
+            }
+            for id in diff.added {
+                st.statuses.insert(id.clone(), .Stopped)
+                st.metrics.insert(id.clone(), ServerMetrics.new())
                 for s in new_cfg.servers {
                     if s.id == id {
-                        st.auth.insert(id.clone(), compute_static_auth_info(s, parent_env, .None, now_s))
+                        let rec_opt: Option<StoredOAuthRecord> = match s.transport {
+                            .Http { url, .. } => match st.oauth_records.get_view(id) {
+                                .Some(r) if stored_record_matches_url(r, url) => .Some(r.clone_val())
+                                _ => .None
+                            }
+                            .Stdio { .. } => .None
+                        }
+                        st.auth.insert(id.clone(), compute_static_auth_info(s, parent_env, rec_opt, now_s))
                         break
                     }
                 }
             }
+            let _ = try st.rebuild_catalog()
         }
-        for id in diff.added {
-            st.statuses.insert(id.clone(), .Stopped)
-            st.metrics.insert(id.clone(), ServerMetrics.new())
-            for s in new_cfg.servers {
-                if s.id == id {
-                    let rec_opt: Option<StoredOAuthRecord> = match s.transport {
-                        .Http { url, .. } => match st.oauth_records.get_view(id) {
-                            .Some(r) if stored_record_matches_url(r, url) => .Some(r.clone_val())
-                            _ => .None
-                        }
-                        .Stdio { .. } => .None
-                    }
-                    st.auth.insert(id.clone(), compute_static_auth_info(s, parent_env, rec_opt, now_s))
-                    break
-                }
-            }
+        for id in purge_oauth_ids {
+            let next = match gm.get_view(id) { .Some(v) => v + 1u64, .None => 1u64 }
+            gm.insert(id.clone(), next)
         }
-        let _ = try st.rebuild_catalog()
     }
-    if !purge_oauth_ids.is_empty() {
-        std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
-            for id in purge_oauth_ids {
-                let next = match gm.get_view(id) { .Some(v) => v + 1u64, .None => 1u64 }
-                gm.insert(id.clone(), next)
-            }
-        }
-        if !store_path.is_empty() {
-            for id in purge_oauth_ids {
-                let _ = try delete_oauth_record(store_path, id)
-            }
+    if !store_path.is_empty() {
+        for id in purge_oauth_ids {
+            let _ = try delete_oauth_record(store_path, id)
         }
     }
     for id in diff.removed {
@@ -1389,7 +1488,7 @@ pub fn GatewayEngine.apply_config_with_env(
 pub fn GatewayEngine.apply_config(
     eng: GatewayEngine,
     move new_cfg: GatewayConfig,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client, ProcessMetricsSys } fails { ConfigError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } fails { ConfigError } {
     eng.apply_config_with_env(move new_cfg, snapshot_env())?
 }
 
@@ -1399,7 +1498,7 @@ pub fn GatewayEngine.reload_from_disk_with_env(
     eng: GatewayEngine,
     path: str,
     parent_env: Map<str, str>,
-) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client, ProcessMetricsSys } {
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
     let dbg_on = eng.is_debug_enabled()
     let sp = DebugSpan.begin(dbg_on)
     let loaded = try load_config(path)
@@ -1437,7 +1536,7 @@ pub fn GatewayEngine.reload_from_disk_with_env(
 pub fn GatewayEngine.reload_from_disk(
     eng: GatewayEngine,
     path: str,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client, ProcessMetricsSys } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
     eng.reload_from_disk_with_env(path, snapshot_env())
 }
 
@@ -1466,7 +1565,7 @@ pub fn GatewayEngine.persist_config(eng: GatewayEngine) needs { std.sys.Fs } {
 pub fn GatewayEngine.toggle_server(
     eng: GatewayEngine,
     server_id: str,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client, ProcessMetricsSys } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
     let now_enabled = false
     let found = false
     std.sync.Shared.with_mutex(eng.state) { mut st =>
@@ -1526,7 +1625,7 @@ pub fn GatewayEngine.toggle_tool(
 pub fn GatewayEngine.add_server(
     eng: GatewayEngine,
     move srv: ServerConfig,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client, ProcessMetricsSys } fails { ConfigError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } fails { ConfigError } {
     let id = srv.id.clone()
     let candidate = std.sync.Shared.with_mutex(eng.state) { mut st =>
         let c = st.config.clone_val()
@@ -1542,7 +1641,7 @@ pub fn GatewayEngine.add_server(
 pub fn GatewayEngine.delete_server(
     eng: GatewayEngine,
     server_id: str,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client, ProcessMetricsSys } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
     let candidate = std.sync.Shared.with_mutex(eng.state) { mut st =>
         let c = st.config.clone_val()
         let next: Vec<ServerConfig> = []
@@ -1614,6 +1713,47 @@ pub fn GatewayEngine.disconnect_oauth(
     }
 }
 
+priv fn run_oauth_flow_scoped(
+    server_id: str,
+    server_name: str,
+    url: str,
+    www_opt: Option<str>,
+    oauth_client_id: Option<str>,
+    pre_secret: Option<str>,
+    oauth_scopes: [str],
+    gens_ref: std.sync.Shared<std.sync.Mutex<Map<str, u64>>>,
+    my_gen: u64,
+    stop_ref: std.sync.Shared<std.sync.Atomic<bool>>,
+    on_auth_url: |str| -> (),
+) -> Result<StoredOAuthRecord, OAuthError>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys }
+{
+    if is_loopback_http_endpoint(url) {
+        provide {
+            tls.awslc.Live,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            try {
+                run_interactive_oauth_flow(
+                    server_id, server_name, url, www_opt, oauth_client_id, pre_secret, oauth_scopes, gens_ref, my_gen, stop_ref, on_auth_url
+                )?
+            }
+        }
+    } else {
+        // Enforce HTTPS and reject DNS-resolved private/loopback/link-local IPs at dial time.
+        provide {
+            tls.awslc.Live,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }),
+        } {
+            try {
+                run_interactive_oauth_flow(
+                    server_id, server_name, url, www_opt, oauth_client_id, pre_secret, oauth_scopes, gens_ref, my_gen, stop_ref, on_auth_url
+                )?
+            }
+        }
+    }
+}
+
 /// Background worker running one interactive browser OAuth 2.1 flow and reconnecting on completion.
 priv fn run_oauth_worker(
     eng: GatewayEngine,
@@ -1645,26 +1785,28 @@ priv fn run_oauth_worker(
         _ => .None
     }
 
-    provide {
-        tls.awslc.Live,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-    } {
-        let state_ref = eng.state.share()
-        let stop_ref = eng.stop_flag.share()
-        let gens_ref = eng.auth_gens.share()
-        let flow_res = try {
-            run_interactive_oauth_flow(
-                server_id,
-                srv.name,
-                url,
-                www_opt.clone(),
-                oauth_client_id,
-                pre_secret,
-                oauth_scopes.view_of(),
-                gens_ref,
-                my_gen,
-                stop_ref,
-                { auth_url =>
+    let state_ref = eng.state.share()
+    let stop_ref = eng.stop_flag.share()
+    let gens_ref = eng.auth_gens.share()
+    let cb_gens_ref = eng.auth_gens.share()
+    let flow_res = run_oauth_flow_scoped(
+        server_id,
+        srv.name,
+        url,
+        www_opt.clone(),
+        oauth_client_id,
+        pre_secret,
+        oauth_scopes.view_of(),
+        gens_ref,
+        my_gen,
+        stop_ref,
+        { auth_url =>
+            std.sync.Shared.with_mutex(cb_gens_ref) { mut gm =>
+                let active = match gm.get_view(server_id) {
+                    .Some(cur) => cur == my_gen
+                    .None => false
+                }
+                if active {
                     std.sync.Shared.with_mutex(state_ref) { mut st =>
                         st.statuses.insert(server_id.clone(), .Authorizing)
                         st.auth.insert(server_id.clone(), ServerAuthInfo {
@@ -1676,75 +1818,62 @@ priv fn run_oauth_worker(
                         st.revision = st.revision + 1
                     }
                 }
-            )?
+            }
         }
-        std.sync.Shared.release_mutex(move state_ref)
-        std.sync.Shared.release_atomic(move stop_ref)
-        std.sync.Shared.release_mutex(move gens_ref)
+    )
+    std.sync.Shared.release_mutex(move state_ref)
+    std.sync.Shared.release_atomic(move stop_ref)
+    std.sync.Shared.release_mutex(move gens_ref)
+    std.sync.Shared.release_mutex(move cb_gens_ref)
 
+    provide {
+        tls.awslc.Live,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
         match move flow_res {
             .Ok(rec) => {
-                let still_current = !eng.should_stop() && std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
-                    match gm.get_view(server_id) {
-                        .Some(cur) => cur == my_gen
-                        .None => false
-                    }
-                }
+                let still_current = !eng.should_stop() && auth_gen_of(eng, server_id) == my_gen
                 if !still_current {
                     return
                 }
                 let save_res = try upsert_oauth_record(resolved_store, server_id, rec.clone_val())
                 let _ = save_res
-                let still_after_save = !eng.should_stop() && std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
-                    match gm.get_view(server_id) {
-                        .Some(cur) => cur == my_gen
-                        .None => false
-                    }
-                }
-                if !still_after_save {
-                    let _ = try delete_oauth_record(resolved_store, server_id)
-                    return
-                }
-                let applied = std.sync.Shared.with_mutex(eng.state) { mut st =>
-                    let matches_cfg = false
-                    for s in st.config.servers {
-                        if s.id == server_id {
-                            if s.transport is .Http { url: cur_url, .. } && stored_record_matches_url(rec, cur_url) {
-                                matches_cfg = true
-                            }
-                            break
-                        }
-                    }
-                    if !matches_cfg {
+                let applied = std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+                    let cur_gen = match gm.get_view(server_id) { .Some(v) => v, .None => 0u64 }
+                    if eng.should_stop() || cur_gen != my_gen {
                         false
                     } else {
-                        st.oauth_store_path = resolved_store.clone()
-                        st.oauth_records.insert(server_id.clone(), rec.clone_val())
-                        st.auth.insert(server_id.clone(), ServerAuthInfo {
-                            kind: .OAuth
-                            status: .Authenticated
-                            account_label: srv.account.clone()
-                            scope: rec.scope.clone()
-                            expires_at_secs: rec.expires_at_secs
-                            has_refresh_token: rec.refresh_token.is_some()
-                            issuer: .Some(rec.issuer.clone())
-                        })
-                        st.revision = st.revision + 1
-                        true
+                        std.sync.Shared.with_mutex(eng.state) { mut st =>
+                            if !server_matches_http_url(st, server_id, rec.endpoint_url) {
+                                false
+                            } else {
+                                st.oauth_store_path = resolved_store.clone()
+                                st.oauth_records.insert(server_id.clone(), rec.clone_val())
+                                st.auth.insert(server_id.clone(), ServerAuthInfo {
+                                    kind: .OAuth
+                                    status: .Authenticated
+                                    account_label: srv.account.clone()
+                                    scope: rec.scope.clone()
+                                    expires_at_secs: rec.expires_at_secs
+                                    has_refresh_token: rec.refresh_token.is_some()
+                                    issuer: .Some(rec.issuer.clone())
+                                })
+                                st.revision = st.revision + 1
+                                true
+                            }
+                        }
                     }
                 }
-                if applied {
-                    eng.record_debug("oauth", "oauth.login", server_id, "ok", DebugSample {}, "authenticated")
-                    eng.connect_server_with_env(server_id, parent_env)
+                if !applied {
+                    // Only remove our own token so we never wipe a newer login worker's persisted token.
+                    let _ = try delete_oauth_record_if_token_matches(resolved_store, server_id, rec.access_token)
+                    return
                 }
+                eng.record_debug("oauth", "oauth.login", server_id, "ok", DebugSample {}, "authenticated")
+                eng.connect_server_with_env(server_id, parent_env)
             }
             .Err(oe) => {
-                let still_current = std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
-                    match gm.get_view(server_id) {
-                        .Some(cur) => cur == my_gen
-                        .None => true
-                    }
-                }
+                let still_current = auth_gen_of(eng, server_id) == my_gen
                 if still_current {
                     std.sync.Shared.with_mutex(eng.state) { mut st =>
                         st.statuses.insert(server_id.clone(), .NeedsAuth { message: oe.message.clone() })
@@ -2423,7 +2552,7 @@ pub fn watch_config_loop(
     eng: GatewayEngine,
     config_path: str,
     parent_env: Map<str, str>,
-) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Threads, http.Client, ProcessMetricsSys } {
+) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
     let dir = match try std.path.parent(config_path) {
         .Ok(d) if !d.is_empty() => d
         _ => "."

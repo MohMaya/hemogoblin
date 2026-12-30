@@ -318,6 +318,41 @@ pub fn delete_oauth_record(
     }
 }
 
+/// Removes a single server's OAuth record from the locked private store only when its
+/// stored `access_token` still matches `expected_access_token` (prevents stale workers
+/// from wiping a newer login's persisted credentials).
+pub fn delete_oauth_record_if_token_matches(
+    path: str,
+    server_id: str,
+    expected_access_token: str,
+) needs { std.sys.Fs, ProcessMetricsSys } fails { ConfigError } {
+    let lock_path = "$path.lock"
+    if !(std.sys.Fs.exists(path) ?? false) && !(std.sys.Fs.exists(lock_path) ?? false) {
+        return
+    }
+    ensure_oauth_store_dir(path)?
+    let lock_res = try {
+        std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive) {
+            let records = load_oauth_store(path)
+            let should_delete = match records.get_view(server_id) {
+                .Some(r) => r.access_token == expected_access_token
+                .None => false
+            }
+            if should_delete {
+                records.remove(server_id)
+                try save_oauth_store(path, records)
+            } else {
+                Result.Ok(())
+            }
+        }?
+    }
+    match lock_res {
+        .Ok(.Ok(())) => ()
+        .Ok(.Err(ce)) => fail ce
+        .Err(io_err) => fail ConfigError { message: "failed to lock oauth token store '$path': ${io_err.kind}" }
+    }
+}
+
 /// Returns true when a stored OAuth record is bound to the same normalized MCP endpoint URL.
 pub fn stored_record_matches_url(rec: StoredOAuthRecord, url: str) -> bool {
     !rec.endpoint_url.trim().is_empty() && normalize_endpoint_key(rec.endpoint_url) == normalize_endpoint_key(url)
@@ -540,8 +575,8 @@ priv fn is_loopback_or_private_host(host: str) -> bool {
         return true
     }
     if host.starts_with("[") {
-        // Non-loopback IPv6 literals are disallowed for remote OAuth discovery.
-        return false
+        // Disallow non-canonical/arbitrary IPv6 literals for remote OAuth discovery.
+        return true
     }
     if !host.contains(".") || host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".") {
         return true
@@ -569,6 +604,14 @@ priv fn is_loopback_or_private_host(host: str) -> bool {
     }
 }
 
+/// Returns true when `url` is an `http://` or `https://` URL targeting a loopback host.
+pub fn is_loopback_http_endpoint(url: str) -> bool {
+    match extract_url_scheme_and_host(url) {
+        .Some((s, h)) => (s == "http" || s == "https") && is_loopback_host(h)
+        .None => false
+    }
+}
+
 /// Validates an OAuth discovery, registration, authorization, or token URL against SSRF.
 /// Remote MCP endpoints require `https://` and a public host; loopback MCP endpoints may use loopback URLs.
 pub fn is_safe_oauth_discovery_url(mcp_endpoint_url: str, candidate_url: str) -> bool {
@@ -578,11 +621,7 @@ pub fn is_safe_oauth_discovery_url(mcp_endpoint_url: str, candidate_url: str) ->
     if cand_scheme != "https" && cand_scheme != "http" {
         return false
     }
-    let mcp_is_loopback = match extract_url_scheme_and_host(mcp_endpoint_url) {
-        .Some((ms, mh)) => (ms == "http" || ms == "https") && is_loopback_host(mh)
-        .None => false
-    }
-    if mcp_is_loopback && is_loopback_host(cand_host) {
+    if is_loopback_http_endpoint(mcp_endpoint_url) && is_loopback_host(cand_host) {
         return true
     }
     cand_scheme == "https" && !is_loopback_or_private_host(cand_host)
