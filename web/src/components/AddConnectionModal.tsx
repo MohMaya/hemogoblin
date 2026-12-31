@@ -496,7 +496,11 @@ export function AddConnectionModal() {
                     value={catalogAccountLabel}
                     onChange={(ev) => setCatalogAccountLabel(ev.target.value)}
                     onKeyDown={(ev) => {
-                      if (ev.key === 'Enter' && !selectedCatalog.needs_folder_picker) {
+                      if (
+                        ev.key === 'Enter' &&
+                        catalogBusy === null &&
+                        !selectedCatalog.needs_folder_picker
+                      ) {
                         ev.preventDefault();
                         void handleCatalogAdd(
                           selectedCatalog,

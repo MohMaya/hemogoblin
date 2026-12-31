@@ -405,27 +405,39 @@ export function ConnectionsView() {
     if (renamePrefixDirty) {
       return renamePrefix.trim() || renameTarget.id;
     }
-    return deriveAccountToolPrefix(
-      renameName.trim() || renameTarget.name,
-      renameAccountLabel,
-      renameTarget.id,
-    );
+    const cleanAccount = renameAccountLabel.trim() || null;
+    if (renameTarget.custom_prefix === null && cleanAccount !== null && cleanAccount !== renameTarget.account_label) {
+      return deriveAccountToolPrefix(
+        renameName.trim() || renameTarget.name,
+        cleanAccount,
+        renameTarget.id,
+      );
+    }
+    return renameTarget.custom_prefix ?? renameTarget.prefix;
   }, [renameTarget, renameName, renameAccountLabel, renamePrefix, renamePrefixDirty]);
 
   const handleSaveRename = async () => {
-    if (!renameTarget) return;
+    if (!renameTarget || renaming) return;
     const cleanName = renameName.trim();
     if (!cleanName) return;
     const cleanAccount = renameAccountLabel.trim() || null;
+    const currentPrefix = renameTarget.custom_prefix ?? renameTarget.prefix;
     const nextPrefix = renameEffectivePrefix.trim() || renameTarget.id;
+    const nameChanged = cleanName !== renameTarget.name;
+    const accountChanged = cleanAccount !== renameTarget.account_label;
+    const shouldSendPrefix = renamePrefixDirty
+      ? nextPrefix !== currentPrefix
+      : renameTarget.custom_prefix === null && cleanAccount !== null && accountChanged;
+    if (!nameChanged && !accountChanged && !shouldSendPrefix) {
+      setRenameTarget(null);
+      return;
+    }
     setRenaming(true);
     try {
-      const res = await rpc.call('update_server', {
-        id: renameTarget.id,
-        name: cleanName,
-        account: cleanAccount,
-        prefix: nextPrefix,
-      });
+      const patch: Parameters<typeof rpc.call<'update_server'>>[1] = shouldSendPrefix
+        ? { id: renameTarget.id, name: cleanName, account: cleanAccount, prefix: nextPrefix }
+        : { id: renameTarget.id, name: cleanName, account: cleanAccount };
+      const res = await rpc.call('update_server', patch);
       await refreshAll();
       showToast(
         res.undo_label || `Renamed to ${displayConnectionTitle(cleanName, cleanAccount)}`,
@@ -443,21 +455,21 @@ export function ConnectionsView() {
     const cleanName = draftName.trim();
     if (!cleanName) return;
     const cleanAccount = draftAccountLabel.trim() || null;
+    const currentPrefix = acct.custom_prefix ?? acct.prefix;
+    const accountChanged = cleanAccount !== acct.account_label;
     const autoPrefix =
-      !draftPrefixDirty && acct.custom_prefix === null
+      !draftPrefixDirty && acct.custom_prefix === null && cleanAccount !== null && accountChanged
         ? deriveAccountToolPrefix(cleanName, cleanAccount, acct.id)
         : draftPrefix.trim();
-    const currentPrefix = acct.custom_prefix ?? acct.prefix;
+    const shouldSendPrefix = draftPrefixDirty
+      ? autoPrefix !== currentPrefix
+      : acct.custom_prefix === null && cleanAccount !== null && accountChanged;
     const changed =
-      cleanName !== acct.name ||
-      cleanAccount !== acct.account_label ||
-      (draftPrefixDirty && autoPrefix !== currentPrefix) ||
-      (!draftPrefixDirty && acct.custom_prefix === null && cleanAccount !== acct.account_label);
+      cleanName !== acct.name || accountChanged || shouldSendPrefix;
     if (!changed) return;
-    const patch: Parameters<typeof rpc.call<'update_server'>>[1] =
-      draftPrefixDirty || (acct.custom_prefix === null && cleanAccount !== null)
-        ? { id: acct.id, name: cleanName, account: cleanAccount, prefix: autoPrefix }
-        : { id: acct.id, name: cleanName, account: cleanAccount };
+    const patch: Parameters<typeof rpc.call<'update_server'>>[1] = shouldSendPrefix
+      ? { id: acct.id, name: cleanName, account: cleanAccount, prefix: autoPrefix }
+      : { id: acct.id, name: cleanName, account: cleanAccount };
     void commitServerPatch(acct, patch);
   };
 
@@ -1839,7 +1851,11 @@ export function ConnectionsView() {
               onChange={(ev) => setNewAccountPrefix(ev.target.value)}
               placeholder={
                 addAccountBase && newAccountLabel.trim()
-                  ? `${addAccountBase.name.toLowerCase()}_${newAccountLabel.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_')}`
+                  ? deriveAccountToolPrefix(
+                      addAccountBase.name,
+                      newAccountLabel,
+                      addAccountBase.id,
+                    )
                   : 'Derived automatically'
               }
               className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
