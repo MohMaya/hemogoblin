@@ -1,0 +1,586 @@
+namespace hemogoblin
+
+test "JSONC patcher preserves comments, trailing commas, key order, and unrelated keys in OpenCode" {
+    let original = r#"{
+  // User OpenCode configuration
+  "theme": "tokyonight", // keep inline theme comment
+  /* Block comment above mcp */
+  "mcp": {
+    // Keep comment inside mcp
+    "github": {
+      "type": "local",
+      "command": ["gh-mcp", "--readonly"],
+    },
+    "keep_me": {
+      "type": "remote",
+      "url": "https://mcp.keep.example/mcp",
+    },
+  },
+}
+"#
+    let opts = ClientSyncOptions {
+        client: .OpenCode
+        mode: .ConnectAndMigrate
+        profile: .Some("work")
+        bearer_token: .Some("hemo-secret-tok")
+        migrate_server_ids: .Some(["github"])
+    }
+    let patched = patch_client_config_text(.OpenCode, original, "opencode.jsonc", ["github"], opts)?
+
+    // Comments, unrelated keys, and trailing commas preserved!
+    assert patched.contains("// User OpenCode configuration")
+    assert patched.contains("\"theme\": \"tokyonight\", // keep inline theme comment")
+    assert patched.contains("/* Block comment above mcp */")
+    assert patched.contains("// Keep comment inside mcp")
+    assert !patched.contains("\"github\"")
+    assert patched.contains("\"keep_me\"")
+    assert patched.contains("\"hemogoblin\"")
+    assert patched.contains("http://127.0.0.1:7420/mcp/work")
+    assert patched.contains("Bearer hemo-secret-tok")
+
+    // Must parse cleanly as JSONC and contain keep_me + hemogoblin!
+    let clean = strip_jsonc(patched)
+    assert (try std.json.Doc.parse(clean)).is_ok()
+    let parsed = parse_client_config(.OpenCode, patched, "opencode.jsonc")
+    assert parsed.servers.len() == 1 && parsed.servers[0].id == "keep_me"
+    assert parsed.hemogoblin_ids == ["hemogoblin"]
+}
+
+test "Claude Desktop patcher preserves preferences and globalShortcut and stays strict JSON" {
+    let original = r#"{
+  "globalShortcut": "CommandOrControl+Shift+Space",
+  "preferences": {
+    "quickEntryShortcut": "double-tap-option",
+    "sidebarMode": "compact"
+  },
+  "mcpServers": {
+    "github": {
+      "command": "gh-mcp",
+      "args": ["--readonly"]
+    }
+  }
+}
+"#
+    let opts = ClientSyncOptions {
+        client: .ClaudeDesktop
+        mode: .ConnectAndMigrate
+        launcher_path: "/Users/alice/.local/bin/hemogoblin"
+        config_path: .Some("/Users/alice/.config/hemogoblin/hemogoblin.toml")
+        profile: .Some("desktop")
+    }
+    let patched = patch_client_config_text(.ClaudeDesktop, original, "claude_desktop_config.json", ["github"], opts)?
+
+    // Unrelated keys untouched, strict JSON valid (no trailing commas!), stdio launcher configured!
+    assert (try std.json.Doc.parse(patched)).is_ok()
+    assert patched.contains("\"globalShortcut\": \"CommandOrControl+Shift+Space\"")
+    assert patched.contains("\"quickEntryShortcut\": \"double-tap-option\"")
+    assert !patched.contains("\"github\"")
+    assert patched.contains("\"/Users/alice/.local/bin/hemogoblin\"")
+    assert patched.contains("\"--profile\"")
+    assert patched.contains("\"desktop\"")
+    assert patched.contains("\"--config\"")
+
+    let parsed = parse_client_config(.ClaudeDesktop, patched, "claude_desktop_config.json")
+    assert parsed.servers.is_empty()
+    assert parsed.hemogoblin_ids == ["hemogoblin"]
+}
+
+test "VS Code settings.json patcher inserts mcp.servers cleanly with inline comments intact" {
+    let original = r#"{
+  // Editor defaults
+  "editor.fontSize": 14, // keep me!
+  "workbench.colorTheme": "Default Dark Modern" // last key without trailing comma
+}
+"#
+    let opts = ClientSyncOptions {
+        client: .VsCode
+        mode: .ConnectAndMigrate
+        bearer_token: .Some("vsc-tok")
+    }
+    let patched = patch_client_config_text(.VsCode, original, "/Users/alice/Library/Application Support/Code/User/settings.json", [], opts)?
+
+    // Comma must be placed right after the string value, BEFORE the inline `//` comment!
+    assert patched.contains("\"workbench.colorTheme\": \"Default Dark Modern\", // last key without trailing comma")
+    assert patched.contains("// Editor defaults")
+    assert patched.contains("\"editor.fontSize\": 14, // keep me!")
+    assert patched.contains("\"mcp\": {")
+    assert patched.contains("\"servers\": {")
+    assert patched.contains("\"hemogoblin\": {")
+    assert patched.contains("Bearer vsc-tok")
+    assert (try std.json.Doc.parse(strip_jsonc(patched))).is_ok()
+
+    // Re-parsing settings.json recognizes Hemogoblin!
+    assert client_connection_status(.VsCode, patched, "User/settings.json") == .Connected
+}
+
+test "Zed settings.json patcher preserves comments and editor keys under context_servers" {
+    let original = r#"{
+  // Zed editor config
+  "vim_mode": true,
+  "buffer_font_size": 13,
+  "context_servers": {
+    "docs": {
+      "command": {
+        "path": "docs-mcp",
+        "args": ["--stdio"]
+      }
+    }
+  }
+}
+"#
+    let opts = ClientSyncOptions {
+        client: .Zed
+        mode: .ConnectAndMigrate
+        bearer_token: .Some("zed-tok")
+    }
+    let patched = patch_client_config_text(.Zed, original, "settings.json", ["docs"], opts)?
+    assert (try std.json.Doc.parse(strip_jsonc(patched))).is_ok()
+    assert patched.contains("// Zed editor config")
+    assert patched.contains("\"vim_mode\": true,")
+    assert patched.contains("\"buffer_font_size\": 13,")
+    assert !patched.contains("docs-mcp")
+    assert patched.contains("\"context_servers\": {")
+    assert patched.contains("\"hemogoblin\": {")
+    assert patched.contains("Bearer zed-tok")
+    assert client_connection_status(.Zed, patched, "settings.json") == .Connected
+}
+
+test "Codex TOML patcher preserves comments, unrelated tables, subtable cleanup, and HTTP/stdio switching" {
+    let original = "# Top Codex header\nmodel = \"o3\" # preferred model\napproval_policy = \"on-request\"\n\n# Old GitHub MCP\n[mcp_servers.github]\ncommand = \"gh-mcp\"\nargs = [\"--readonly\"]\n\n[mcp_servers.github.env]\nGITHUB_TOKEN = \"secret\"\n\n# Sandbox config\n[sandbox]\nmode = \"workspace-write\" # keep sandbox comment\n"
+
+    let http_opts = ClientSyncOptions {
+        client: .Codex
+        mode: .ConnectAndMigrate
+        profile: .Some("codex")
+        bearer_token: .Some("codex-tok")
+    }
+    let patched = patch_client_config_text(.Codex, original, "config.toml", ["github"], http_opts)?
+
+    // Comments and unrelated tables preserved byte-for-byte!
+    assert patched.contains("# Top Codex header")
+    assert patched.contains("model = \"o3\" # preferred model")
+    assert patched.contains("# Sandbox config")
+    assert patched.contains("mode = \"workspace-write\" # keep sandbox comment")
+    // Old server AND its `.env` subtable cleanly removed!
+    assert !patched.contains("mcp_servers.github")
+    assert !patched.contains("GITHUB_TOKEN")
+    // Hemogoblin HTTP + bearer header added!
+    assert patched.contains("http://127.0.0.1:7420/mcp/codex")
+    assert patched.contains("Bearer codex-tok")
+    assert (try toml.parse(patched)).is_ok()
+    assert client_connection_status(.Codex, patched, "config.toml") == .Connected
+
+    // Idempotent second run produces byte-for-byte identical TOML!
+    let patched_again = patch_client_config_text(.Codex, patched, "config.toml", [], http_opts)?
+    assert patched_again == patched
+
+    // Switching Codex to stdio cleans up URL & http_headers while keeping comments!
+    let stdio_opts = ClientSyncOptions {
+        client: .Codex
+        mode: .ConnectOnly
+        use_stdio: true
+        launcher_path: "/usr/local/bin/hemogoblin"
+        profile: .Some("codex")
+    }
+    let switched = patch_client_config_text(.Codex, patched, "config.toml", [], stdio_opts)?
+    assert switched.contains("model = \"o3\" # preferred model")
+    assert switched.contains("command = \"/usr/local/bin/hemogoblin\"")
+    assert !switched.contains("http://127.0.0.1:7420")
+    assert !switched.contains("Bearer codex-tok")
+    assert client_connection_status(.Codex, switched, "config.toml") == .Connected
+
+    // Disconnect removes [mcp_servers.hemogoblin] cleanly!
+    let disc_opts = ClientSyncOptions { client: .Codex, mode: .Disconnect }
+    let disconnected = patch_client_config_text(.Codex, switched, "config.toml", [], disc_opts)?
+    assert !disconnected.contains("hemogoblin")
+    assert disconnected.contains("model = \"o3\" # preferred model")
+    assert disconnected.contains("mode = \"workspace-write\" # keep sandbox comment")
+    assert client_connection_status(.Codex, disconnected, "config.toml") == .Empty
+}
+
+test "Compact single-line JSON, empty objects, and CRLF line endings patch cleanly without corruption" {
+    // Compact single-line strict JSON
+    let compact = r#"{"mcpServers":{"a":{"command":"cmd-a"},"b":{"command":"cmd-b"}}}"#
+    let opts = ClientSyncOptions { client: .Cursor, mode: .ConnectAndMigrate }
+    let p_compact = patch_client_config_text(.Cursor, compact, "mcp.json", ["b"], opts)?
+    assert (try std.json.Doc.parse(p_compact)).is_ok()
+    assert p_compact.contains("\"a\"") && !p_compact.contains("\"b\"") && p_compact.contains("\"hemogoblin\"")
+
+    // Disconnect from compact JSON leaves valid strict JSON with no trailing comma!
+    let disc = patch_client_config_text(.Cursor, p_compact, "mcp.json", ["hemogoblin"], ClientSyncOptions { client: .Cursor, mode: .Disconnect })?
+    assert (try std.json.Doc.parse(disc)).is_ok()
+    assert disc.contains("\"a\"") && !disc.contains("\"hemogoblin\"")
+
+    // Empty container `{}`
+    let empty_obj = "{\n  \"mcpServers\": {}\n}\n"
+    let p_empty = patch_client_config_text(.Cursor, empty_obj, "mcp.json", [], opts)?
+    assert (try std.json.Doc.parse(p_empty)).is_ok()
+    assert p_empty.contains("\"hemogoblin\"")
+
+    // CRLF preservation
+    let crlf = "{\r\n  \"theme\": \"dark\",\r\n  \"mcpServers\": {\r\n    \"old\": {\r\n      \"command\": \"old-bin\"\r\n    }\r\n  }\r\n}\r\n"
+    let p_crlf = patch_client_config_text(.Cursor, crlf, "mcp.json", ["old"], opts)?
+    assert (try std.json.Doc.parse(p_crlf)).is_ok()
+    assert p_crlf.contains("\r\n")
+    assert p_crlf.contains("\"theme\": \"dark\"")
+    assert !p_crlf.contains("\"old\"")
+}
+
+test "Workspace vs Global scope guard skips repo-local entries by default and pins absolute paths on request" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemo_ws_guard")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let ws = "${dir.path()}/my-cool-repo"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all("$ws/.vscode")?
+
+        let ws_cfg = r#"{
+  // Project workspace MCP config
+  "servers": {
+    "repo_local": {
+      "type": "stdio",
+      "command": "./scripts/mcp-dev",
+      "args": ["${workspaceFolder}/data", "."],
+      "cwd": "packages/api"
+    },
+    "prompt_secret": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "secret-mcp"],
+      "env": { "TOKEN": "${input:apiToken}" }
+    },
+    "linear": {
+      "type": "http",
+      "url": "https://mcp.linear.app/mcp"
+    }
+  }
+}
+"#
+        let ws_path = "$ws/.vscode/mcp.json"
+        std.sys.write_text(ws_path, ws_cfg)?
+
+        // Policy 1: Default `.SkipRepoLocal` skips repo_local AND prompt_secret, migrates only linear!
+        let skip_plan = preview_client_sync(ClientSyncOptions {
+            client: .VsCode
+            scope: .Workspace
+            workspace_dir: .Some(ws.clone())
+            workspace_policy: .SkipRepoLocal
+        }, home)?
+        assert skip_plan.scope == .Workspace
+        assert skip_plan.status == .Standalone
+        assert skip_plan.migrated_server_ids == ["linear"]
+        assert skip_plan.skipped_server_ids == ["repo_local", "prompt_secret"]
+        assert skip_plan.suggested_profile == .Some("my-cool-repo")
+        assert skip_plan.patched_text.contains("\"repo_local\"")
+        assert skip_plan.patched_text.contains("\"prompt_secret\"")
+        assert !skip_plan.patched_text.contains("\"linear\"")
+        assert skip_plan.patched_text.contains("\"hemogoblin\"")
+        let warn_text = std.text.join(skip_plan.warnings, "\n")
+        assert warn_text.contains("repo_local") && warn_text.contains("my-cool-repo")
+        assert warn_text.contains("prompt_secret")
+
+        // Policy 2: `.PinAbsolutePaths` pins repo_local to absolute paths & suggests profile, STILL skips `${input:...}`!
+        let pin_plan = preview_client_sync(ClientSyncOptions {
+            client: .VsCode
+            scope: .Workspace
+            workspace_dir: .Some(ws.clone())
+            workspace_policy: .PinAbsolutePaths
+        }, home)?
+        assert pin_plan.migrated_server_ids == ["repo_local", "linear"]
+        assert pin_plan.skipped_server_ids == ["prompt_secret"]
+        assert pin_plan.suggested_profile == .Some("my-cool-repo")
+        assert !pin_plan.patched_text.contains("\"repo_local\"")
+        assert pin_plan.patched_text.contains("\"prompt_secret\"")
+        match pin_plan.migrated_servers[0].transport {
+            .Stdio { command, args, cwd, .. } => {
+                assert command == "$ws/scripts/mcp-dev"
+                assert args[0] == "$ws/data"
+                assert args[1] == ws
+                assert cwd == .Some("$ws/packages/api")
+            }
+            .Http { .. } => assert false
+        }
+    }
+}
+
+test "apply_client_sync creates 0600 backup, is idempotent, detects concurrent edits, and restores byte-for-byte" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo_sync_e2e")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let backup_dir = "${dir.path()}/backups"
+        let oc_dir = "$home/.config/opencode"
+        std.sys.Fs.make_dir_all(oc_dir)?
+
+        // Include comments, trailing commas, unrelated keys, and CRLF to verify exact byte-for-byte restore!
+        let oc_path = "$oc_dir/opencode.jsonc"
+        let original = "// Top header comment\r\n{\r\n  \"theme\": \"catppuccin\", // keep me\r\n  \"mcp\": {\r\n    \"linear\": {\r\n      \"type\": \"remote\",\r\n      \"url\": \"https://mcp.linear.app/mcp\",\r\n    },\r\n  },\r\n}\r\n"
+        std.sys.write_text(oc_path, original)?
+
+        let opts = ClientSyncOptions {
+            client: .OpenCode
+            scope: .Global
+            mode: .ConnectAndMigrate
+            bearer_token: .Some("super-secret-bearer")
+            profile: .Some("default")
+        }
+
+        // 1. Preview shows Standalone status, readable unified diff, and linear scheduled for migration.
+        let plan1 = preview_client_sync(opts, home)?
+        assert plan1.target_path == oc_path
+        assert plan1.status == .Standalone
+        assert plan1.changed
+        assert plan1.migrated_server_ids == ["linear"]
+        assert plan1.diff.contains("--- a/$oc_path")
+        assert plan1.diff.contains("+++ b/$oc_path")
+        assert plan1.diff.contains("-\"linear\"") || plan1.diff.contains("-    \"linear\"")
+        assert plan1.diff.contains("+\"hemogoblin\"") || plan1.diff.contains("+    \"hemogoblin\"")
+
+        // 2. Apply atomically writes backup (0600) + patched config (0600).
+        let applied1 = apply_client_sync(plan1, backup_dir)?
+        assert applied1.changed
+        assert !applied1.created_new_file
+        let assert .Some(bak_path) = applied1.backup_path
+        assert bak_path.contains("opencode-") && bak_path.ends_with(".bak")
+
+        // Verify POSIX 0600 permissions on backup AND secret-bearing target!
+        let bak_st = std.sys.Fs.lstat(bak_path)?
+        assert (bak_st.mode & 0o777u16) == 0o600u16
+        let tgt_st = std.sys.Fs.lstat(oc_path)?
+        assert (tgt_st.mode & 0o777u16) == 0o600u16
+
+        // 3. Idempotent repeated sync: second preview reports `.Connected`, `changed == false`, empty diff, no second backup!
+        let plan2 = preview_client_sync(opts, home)?
+        assert plan2.status == .Connected
+        assert !plan2.changed
+        assert plan2.diff.is_empty()
+        let applied2 = apply_client_sync(plan2, backup_dir)?
+        assert !applied2.changed
+        assert applied2.backup_path.is_none()
+
+        // 4. list_client_backups finds exactly 1 backup with resolved target_path.
+        let backups = list_client_backups(backup_dir, .Some(.OpenCode))?
+        assert backups.len() == 1
+        assert backups[0].backup_path == bak_path
+        assert backups[0].client == .OpenCode
+        assert backups[0].target_path == .Some(oc_path.clone())
+        assert backups[0].size_bytes == original.len()
+
+        // 5. Optimistic concurrency check: modifying file between preview and apply fails safely!
+        let disc_plan = preview_client_sync(ClientSyncOptions {
+            client: .OpenCode
+            mode: .Disconnect
+        }, home)?
+        assert disc_plan.changed
+        std.sys.write_text(oc_path, "{\n  \"theme\": \"edited-concurrently\"\n}\n")?
+        assert (try apply_client_sync(disc_plan, backup_dir)).is_err()
+
+        // 6. Exact 1-click byte-for-byte restore from backup!
+        let restored = restore_client_sync(bak_path)?
+        assert restored.client == .OpenCode
+        assert restored.target_path == oc_path
+        assert restored.restored_bytes == original.len()
+        let after_restore = std.sys.Fs.read_text(oc_path)?
+        assert after_restore == original
+    }
+}
+
+test "End-to-end Connect, Migrate, Stage Disabled, Status, and Restore across all 9 AI clients" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo_sync_all9")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let backup_dir = "${dir.path()}/backups"
+        std.sys.Fs.make_dir_all("$home/.config/opencode")?
+        std.sys.Fs.make_dir_all("$home/Library/Application Support/Claude")?
+        std.sys.Fs.make_dir_all("$home/.cursor")?
+        std.sys.Fs.make_dir_all("$home/Library/Application Support/Code/User")?
+        std.sys.Fs.make_dir_all("$home/.codex")?
+        std.sys.Fs.make_dir_all("$home/.codeium/windsurf")?
+        std.sys.Fs.make_dir_all("$home/.config/zed")?
+        std.sys.Fs.make_dir_all("$home/.gemini/antigravity")?
+
+        // Seed realistic configs for all 9 clients with unrelated settings/comments + 1 standalone server each.
+        let seeded: Vec<(ClientKind, str, str)> = [
+            (.OpenCode, "$home/.config/opencode/opencode.json", "{\n  \"theme\": \"dark\",\n  \"mcp\": {\n    \"srv_oc\": {\n      \"type\": \"remote\",\n      \"url\": \"https://mcp.oc.example/mcp\"\n    }\n  }\n}\n"),
+            (.ClaudeDesktop, "$home/Library/Application Support/Claude/claude_desktop_config.json", "{\n  \"preferences\": { \"keep\": true },\n  \"mcpServers\": {\n    \"srv_cd\": { \"command\": \"npx\", \"args\": [\"cd\"] }\n  }\n}\n"),
+            (.ClaudeCode, "$home/.claude.json", "{\n  \"numStartups\": 7,\n  \"mcpServers\": {\n    \"srv_cc\": { \"type\": \"http\", \"url\": \"https://mcp.cc.example/mcp\" }\n  }\n}\n"),
+            (.Cursor, "$home/.cursor/mcp.json", "{\n  \"mcpServers\": {\n    \"srv_cur\": { \"url\": \"https://mcp.cur.example/mcp\" }\n  }\n}\n"),
+            (.VsCode, "$home/Library/Application Support/Code/User/mcp.json", "{\n  \"servers\": {\n    \"srv_vsc\": { \"type\": \"http\", \"url\": \"https://mcp.vsc.example/mcp\" }\n  }\n}\n"),
+            (.Codex, "$home/.codex/config.toml", "# Codex\nmodel = \"o3\"\n\n[mcp_servers.srv_codex]\nurl = \"https://mcp.codex.example/mcp\"\n"),
+            (.Windsurf, "$home/.codeium/windsurf/mcp_config.json", "{\n  \"mcpServers\": {\n    \"srv_ws\": { \"serverUrl\": \"https://mcp.ws.example/mcp\" }\n  }\n}\n"),
+            (.Zed, "$home/.config/zed/settings.json", "{\n  \"vim_mode\": true,\n  \"context_servers\": {\n    \"srv_zed\": { \"url\": \"https://mcp.zed.example/mcp\" }\n  }\n}\n"),
+            (.Antigravity, "$home/.gemini/antigravity/mcp_config.json", "{\n  \"mcpServers\": {\n    \"srv_ag\": { \"serverUrl\": \"https://mcp.ag.example/mcp\" }\n  }\n}\n"),
+        ]
+
+        let gw_cfg = GatewayConfig {}
+        for (client, path, orig) in seeded {
+            std.sys.write_text(path, orig)?
+            let opts = ClientSyncOptions {
+                client
+                target_path: .Some(path.clone())
+                scope: .Global
+                mode: .ConnectAndMigrate
+                bearer_token: .Some("tok-all9")
+                launcher_path: "/Applications/Hemogoblin.app/Contents/MacOS/hemogoblin"
+            }
+            let plan = preview_client_sync(opts, home)?
+            assert plan.status == .Standalone
+            assert plan.changed
+            assert plan.migrated_server_ids.len() == 1
+            assert !plan.diff.is_empty()
+
+            let applied = apply_client_sync(plan, backup_dir)?
+            assert applied.changed
+            let assert .Some(bak) = applied.backup_path
+
+            // Stage migrated servers disabled into Hemogoblin config!
+            let sum = stage_client_servers(mut gw_cfg, applied.migrated_servers.view_of(), .None)
+            assert sum.added.len() == 1
+
+            // Verify connected status + idempotent repeat!
+            let repeat = preview_client_sync(opts, home)?
+            assert repeat.status == .Connected
+            assert !repeat.changed
+
+            // Restore exact original bytes!
+            let _ = restore_client_sync(bak)?
+            assert std.sys.Fs.read_text(path)? == orig
+        }
+
+        // All 9 migrated servers were staged disabled, and all 9 backups are listed!
+        assert gw_cfg.servers.len() == 9
+        for s in gw_cfg.servers {
+            assert !s.enabled
+        }
+        let all_backups = list_client_backups(backup_dir, .None)?
+        assert all_backups.len() == 9
+    }
+}
+
+test "NotFound fresh-file creation works for JSONC and Codex TOML and respects 4-space and tab indentation" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo_sync_fresh")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let backup_dir = "${dir.path()}/backups"
+        std.sys.Fs.make_dir_all(home)?
+
+        // 1. Brand-new Cursor config when file does not exist yet
+        let cur_plan = preview_client_sync(ClientSyncOptions {
+            client: .Cursor
+            scope: .Global
+            mode: .ConnectAndMigrate
+            bearer_token: .Some("fresh-tok")
+        }, home)?
+        assert cur_plan.status == .NotFound
+        assert !cur_plan.file_existed
+        assert cur_plan.changed
+        assert (try std.json.Doc.parse(cur_plan.patched_text)).is_ok()
+        let cur_applied = apply_client_sync(cur_plan, backup_dir)?
+        assert cur_applied.created_new_file
+        assert cur_applied.backup_path.is_none()
+        assert std.sys.Fs.exists(cur_applied.target_path)?
+
+        // 2. Brand-new Codex TOML config when file does not exist yet
+        let codex_plan = preview_client_sync(ClientSyncOptions {
+            client: .Codex
+            scope: .Global
+            mode: .ConnectAndMigrate
+            profile: .Some("work")
+            bearer_token: .Some("fresh-codex")
+        }, home)?
+        assert codex_plan.status == .NotFound
+        assert codex_plan.changed
+        assert (try toml.parse(codex_plan.patched_text)).is_ok()
+        let codex_applied = apply_client_sync(codex_plan, backup_dir)?
+        assert codex_applied.created_new_file
+        assert std.sys.Fs.read_text(codex_applied.target_path)?.contains("http://127.0.0.1:7420/mcp/work")
+
+        // 3. 4-space indented JSON preserves 4-space indentation
+        let four_sp = "{\n    \"theme\": \"dark\",\n    \"mcpServers\": {\n        \"old\": {\n            \"command\": \"old-bin\"\n        }\n    }\n}\n"
+        let p4 = patch_client_config_text(.Cursor, four_sp, "mcp.json", ["old"], ClientSyncOptions { client: .Cursor })?
+        assert (try std.json.Doc.parse(p4)).is_ok()
+        assert p4.contains("        \"hemogoblin\": {\n            \"url\":")
+
+        // 4. Tab-indented JSON preserves tab indentation
+        let tabbed = "{\n\t\"theme\": \"dark\",\n\t\"mcpServers\": {\n\t\t\"old\": {\n\t\t\t\"command\": \"old-bin\"\n\t\t}\n\t}\n}\n"
+        let pt = patch_client_config_text(.Cursor, tabbed, "mcp.json", ["old"], ClientSyncOptions { client: .Cursor })?
+        assert (try std.json.Doc.parse(pt)).is_ok()
+        assert pt.contains("\t\t\"hemogoblin\": {\n\t\t\t\"url\":")
+    }
+}
+
+test "Mixed status deduplicates custom-named gateway entries, handles nested OpenCode mcp.servers, and keeps multi-backup history ordered" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo_sync_mixed")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let backup_dir = "${dir.path()}/backups"
+        std.sys.Fs.make_dir_all("$home/.cursor")?
+        std.sys.Fs.make_dir_all("$home/.config/opencode")?
+
+        // 1. Mixed Cursor config with custom-named gateway entry + standalone upstream
+        let cur_path = "$home/.cursor/mcp.json"
+        let v0 = "{\n  \"mcpServers\": {\n    \"my_hemo\": {\n      \"url\": \"http://127.0.0.1:7420/mcp\"\n    },\n    \"github\": {\n      \"command\": \"gh-mcp\"\n    }\n  }\n}\n"
+        std.sys.write_text(cur_path, v0)?
+
+        let opts_v1 = ClientSyncOptions {
+            client: .Cursor
+            target_path: .Some(cur_path.clone())
+            bearer_token: .Some("token-v1")
+        }
+        let plan_v1 = preview_client_sync(opts_v1, home)?
+        assert plan_v1.status == .Mixed
+        assert plan_v1.migrated_server_ids == ["github"]
+        assert !plan_v1.patched_text.contains("\"my_hemo\"")
+        assert plan_v1.patched_text.contains("\"hemogoblin\"")
+        let app1 = apply_client_sync(plan_v1, backup_dir)?
+        let assert .Some(bak1) = app1.backup_path
+        let v1_disk = std.sys.Fs.read_text(cur_path)?
+
+        // Second sync rotates bearer token -> creates a second distinct backup without overwriting the first!
+        let opts_v2 = ClientSyncOptions {
+            client: .Cursor
+            target_path: .Some(cur_path.clone())
+            bearer_token: .Some("token-v2")
+        }
+        let plan_v2 = preview_client_sync(opts_v2, home)?
+        assert plan_v2.status == .Connected
+        assert plan_v2.changed
+        let app2 = apply_client_sync(plan_v2, backup_dir)?
+        let assert .Some(bak2) = app2.backup_path
+        assert bak1 != bak2
+
+        let cur_baks = list_client_backups(backup_dir, .Some(.Cursor))?
+        assert cur_baks.len() == 2
+        // Newest first!
+        assert cur_baks[0].backup_path == bak2
+        assert cur_baks[1].backup_path == bak1
+
+        // Restore newest -> matches v1_disk; restore oldest -> matches original v0!
+        let _ = restore_client_sync(bak2)?
+        assert std.sys.Fs.read_text(cur_path)? == v1_disk
+        let _ = restore_client_sync(bak1)?
+        assert std.sys.Fs.read_text(cur_path)? == v0
+
+        // 2. Legacy nested OpenCode `mcp.servers` stays inside `mcp.servers` and is idempotent!
+        let oc_path = "$home/.config/opencode/opencode.jsonc"
+        let oc_nested = "{\n  // Legacy nested format\n  \"mcp\": {\n    \"servers\": {\n      \"docs\": {\n        \"type\": \"remote\",\n        \"url\": \"https://mcp.docs.example/mcp\",\n      },\n    },\n  },\n}\n"
+        std.sys.write_text(oc_path, oc_nested)?
+        let oc_opts = ClientSyncOptions {
+            client: .OpenCode
+            target_path: .Some(oc_path.clone())
+        }
+        let oc_p1 = preview_client_sync(oc_opts, home)?
+        assert oc_p1.status == .Standalone
+        assert oc_p1.migrated_server_ids == ["docs"]
+        assert oc_p1.patched_text.contains("\"servers\": {")
+        assert oc_p1.patched_text.contains("\"hemogoblin\": {")
+        let _ = apply_client_sync(oc_p1, backup_dir)?
+        let oc_p2 = preview_client_sync(oc_opts, home)?
+        assert oc_p2.status == .Connected
+        assert !oc_p2.changed
+    }
+}

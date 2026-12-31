@@ -107,7 +107,7 @@ test "merge_imported_servers respects overwrite flag" {
     assert cfg.servers[0].name == "Updated"
 }
 
-test "strip_jsonc removes comments and trailing commas while preserving strings" {
+test "strip_jsonc removes comments and trailing commas while preserving strings and token spacing" {
     let raw = r#"{
   // top comment
   "url": "https://example.com//v1",
@@ -120,6 +120,20 @@ test "strip_jsonc removes comments and trailing commas while preserving strings"
     assert clean.contains("https://example.com//v1")
     assert clean.contains("keep /* not a comment */")
     assert (try std.json.Doc.parse(clean)).is_ok()
+
+    // Block comment between adjacent tokens MUST NOT merge them into one token!
+    let merged_guard = strip_jsonc("[1/*c*/2]")
+    assert merged_guard == "[1 2]"
+    assert (try std.json.Doc.parse(merged_guard)).is_err()
+
+    let kw_guard = strip_jsonc("[true/*c*/false]")
+    assert kw_guard == "[true false]"
+    assert (try std.json.Doc.parse(kw_guard)).is_err()
+
+    // Multiline block comment preserves newline boundary.
+    let multi = strip_jsonc("{\n  \"a\": /* line1\nline2 */ 1\n}")
+    assert (try std.json.Doc.parse(multi)).is_ok()
+    assert multi.contains("\n")
 }
 
 test "parse_opencode_json handles JSONC comments and trailing commas" {
@@ -206,22 +220,89 @@ test "parse_antigravity_json imports serverUrl, disabled, and stdio entries" {
     assert res.servers[2].id == "paper"
 }
 
-test "generate_client_snippet emits valid JSON for all clients" {
+test "generate_client_snippet emits pretty valid JSON for all legacy clients and native servers key for VS Code" {
     let sources: [ImportSource; 5] = [.OpenCode, .ClaudeDesktop, .Cursor, .VsCode, .Antigravity]
     for src in sources {
         let http_snip = generate_client_snippet(src, "127.0.0.1", 7420u16, "/mcp", false)
         assert (try std.json.Doc.parse(http_snip)).is_ok()
+        // Pretty-printed JSON must equal format_pretty output (no minified clipboard mismatch).
+        assert http_snip.contains("\n  ")
+        assert http_snip == (std.json.format_pretty(http_snip) ?? "")
         if src == .ClaudeDesktop {
             assert http_snip.contains("stdio") && !http_snip.contains("http://")
         } else {
             assert http_snip.contains("http://127.0.0.1:7420/mcp")
         }
+        if src == .VsCode {
+            assert http_snip.contains("\"servers\"")
+            assert !http_snip.contains("\"mcpServers\"")
+        }
         let local = generate_client_snippet(src, "127.0.0.1", 7420u16, "/mcp", true, "/Applications/Hemo App/bin", .Some("/tmp/work \"two\".toml"))
         assert (try std.json.Doc.parse(local)).is_ok()
+        assert local.contains("\n  ")
         assert local.contains("/Applications/Hemo App/bin") && local.contains("--config")
+        if src == .VsCode {
+            assert local.contains("\"servers\"") && !local.contains("\"mcpServers\"")
+        }
         let stdio_snip = generate_client_snippet(src, "127.0.0.1", 7420u16, "/mcp", true)
         assert (try std.json.Doc.parse(stdio_snip)).is_ok()
         assert stdio_snip.contains("hemogoblin")
+    }
+}
+
+test "generate_snippet_for_client covers all 9 clients with profile and bearer_token" {
+    for client in ClientKind.all() {
+        let http_snip = generate_snippet_for_client(
+            client,
+            "127.0.0.1",
+            7420u16,
+            "/mcp",
+            false,
+            "/usr/local/bin/hemogoblin",
+            .None,
+            .Some("work"),
+            .Some("tok-secret-123"),
+        )
+        let stdio_snip = generate_snippet_for_client(
+            client,
+            "127.0.0.1",
+            7420u16,
+            "/mcp",
+            true,
+            "/usr/local/bin/hemogoblin",
+            .Some("/tmp/hemo.toml"),
+            .Some("work"),
+            .None,
+        )
+        if client == .Codex {
+            assert (try toml.parse(http_snip)).is_ok()
+            assert http_snip.contains("[mcp_servers.hemogoblin]")
+            assert http_snip.contains("http://127.0.0.1:7420/mcp/work")
+            assert http_snip.contains("Bearer tok-secret-123")
+            assert (try toml.parse(stdio_snip)).is_ok()
+            assert stdio_snip.contains("\"--profile\", \"work\"")
+        } else {
+            assert (try std.json.Doc.parse(http_snip)).is_ok()
+            assert http_snip.contains("\n  ")
+            assert http_snip == (std.json.format_pretty(http_snip) ?? "")
+            assert (try std.json.Doc.parse(stdio_snip)).is_ok()
+            assert stdio_snip.contains("\n  ")
+            assert stdio_snip.contains("--profile")
+            assert stdio_snip.contains("work")
+            if client.supports_http() {
+                assert http_snip.contains("http://127.0.0.1:7420/mcp/work")
+                assert http_snip.contains("Bearer tok-secret-123")
+            } else {
+                assert http_snip.contains("stdio") && !http_snip.contains("http://")
+            }
+        }
+        // Round-trip invariant: every generated snippet across all 9 clients is caught by the self-loop guard!
+        let p_http = parse_client_config(client, http_snip, "snippet")
+        assert p_http.servers.is_empty()
+        assert p_http.hemogoblin_ids == ["hemogoblin"]
+        let p_stdio = parse_client_config(client, stdio_snip, "snippet")
+        assert p_stdio.servers.is_empty()
+        assert p_stdio.hemogoblin_ids == ["hemogoblin"]
     }
 }
 
@@ -251,8 +332,368 @@ test "Import skips the gateway's own client entries across all setup formats" {
     }
 }
 
+test "Self-loop guard rejects custom IDs targeting loopback listener and stdio anywhere in args" {
+    let raw = r#"{
+  "mcpServers": {
+    "my_custom_gateway": {
+      "url": "http://127.0.0.1:7420/mcp"
+    },
+    "work_profile_gw": {
+      "url": "http://localhost:7420/mcp/work"
+    },
+    "v6_gw": {
+      "url": "http://[::1]:7420/mcp"
+    },
+    "flagged_stdio": {
+      "command": "/usr/local/bin/hemogoblin",
+      "args": ["--config", "/tmp/hemo.toml", "stdio"]
+    },
+    "env_wrapped_stdio": {
+      "command": "/usr/bin/env",
+      "args": ["hemogoblin", "--profile", "work", "stdio"]
+    },
+    "legit_local_dev": {
+      "url": "http://127.0.0.1:3000/mcp"
+    }
+  }
+}"#
+    let res = parse_client_config(.Cursor, raw, ".cursor/mcp.json")
+    assert res.servers.len() == 1
+    assert res.servers[0].id == "legit_local_dev"
+    assert res.hemogoblin_ids.len() == 5
+    assert res.hemogoblin_ids.contains("my_custom_gateway")
+    assert res.hemogoblin_ids.contains("work_profile_gw")
+    assert res.hemogoblin_ids.contains("v6_gw")
+    assert res.hemogoblin_ids.contains("flagged_stdio")
+    assert res.hemogoblin_ids.contains("env_wrapped_stdio")
+
+    // Also works on Codex TOML with custom port/endpoint!
+    let toml_raw = r#"
+[mcp_servers.custom_gw]
+url = "http://127.0.0.1:9420/gw/team"
+
+[mcp_servers.cli_gw]
+command = "hemogoblin"
+args = ["--config", "/tmp/c.toml", "stdio"]
+
+[mcp_servers.other_local]
+url = "http://127.0.0.1:7420/mcp"
+"#
+    let cres = parse_client_config(.Codex, toml_raw, "config.toml", .Global, "127.0.0.1", 9420u16, "/gw")
+    assert cres.servers.len() == 1
+    assert cres.servers[0].id == "other_local"
+    assert cres.hemogoblin_ids == ["custom_gw", "cli_gw"]
+}
+
 test "Import keeps unrelated local tools beside the gateway in a Copilot config" {
     let preview = parse_import_json(.VsCode, r#"{"mcpServers":{"hemogoblin":{"type":"http","url":"http://localhost:7420/mcp"},"docs":{"type":"stdio","command":"docs"}}}"#, ".mcp.json")
     assert preview.servers.len() == 1 && preview.servers[0].id == "docs"
     assert preview.warnings.len() == 1
+}
+
+test "OpenCode translates {env:VAR} to ${VAR} and warns on {file:...}" {
+    assert translate_opencode_env_syntax("Bearer {env:LINEAR_KEY}") == r"Bearer ${LINEAR_KEY}"
+    assert translate_opencode_env_syntax("{env:HOST}:{env:PORT}") == r"${HOST}:${PORT}"
+    assert translate_opencode_env_syntax("{file:./secret.txt}") == "{file:./secret.txt}"
+
+    let raw = r#"{
+  "mcp": {
+    "linear": {
+      "type": "remote",
+      "url": "https://{env:LINEAR_HOST}/mcp",
+      "headers": {
+        "Authorization": "Bearer {env:LINEAR_API_KEY}",
+        "X-Cert": "{file:./cert.pem}"
+      }
+    },
+    "local_tool": {
+      "type": "local",
+      "command": ["npx", "-y", "tool", "--token={env:TOOL_TOKEN}"],
+      "environment": { "SECRET": "{env:MY_SECRET}" }
+    }
+  }
+}"#
+    let res = parse_opencode_json(raw, "opencode.jsonc")
+    assert res.servers.len() == 2
+    match res.servers[0].transport {
+        .Http { url, headers, .. } => {
+            assert url == r"https://${LINEAR_HOST}/mcp"
+            assert headers.lookup("Authorization") == .Some(r"Bearer ${LINEAR_API_KEY}")
+        }
+        .Stdio { .. } => assert false
+    }
+    match res.servers[1].transport {
+        .Stdio { args, env, .. } => {
+            assert args[2] == r"--token=${TOOL_TOKEN}"
+            assert env.lookup("SECRET") == .Some(r"${MY_SECRET}")
+        }
+        .Http { .. } => assert false
+    }
+    assert res.warnings.len() == 1
+    assert res.warnings[0].contains("{file:...}")
+}
+
+test "VS Code parser warns clearly on ${input:...}, ${workspaceFolder}, {file:...}, and envFile" {
+    let raw = r#"{
+  "servers": {
+    "complex": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["${workspaceFolder}/server.js", "--key", "${input:apiKey}"],
+      "envFile": "${workspaceFolder}/.env",
+      "env": { "CERT": "{file:./cert.pem}" }
+    }
+  }
+}"#
+    let res = parse_vscode_json(raw, ".vscode/mcp.json")
+    assert res.servers.len() == 1
+    assert res.warnings.len() == 4
+    let joined = std.text.join(res.warnings, "\n")
+    assert joined.contains("envFile")
+    assert joined.contains(r"${input:...}")
+    assert joined.contains(r"${workspaceFolder}")
+    assert joined.contains("{file:...}")
+}
+
+test "Explicit type stdio takes precedence even when a url field is present" {
+    let json_raw = r#"{
+  "servers": {
+    "bridge": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["mcp-remote", "https://api.example.com/mcp"],
+      "url": "https://api.example.com/mcp"
+    }
+  }
+}"#
+    let vres = parse_vscode_json(json_raw)
+    assert vres.servers.len() == 1
+    match vres.servers[0].transport {
+        .Stdio { command, args, .. } => {
+            assert command == "npx"
+            assert args.len() == 2
+        }
+        .Http { .. } => assert false
+    }
+
+    let oc_raw = r#"{
+  "mcp": {
+    "local_with_url": {
+      "type": "local",
+      "command": ["my-bridge", "--stdio"],
+      "url": "https://docs.example.com"
+    }
+  }
+}"#
+    let ores = parse_opencode_json(oc_raw)
+    assert ores.servers.len() == 1
+    assert ores.servers[0].transport is .Stdio { .. }
+
+    let codex_raw = r#"
+[mcp_servers.stdio_bridge]
+type = "stdio"
+command = "uvx"
+args = ["mcp-proxy"]
+url = "https://docs.example.com"
+"#
+    let cres = parse_codex_toml(codex_raw)
+    assert cres.servers.len() == 1
+    assert cres.servers[0].transport is .Stdio { .. }
+}
+
+test "Parsers cover Claude Code, Codex TOML, Windsurf, and Zed (flat and nested command formats)" {
+    let cc = parse_claude_code_json(r#"{
+  "numStartups": 42,
+  "mcpServers": {
+    "sentry": { "type": "http", "url": "https://mcp.sentry.dev/mcp", "headers": { "X-Org": "acme" } },
+    "fs": { "type": "stdio", "command": "npx", "args": ["-y", "fs-mcp"] }
+  }
+}"#, "~/.claude.json")
+    assert cc.client == .ClaudeCode
+    assert cc.servers.len() == 2
+    assert cc.warnings.is_empty()
+
+    let codex = parse_codex_toml(r#"
+model = "o3"
+
+[mcp_servers.github]
+command = "gh-mcp"
+args = ["--readonly"]
+cwd = "/opt/repos"
+
+[mcp_servers.github.env]
+GITHUB_HOST = "github.com"
+
+[mcp_servers.linear]
+url = "https://mcp.linear.app/mcp"
+bearer_token_env_var = "LINEAR_TOKEN"
+
+[mcp_servers.linear.http_headers]
+X-Team = "core"
+
+[mcp_servers.linear.env_http_headers]
+X-Api-Key = "EXTRA_KEY"
+"#)
+    assert codex.client == .Codex
+    assert codex.servers.len() == 2
+    match codex.servers[0].transport {
+        .Stdio { command, args, cwd, env } => {
+            assert command == "gh-mcp"
+            assert args == ["--readonly"]
+            assert cwd == .Some("/opt/repos")
+            assert env.lookup("GITHUB_HOST") == .Some("github.com")
+        }
+        .Http { .. } => assert false
+    }
+    match codex.servers[1].transport {
+        .Http { url, headers, bearer_env, .. } => {
+            assert url == "https://mcp.linear.app/mcp"
+            assert bearer_env == .Some("LINEAR_TOKEN")
+            assert headers.lookup("X-Team") == .Some("core")
+            assert headers.lookup("X-Api-Key") == .Some(r"${EXTRA_KEY}")
+        }
+        .Stdio { .. } => assert false
+    }
+
+    let ws = parse_windsurf_json(r#"{
+  "mcpServers": {
+    "remote_ws": { "serverUrl": "https://mcp.windsurf.example/mcp" },
+    "off_ws": { "command": "tool-bin", "disabled": true }
+  }
+}"#)
+    assert ws.client == .Windsurf
+    assert ws.servers.len() == 2
+    assert ws.servers[0].enabled
+    assert !ws.servers[1].enabled
+
+    let zed = parse_zed_json(r#"{
+  // Zed editor settings
+  "vim_mode": true,
+  "context_servers": {
+    "modern_local": { "source": "custom", "command": "npx", "args": ["-y", "mcp-fs"], "env": { "A": "1" } },
+    "classic_local": { "command": { "path": "/usr/local/bin/mcp-old", "args": ["--serve"], "env": { "B": "2" } } },
+    "remote_zed": { "url": "https://mcp.zed.example/mcp" },
+  },
+}"#)
+    assert zed.client == .Zed
+    assert zed.warnings.is_empty()
+    assert zed.servers.len() == 3
+    match zed.servers[1].transport {
+        .Stdio { command, args, env, .. } => {
+            assert command == "/usr/local/bin/mcp-old"
+            assert args == ["--serve"]
+            assert env.lookup("B") == .Some("2")
+        }
+        .Http { .. } => assert false
+    }
+}
+
+test "discover_all_clients merges all candidate paths across all 9 clients and theme-only opencode.jsonc does not hide opencode.json" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemo_imp_all9")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let ws = "${dir.path()}/repo"
+        std.sys.Fs.make_dir_all("$home/.config/opencode")?
+        std.sys.Fs.make_dir_all("$home/Library/Application Support/Claude")?
+        std.sys.Fs.make_dir_all("$home/.cursor")?
+        std.sys.Fs.make_dir_all("$home/Library/Application Support/Code/User")?
+        std.sys.Fs.make_dir_all("$home/.codex")?
+        std.sys.Fs.make_dir_all("$home/.codeium/windsurf")?
+        std.sys.Fs.make_dir_all("$home/.config/zed")?
+        std.sys.Fs.make_dir_all("$home/.gemini/antigravity")?
+        std.sys.Fs.make_dir_all("$ws/.vscode")?
+        std.sys.Fs.make_dir_all("$ws/.cursor")?
+
+        // 1. OpenCode: theme-only opencode.jsonc MUST NOT hide opencode.json!
+        std.sys.write_text("$home/.config/opencode/opencode.jsonc", "{\n  // Theme only\n  \"theme\": \"tokyonight\",\n}\n")?
+        std.sys.write_text("$home/.config/opencode/opencode.json", r#"{"mcp":{"oc_linear":{"type":"remote","url":"https://mcp.linear.app/mcp"}}}"#)?
+
+        // 2. Claude Desktop
+        std.sys.write_text("$home/Library/Application Support/Claude/claude_desktop_config.json", r#"{"preferences":{"foo":1},"mcpServers":{"cd_fs":{"command":"npx","args":["fs"]}}}"#)?
+
+        // 3. Claude Code (both global ~/.claude.json and workspace .mcp.json)
+        std.sys.write_text("$home/.claude.json", r#"{"mcpServers":{"cc_global":{"type":"http","url":"https://mcp.global.example/mcp"}}}"#)?
+        std.sys.write_text("$ws/.mcp.json", r#"{"mcpServers":{"cc_repo":{"command":"./bin/repo-mcp"}}}"#)?
+
+        // 4. Cursor (workspace + global merge)
+        std.sys.write_text("$ws/.cursor/mcp.json", r#"{"mcpServers":{"cur_ws":{"command":"npx","args":["ws"]}}}"#)?
+        std.sys.write_text("$home/.cursor/mcp.json", r#"{"mcpServers":{"cur_global":{"url":"https://mcp.cursor.example/mcp"}}}"#)?
+
+        // 5. VS Code (workspace mcp.json + global User/mcp.json + global User/settings.json mcp.servers!)
+        std.sys.write_text("$ws/.vscode/mcp.json", r#"{"servers":{"vsc_ws":{"command":"node","args":["${workspaceFolder}/srv.js"]}}}"#)?
+        std.sys.write_text("$home/Library/Application Support/Code/User/mcp.json", r#"{"servers":{"vsc_mcp":{"type":"http","url":"https://mcp.vsc.example/mcp"}}}"#)?
+        std.sys.write_text("$home/Library/Application Support/Code/User/settings.json", r#"{"editor.fontSize":14,"mcp":{"servers":{"vsc_set":{"type":"stdio","command":"uvx","args":["tool"]}}}}"#)?
+
+        // 6. Codex
+        std.sys.write_text("$home/.codex/config.toml", "[mcp_servers.codex_gh]\ncommand = \"gh-mcp\"\n")?
+
+        // 7. Windsurf
+        std.sys.write_text("$home/.codeium/windsurf/mcp_config.json", r#"{"mcpServers":{"ws_exa":{"serverUrl":"https://mcp.exa.ai/mcp"}}}"#)?
+
+        // 8. Zed
+        std.sys.write_text("$home/.config/zed/settings.json", r#"{"vim_mode":true,"context_servers":{"zed_ctx":{"command":"zed-mcp"}}}"#)?
+
+        // 9. Antigravity
+        std.sys.write_text("$home/.gemini/antigravity/mcp_config.json", r#"{"mcpServers":{"ag_srv":{"serverUrl":"https://mcp.ag.example/mcp"}}}"#)?
+
+        let all = discover_all_clients(home, .Some(ws.clone()))
+        assert all.len() == 9
+
+        // Every single one of the 9 clients is discovered!
+        for d in all {
+            assert d.found
+            assert !d.servers.is_empty()
+        }
+
+        // OpenCode specifically merged both files, picked opencode.json as primary_path, found oc_linear, and suppressed benign warning!
+        let oc = all[0]
+        assert oc.client == .OpenCode
+        assert oc.files.len() == 2
+        assert oc.servers.len() == 1
+        assert oc.servers[0].id == "oc_linear"
+        assert oc.primary_path.ends_with("opencode.json")
+        assert oc.warnings.is_empty()
+
+        // Claude Code merged workspace + global and tagged scopes accurately!
+        let cc = all[2]
+        assert cc.client == .ClaudeCode
+        assert cc.files.len() == 2
+        assert cc.files[0].scope == .Workspace
+        assert cc.files[0].workspace_scoped_server_ids == ["cc_repo"]
+        assert cc.files[1].scope == .Global
+        assert cc.servers.len() == 2
+
+        // Cursor merged workspace + global!
+        let cur = all[3]
+        assert cur.client == .Cursor
+        assert cur.files.len() == 2
+        assert cur.servers.len() == 2
+
+        // VS Code merged all 3 files (workspace .vscode/mcp.json + User/mcp.json + User/settings.json)!
+        let vsc = all[4]
+        assert vsc.client == .VsCode
+        assert vsc.files.len() == 3
+        assert vsc.servers.len() == 3
+        assert vsc.files[0].scope == .Workspace
+        assert vsc.files[0].workspace_scoped_server_ids == ["vsc_ws"]
+
+        // Legacy discover_client_configs_in also benefits from multi-file merge & theme-only fix!
+        let legacy = discover_client_configs_in(home, .Some(ws))
+        assert legacy.len() == 5
+        assert legacy[0].source == .OpenCode
+        assert legacy[0].servers.len() == 1
+        assert legacy[0].servers[0].id == "oc_linear"
+        assert legacy[0].matched_paths.len() == 2
+        assert legacy[3].source == .VsCode
+        assert legacy[3].servers.len() == 3
+
+        // Staging client servers always keeps enabled = false for safety!
+        let cfg = GatewayConfig {}
+        let staged = stage_client_servers(mut cfg, vsc.servers.view_of(), .None)
+        assert staged.added.len() == 3
+        for s in cfg.servers {
+            assert !s.enabled
+        }
+    }
 }

@@ -1,0 +1,1930 @@
+namespace hemogoblin
+
+/// High-level connection state of a client configuration file relative to Hemogoblin.
+@derive(Copy, Eq, Show)
+pub enum ClientConnectionStatus {
+    /// Target config file does not exist yet.
+    NotFound
+    /// Connected to Hemogoblin with no duplicate standalone upstream servers left in the client file.
+    Connected
+    /// Has standalone upstream MCP servers configured and no Hemogoblin entry yet.
+    Standalone
+    /// Connected to Hemogoblin AND still contains standalone MCP servers (risk of double-running servers).
+    Mixed
+    /// Config file exists (e.g. theme or editor settings) with no MCP servers configured yet.
+    Empty
+}
+
+/// Desired operation when syncing a client config file.
+@derive(Copy, Eq, Show)
+pub enum SyncMode {
+    /// Inject/update Hemogoblin AND migrate (remove) eligible standalone upstream servers out of the client file.
+    ConnectAndMigrate
+    /// Only inject/update the Hemogoblin entry while keeping existing servers in the client file.
+    ConnectOnly
+    /// Remove Hemogoblin entries from the client file while keeping all other entries untouched.
+    Disconnect
+}
+
+/// Policy for handling workspace-bound servers (relative `cwd`/paths or `${workspaceFolder}`) in `.Workspace` files.
+@derive(Copy, Eq, Show)
+pub enum WorkspaceMigrationPolicy {
+    /// Safe default: keep repo-local servers in the workspace config file and emit a clear warning.
+    SkipRepoLocal
+    /// Resolve relative paths and `${workspaceFolder}` to absolute paths and suggest a project profile.
+    PinAbsolutePaths
+}
+
+/// Error returned when planning, patching, backing up, or restoring a client configuration file.
+@derive(Eq, Show)
+pub struct ClientSyncError {
+    pub message: str
+}
+
+/// Diagnostic analysis of whether a server depends on workspace-relative paths or unresolvable editor variables.
+@derive(Eq, Show)
+pub struct WorkspaceBindingInfo {
+    pub is_workspace_bound: bool = false
+    pub has_unresolvable_input: bool = false
+    pub reasons: Vec<str> = []
+}
+
+/// Parameters controlling how a client config file is inspected and patched.
+pub struct ClientSyncOptions {
+    pub client: ClientKind
+    /// Explicit file path to patch. When `.None`, selects the preferred discovered or default path.
+    pub target_path: Option<str> = .None
+    pub scope: ConfigScope = .Global
+    pub mode: SyncMode = .ConnectAndMigrate
+    pub workspace_policy: WorkspaceMigrationPolicy = .SkipRepoLocal
+    pub gateway_host: str = "127.0.0.1"
+    pub gateway_port: u16 = 7420u16
+    pub gateway_endpoint: str = "/mcp"
+    /// Optional profile slug (routes HTTP to `<endpoint>/<profile>` and passes `--profile <profile>` for stdio).
+    pub profile: Option<str> = .None
+    /// Optional bearer token injected as `Authorization: Bearer <token>` for HTTP clients.
+    pub bearer_token: Option<str> = .None
+    /// Force stdio transport even on HTTP-capable clients (Claude Desktop always uses stdio).
+    pub use_stdio: bool = false
+    /// Stable path to the `hemogoblin` executable for stdio clients.
+    pub launcher_path: str = "hemogoblin"
+    /// Optional `--config <path>` passed to stdio clients.
+    pub config_path: Option<str> = .None
+    /// Optional subset of server IDs to migrate; `.None` migrates all eligible non-gateway servers.
+    pub migrate_server_ids: Option<Vec<str>> = .None
+    /// Optional workspace root directory used for discovery and `PinAbsolutePaths`.
+    pub workspace_dir: Option<str> = .None
+}
+
+/// Dry-run preview plan produced before touching any file on disk.
+pub struct ClientSyncPlan {
+    pub client: ClientKind
+    pub target_path: str
+    pub scope: ConfigScope
+    pub status: ClientConnectionStatus
+    pub file_existed: bool
+    pub changed: bool
+    /// Unified readable diff between `original_text` and `patched_text` (empty when `!changed`).
+    pub diff: str
+    pub original_text: str
+    pub patched_text: str
+    /// Server IDs scheduled for removal from the client config and import into Hemogoblin.
+    pub migrated_server_ids: Vec<str> = []
+    /// Migrated `ServerConfig` values ready to stage (disabled) into `GatewayConfig`.
+    pub migrated_servers: Vec<ServerConfig> = []
+    /// Server IDs left in the client config (e.g. repo-local servers under `SkipRepoLocal` or `${input:...}`).
+    pub skipped_server_ids: Vec<str> = []
+    pub warnings: Vec<str> = []
+    /// Suggested project profile slug when workspace-bound servers are detected.
+    pub suggested_profile: Option<str> = .None
+    /// Whether the patched config includes a bearer token (forces private `0600` file write).
+    pub contains_secret: bool = false
+}
+
+/// Outcome of applying a `ClientSyncPlan` atomically to disk.
+pub struct ClientSyncApplied {
+    pub client: ClientKind
+    pub target_path: str
+    pub scope: ConfigScope
+    pub changed: bool
+    /// Path to the timestamped `0600` backup created prior to modifying an existing file.
+    pub backup_path: Option<str> = .None
+    pub created_new_file: bool = false
+    pub migrated_server_ids: Vec<str> = []
+    pub migrated_servers: Vec<ServerConfig> = []
+    pub skipped_server_ids: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+/// Metadata for one stored client configuration backup.
+@derive(Eq, Show)
+pub struct ClientBackupInfo {
+    pub client: ClientKind
+    pub backup_path: str
+    pub file_name: str
+    pub timestamp: str
+    pub target_path: Option<str> = .None
+    pub size_bytes: u64 = 0u64
+}
+
+/// Result of restoring a client configuration byte-for-byte from a backup.
+@derive(Eq, Show)
+pub struct ClientRestoreResult {
+    pub client: ClientKind
+    pub backup_path: str
+    pub target_path: str
+    pub restored_bytes: u64
+}
+
+priv fn sync_err(message: str) -> ClientSyncError {
+    ClientSyncError { message: message.clone() }
+}
+
+// ============================================================================
+// Workspace Scope Guard & Path Pinning
+// ============================================================================
+
+priv fn is_rel_path_token(s: str) -> bool {
+    let t = s.trim()
+    t == "." || t == ".." || t.starts_with("./") || t.starts_with("../") || t.starts_with(".\\") || t.starts_with("..\\")
+}
+
+priv fn is_abs_path_token(s: str) -> bool {
+    let t = s.trim()
+    if t.starts_with("/") || t.starts_with("~/") || t == "~" {
+        return true
+    }
+    t.len() >= 3u64 && t.byte(1u64) == ':' && (t.byte(2u64) == '\\' || t.byte(2u64) == '/')
+}
+
+priv fn server_all_strings(srv: ServerConfig) -> Vec<str> {
+    let vals: Vec<str> = []
+    match srv.transport {
+        .Stdio { command, args, cwd, env } => {
+            vals.push(command.clone())
+            for a in args { vals.push(a.clone()) }
+            if cwd is .Some(d) { vals.push(d.clone()) }
+            for (_, v) in env.entries() { vals.push(v.clone()) }
+        }
+        .Http { url, headers, .. } => {
+            vals.push(url.clone())
+            for (_, v) in headers.entries() { vals.push(v.clone()) }
+        }
+    }
+    vals
+}
+
+/// Inspects a server entry for workspace-relative paths, workspace variables, or unresolvable inputs.
+pub fn analyze_workspace_binding(srv: ServerConfig, scope: ConfigScope) -> WorkspaceBindingInfo {
+    let info = WorkspaceBindingInfo {}
+    let saw_input = false
+    let saw_file = false
+    let saw_ws_var = false
+
+    for s in server_all_strings(srv) {
+        if s.contains(r"${input:") && !saw_input {
+            saw_input = true
+            info.has_unresolvable_input = true
+            let pat = r"${input:...}"
+            info.reasons.push("references editor prompt variable '$pat'")
+        }
+        if s.contains("{file:") && !saw_file {
+            saw_file = true
+            info.has_unresolvable_input = true
+            info.reasons.push("references '{file:...}' file inclusion")
+        }
+        if (s.contains(r"${workspaceFolder")
+            || s.contains(r"${workspaceRoot")
+            || s.contains(r"${cwd}")
+            || s.contains(r"${relativeFile")
+            || s.contains(r"${fileDirname")) && !saw_ws_var
+        {
+            saw_ws_var = true
+            info.is_workspace_bound = true
+            info.reasons.push("uses workspace variable")
+        }
+    }
+
+    if scope == .Workspace {
+        match srv.transport {
+            .Stdio { command, args, cwd, .. } => {
+                if cwd is .Some(d) && !d.trim().is_empty() && !is_abs_path_token(d) {
+                    info.is_workspace_bound = true
+                    info.reasons.push("relative cwd '$d'")
+                }
+                if is_rel_path_token(command) {
+                    info.is_workspace_bound = true
+                    info.reasons.push("relative command '$command'")
+                }
+                for a in args {
+                    if is_rel_path_token(a) {
+                        info.is_workspace_bound = true
+                        info.reasons.push("relative path arg '$a'")
+                        break
+                    }
+                }
+            }
+            .Http { .. } => ()
+        }
+    }
+    info
+}
+
+priv fn trim_trailing_slash(p: str) -> str {
+    let out = p.trim().clone()
+    while out.len() > 1u64 && out.ends_with("/") {
+        out = out[0..out.len() - 1u64].clone()
+    }
+    out
+}
+
+priv fn sync_path_basename(p: str) -> str {
+    let clean = trim_trailing_slash(p)
+    let last_sep: u64 = 0u64
+    let found = false
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = i + 1u64
+            found = true
+        }
+    }
+    if found { clean[last_sep..clean.len()].clone() } else { clean }
+}
+
+/// Derives a safe lowercase profile slug from a workspace directory path.
+pub fn derive_workspace_profile_slug(workspace_dir: str) -> str {
+    let base = std.text.ascii_lower_str(sync_path_basename(workspace_dir))
+    let out = ""
+    let last_dash = false
+    for i in 0..base.len() {
+        let b = base.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push(base[i..i + 1u64])
+            last_dash = false
+        } else if !last_dash && !out.is_empty() {
+            out.push("-")
+            last_dash = true
+        }
+    }
+    while out.ends_with("-") {
+        out = out[0..out.len() - 1u64].clone()
+    }
+    if out.is_empty() { "project" } else { out }
+}
+
+priv fn resolve_workspace_root_from_target(target_path: str, explicit_ws: Option<str>) -> str {
+    if explicit_ws is .Some(ws) && !ws.trim().is_empty() && ws.trim() != "." {
+        return trim_trailing_slash(ws)
+    }
+    let parent1 = match try std.path.parent(target_path) {
+        .Ok(p) => p
+        .Err(_) => ""
+    }
+    if parent1.is_empty() {
+        return match explicit_ws {
+            .Some(w) => w.clone()
+            .None => ""
+        }
+    }
+    let base1 = sync_path_basename(parent1)
+    if base1 == ".vscode" || base1 == ".cursor" || base1 == ".zed" || base1 == ".codex" {
+        let parent2 = match try std.path.parent(parent1) {
+            .Ok(p) => p
+            .Err(_) => parent1
+        }
+        return trim_trailing_slash(parent2)
+    }
+    trim_trailing_slash(parent1)
+}
+
+priv fn substitute_workspace_vars(raw: str, ws_abs: str, ws_base: str) -> str {
+    let s = raw.replace(r"${workspaceFolderBasename}", ws_base)
+    s = s.replace(r"${workspaceFolder}", ws_abs)
+    s = s.replace(r"${workspaceRoot}", ws_abs)
+    s = s.replace(r"${cwd}", ws_abs)
+    s
+}
+
+priv fn pin_rel_path(raw: str, ws_abs: str, ws_base: str) -> str {
+    let sub = substitute_workspace_vars(raw, ws_abs, ws_base)
+    if is_rel_path_token(sub) && !ws_abs.is_empty() {
+        let joined = if sub.trim() == "." {
+            ws_abs.clone()
+        } else {
+            "$ws_abs/${sub.trim()}"
+        }
+        return std.path.normalize(joined)
+    }
+    sub
+}
+
+/// Pins relative `cwd`, relative command/args, and `${workspaceFolder}` references to absolute paths.
+pub fn pin_server_to_workspace(srv: ServerConfig, workspace_dir: str) -> ServerConfig {
+    let ws_abs = trim_trailing_slash(workspace_dir)
+    let ws_base = sync_path_basename(ws_abs)
+    let pinned = srv.clone_val()
+    pinned.transport = match pinned.transport {
+        .Stdio { command, args, cwd, env } => {
+            let next_cmd = pin_rel_path(command, ws_abs, ws_base)
+            let next_args: Vec<str> = []
+            for a in args {
+                next_args.push(pin_rel_path(a, ws_abs, ws_base))
+            }
+            let next_cwd: Option<str> = match cwd {
+                .Some(d) => {
+                    let sub = substitute_workspace_vars(d, ws_abs, ws_base)
+                    if !sub.trim().is_empty() && !is_abs_path_token(sub) && !ws_abs.is_empty() {
+                        .Some(std.path.normalize("$ws_abs/${sub.trim()}"))
+                    } else {
+                        .Some(sub)
+                    }
+                }
+                .None => .None
+            }
+            let next_env: Map<str, str> = Map.new()
+            for (k, v) in env.entries() {
+                next_env.insert(k.clone(), substitute_workspace_vars(v, ws_abs, ws_base))
+            }
+            .Stdio { command: next_cmd, args: next_args, cwd: next_cwd, env: next_env }
+        }
+        .Http { url, headers, bearer_env, oauth_client_id, oauth_client_secret_env, oauth_scopes } => {
+            let next_url = substitute_workspace_vars(url, ws_abs, ws_base)
+            let next_headers: Map<str, str> = Map.new()
+            for (k, v) in headers.entries() {
+                next_headers.insert(k.clone(), substitute_workspace_vars(v, ws_abs, ws_base))
+            }
+            .Http {
+                url: next_url
+                headers: next_headers
+                bearer_env
+                oauth_client_id
+                oauth_client_secret_env
+                oauth_scopes
+            }
+        }
+    }
+    pinned
+}
+
+// ============================================================================
+// Span- & Comment-Preserving Surgical JSONC Patcher
+// ============================================================================
+
+priv struct JsoncFormatStyle {
+    indent_unit: str
+    eol: str
+}
+
+priv struct TextEdit {
+    start: u64
+    end: u64
+    replacement: str
+}
+
+priv struct JsoncMember {
+    key: str
+    line_start: u64
+    starts_own_line: bool
+    owns_full_line: bool
+    key_start: u64
+    key_end: u64
+    colon_pos: u64
+    val_start: u64
+    val_end: u64
+    comma_pos: Option<u64>
+    del_start: u64
+    del_end: u64
+}
+
+priv struct JsoncObjectSpan {
+    open_brace: u64
+    close_brace: u64
+    members: Vec<JsoncMember>
+    has_trailing_comma: bool
+    multiline: bool
+    indent: str
+    parent_indent: str
+}
+
+priv const JSONC_MAX_DEPTH: u64 = 128u64
+
+priv fn detect_eol(text: str) -> str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+priv fn detect_indent_unit(bytes: [u8]) -> str {
+    let n = bytes.len()
+    let i: u64 = 0u64
+    let best_spaces: u64 = 0u64
+    while i < n {
+        let line_start = i
+        let spaces: u64 = 0u64
+        let saw_tab = false
+        while i < n && (bytes[i] == ' ' || bytes[i] == '\t') {
+            if bytes[i] == '\t' { saw_tab = true } else { spaces += 1u64 }
+            i += 1u64
+        }
+        if i < n && bytes[i] != '\n' && bytes[i] != '\r' {
+            if saw_tab && spaces == 0u64 {
+                return "\t"
+            }
+            if !saw_tab && spaces > 0u64 {
+                if best_spaces == 0u64 || spaces < best_spaces {
+                    best_spaces = spaces
+                }
+            }
+        }
+        let _ = line_start
+        while i < n && bytes[i] != '\n' { i += 1u64 }
+        if i < n { i += 1u64 }
+    }
+    if best_spaces == 4u64 { "    " } else { "  " }
+}
+
+priv fn line_start_of(bytes: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i > 0u64 && bytes[i - 1u64] != '\n' {
+        i -= 1u64
+    }
+    i
+}
+
+priv fn is_ws_only(bytes: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        if bytes[i] != ' ' && bytes[i] != '\t' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bytes_slice_str(bytes: [u8], from: u64, to: u64) -> str {
+    if from >= to { return "" }
+    let buf = std.bytes.Bytes.with_capacity(to - from)
+    buf.push_bytes(bytes[from..to])
+    buf.to_str() ?? ""
+}
+
+priv fn slice_has_comments(bytes: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i + 1u64 < to {
+        if bytes[i] == '/' && (bytes[i + 1u64] == '/' || bytes[i + 1u64] == '*') {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn skip_ws_and_comments(bytes: [u8], start: u64) -> u64 fails { ClientSyncError } {
+    let n = bytes.len()
+    let i = start
+    while i < n {
+        let b = bytes[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1u64
+        } else if b == '/' && i + 1u64 < n && bytes[i + 1u64] == '/' {
+            i += 2u64
+            while i < n && bytes[i] != '\n' {
+                i += 1u64
+            }
+        } else if b == '/' && i + 1u64 < n && bytes[i + 1u64] == '*' {
+            i += 2u64
+            let closed = false
+            while i + 1u64 < n {
+                if bytes[i] == '*' && bytes[i + 1u64] == '/' {
+                    i += 2u64
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed {
+                fail sync_err("unterminated block comment in JSONC")
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn scan_json_string(bytes: [u8], start: u64) -> (u64, str) fails { ClientSyncError } {
+    let n = bytes.len()
+    if start >= n || bytes[start] != '"' {
+        fail sync_err("expected JSON string at offset $start")
+    }
+    let i = start + 1u64
+    let escaped = false
+    while i < n {
+        let b = bytes[i]
+        if escaped {
+            escaped = false
+        } else if b == '\\' {
+            escaped = true
+        } else if b == '"' {
+            let end = i + 1u64
+            let decoded = try { std.json.decode_bytes<str>(bytes[start..end])? } catch {
+                e => fail sync_err("invalid JSON string literal: $e")
+            }
+            return (end, decoded)
+        }
+        i += 1u64
+    }
+    fail sync_err("unterminated JSON string literal at offset $start")
+}
+
+priv fn skip_jsonc_value(bytes: [u8], start: u64, depth: u64) -> u64 fails { ClientSyncError } {
+    if depth > JSONC_MAX_DEPTH {
+        fail sync_err("JSONC nesting exceeds maximum depth")
+    }
+    let n = bytes.len()
+    if start >= n {
+        fail sync_err("unexpected end of JSONC input while reading value")
+    }
+    let b = bytes[start]
+    if b == '"' {
+        let (end, _) = scan_json_string(bytes, start)?
+        return end
+    }
+    if b == '{' {
+        let i = skip_ws_and_comments(bytes, start + 1u64)?
+        if i < n && bytes[i] == '}' {
+            return i + 1u64
+        }
+        loop {
+            if i >= n { fail sync_err("unterminated JSONC object") }
+            if bytes[i] == '}' { return i + 1u64 }
+            let (key_end, _) = scan_json_string(bytes, i)?
+            i = skip_ws_and_comments(bytes, key_end)?
+            if i >= n || bytes[i] != ':' {
+                fail sync_err("expected ':' after object key at offset $i")
+            }
+            i = skip_ws_and_comments(bytes, i + 1u64)?
+            let val_end = skip_jsonc_value(bytes, i, depth + 1u64)?
+            i = skip_ws_and_comments(bytes, val_end)?
+            if i < n && bytes[i] == ',' {
+                i = skip_ws_and_comments(bytes, i + 1u64)?
+                continue
+            }
+            if i < n && bytes[i] == '}' {
+                return i + 1u64
+            }
+            fail sync_err("expected ',' or '}' in JSONC object at offset $i")
+        }
+    }
+    if b == '[' {
+        let i = skip_ws_and_comments(bytes, start + 1u64)?
+        if i < n && bytes[i] == ']' {
+            return i + 1u64
+        }
+        loop {
+            if i >= n { fail sync_err("unterminated JSONC array") }
+            if bytes[i] == ']' { return i + 1u64 }
+            let el_end = skip_jsonc_value(bytes, i, depth + 1u64)?
+            i = skip_ws_and_comments(bytes, el_end)?
+            if i < n && bytes[i] == ',' {
+                i = skip_ws_and_comments(bytes, i + 1u64)?
+                continue
+            }
+            if i < n && bytes[i] == ']' {
+                return i + 1u64
+            }
+            fail sync_err("expected ',' or ']' in JSONC array at offset $i")
+        }
+    }
+    // Literal: true, false, null, or number.
+    let i = start
+    while i < n {
+        let c = bytes[i]
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-' || c == '+' || c == '.'
+        if !ok { break }
+        i += 1u64
+    }
+    if i == start {
+        fail sync_err("unexpected token in JSONC value at offset $start")
+    }
+    i
+}
+
+/// Scans trailing horizontal whitespace and optional same-line comments after a member's value/comma.
+/// Returns `.Some(end_after_eol)` when nothing else appears on that line, else `.None`.
+priv fn scan_same_line_tail(bytes: [u8], after_pos: u64) -> Option<u64> {
+    let n = bytes.len()
+    let i = after_pos
+    while i < n {
+        let b = bytes[i]
+        if b == ' ' || b == '\t' {
+            i += 1u64
+        } else if b == '/' && i + 1u64 < n && bytes[i + 1u64] == '/' {
+            i += 2u64
+            while i < n && bytes[i] != '\n' && bytes[i] != '\r' {
+                i += 1u64
+            }
+        } else if b == '/' && i + 1u64 < n && bytes[i + 1u64] == '*' {
+            i += 2u64
+            let closed = false
+            while i + 1u64 < n {
+                if bytes[i] == '\n' || bytes[i] == '\r' {
+                    return .None
+                }
+                if bytes[i] == '*' && bytes[i + 1u64] == '/' {
+                    i += 2u64
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed { return .None }
+        } else if b == '\r' {
+            if i + 1u64 < n && bytes[i + 1u64] == '\n' {
+                return .Some(i + 2u64)
+            }
+            return .Some(i + 1u64)
+        } else if b == '\n' {
+            return .Some(i + 1u64)
+        } else {
+            return .None
+        }
+    }
+    .Some(n)
+}
+
+priv fn parse_jsonc_object(bytes: [u8], open_brace: u64) -> JsoncObjectSpan fails { ClientSyncError } {
+    let n = bytes.len()
+    if open_brace >= n || bytes[open_brace] != '{' {
+        fail sync_err("expected '{' at offset $open_brace")
+    }
+    let members: Vec<JsoncMember> = []
+    let i = skip_ws_and_comments(bytes, open_brace + 1u64)?
+    let close_brace: u64 = 0u64
+    let has_trailing_comma = false
+
+    loop {
+        if i >= n {
+            fail sync_err("unterminated JSONC object starting at offset $open_brace")
+        }
+        if bytes[i] == '}' {
+            close_brace = i
+            break
+        }
+        let key_start = i
+        let (key_end, key) = scan_json_string(bytes, key_start)?
+        let ls = line_start_of(bytes, key_start)
+        let starts_own_line = is_ws_only(bytes, ls, key_start)
+
+        let colon_pos = skip_ws_and_comments(bytes, key_end)?
+        if colon_pos >= n || bytes[colon_pos] != ':' {
+            fail sync_err("expected ':' after key '$key'")
+        }
+        let val_start = skip_ws_and_comments(bytes, colon_pos + 1u64)?
+        let val_end = skip_jsonc_value(bytes, val_start, 0u64)?
+        let next = skip_ws_and_comments(bytes, val_end)?
+
+        let comma_pos: Option<u64> = .None
+        if next < n && bytes[next] == ',' {
+            comma_pos = .Some(next)
+            i = skip_ws_and_comments(bytes, next + 1u64)?
+            if i < n && bytes[i] == '}' {
+                has_trailing_comma = true
+            }
+        } else if next < n && bytes[next] == '}' {
+            i = next
+        } else {
+            fail sync_err("expected ',' or '}' after member '$key'")
+        }
+
+        let after_member = match comma_pos {
+            .Some(cp) => cp + 1u64
+            .None => val_end
+        }
+        let owns_full_line = false
+        let del_start = key_start
+        let del_end = after_member
+
+        if starts_own_line {
+            if scan_same_line_tail(bytes, after_member) is .Some(tail_end) {
+                owns_full_line = true
+                del_start = ls
+                del_end = tail_end
+            } else {
+                // Another token shares this line; delete only up to it without touching the newline.
+                let k = after_member
+                while k < n && (bytes[k] == ' ' || bytes[k] == '\t') {
+                    k += 1u64
+                }
+                del_start = key_start
+                del_end = k
+            }
+        } else {
+            let k = after_member
+            if comma_pos.is_some() {
+                while k < n && (bytes[k] == ' ' || bytes[k] == '\t') {
+                    k += 1u64
+                }
+            }
+            del_start = key_start
+            del_end = k
+        }
+
+        members.push(JsoncMember {
+            key
+            line_start: ls
+            starts_own_line
+            owns_full_line
+            key_start
+            key_end
+            colon_pos
+            val_start
+            val_end
+            comma_pos
+            del_start
+            del_end
+        })
+    }
+
+    let multiline = for p in open_brace..close_brace {
+        if bytes[p] == '\n' {
+            break true
+        }
+    } else {
+        false
+    }
+    let close_ls = line_start_of(bytes, close_brace)
+    let parent_indent = if is_ws_only(bytes, close_ls, close_brace) {
+        bytes_slice_str(bytes, close_ls, close_brace)
+    } else {
+        let open_ls = line_start_of(bytes, open_brace)
+        let p = open_ls
+        while p < open_brace && (bytes[p] == ' ' || bytes[p] == '\t') {
+            p += 1u64
+        }
+        bytes_slice_str(bytes, open_ls, p)
+    }
+
+    let unit = detect_indent_unit(bytes)
+    let indent = "$parent_indent$unit"
+    for m in members {
+        if m.starts_own_line {
+            indent = bytes_slice_str(bytes, m.line_start, m.key_start)
+            break
+        }
+    }
+
+    JsoncObjectSpan {
+        open_brace
+        close_brace
+        members
+        has_trailing_comma
+        multiline
+        indent
+        parent_indent
+    }
+}
+
+priv fn reindent_pretty_json(pretty: str, base_indent: str, style: JsoncFormatStyle) -> str {
+    let lines = pretty.lines()
+    let out = std.bytes.Bytes.with_capacity(pretty.len() + 64u64)
+    for idx in 0..lines.len() {
+        let line = lines[idx]
+        if idx == 0u64 {
+            out.push_str(line)
+        } else {
+            out.push_str(style.eol)
+            out.push_str(base_indent)
+            let lead: u64 = 0u64
+            while lead + 1u64 < line.len() && line.byte(lead) == ' ' && line.byte(lead + 1u64) == ' ' {
+                out.push_str(style.indent_unit)
+                lead += 2u64
+            }
+            out.push_str(line[lead..line.len()])
+        }
+    }
+    out.to_str() ?? pretty.clone()
+}
+
+priv fn apply_text_edits(raw: str, move edits: Vec<TextEdit>) -> str fails { ClientSyncError } {
+    if edits.is_empty() {
+        return raw.clone()
+    }
+    edits.sort_by({ (a: TextEdit, b: TextEdit) -> Ordering =>
+        if a.start < b.start { .Less }
+        else if a.start > b.start { .Greater }
+        else if a.end < b.end { .Less }
+        else if a.end > b.end { .Greater }
+        else { .Equal }
+    })
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 256u64)
+    let pos: u64 = 0u64
+    for ed in edits {
+        if ed.start < pos || ed.end > bytes.len() || ed.start > ed.end {
+            fail sync_err("internal edit range conflict at ${ed.start}..${ed.end}")
+        }
+        if ed.start > pos {
+            out.push_bytes(bytes[pos..ed.start])
+        }
+        if !ed.replacement.is_empty() {
+            out.push_str(ed.replacement)
+        }
+        pos = ed.end
+    }
+    if pos < bytes.len() {
+        out.push_bytes(bytes[pos..bytes.len()])
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn contains_str(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+/// Inserts a brand-new `key: pretty_val` member at the end of `obj`, preserving all comments and trailing comma conventions.
+priv fn build_insert_member_edits(
+    bytes: [u8],
+    obj: JsoncObjectSpan,
+    key: str,
+    pretty_val: str,
+    style: JsoncFormatStyle,
+    mut edits: Vec<TextEdit>,
+) {
+    let key_json = std.json.encode(key)
+    let formatted_val = reindent_pretty_json(pretty_val, obj.indent, style)
+    let trailing = if obj.has_trailing_comma { "," } else { "" }
+    let eol = style.eol
+
+    if obj.members.is_empty() {
+        let has_inner_comments = slice_has_comments(bytes, obj.open_brace + 1u64, obj.close_brace)
+        if !has_inner_comments {
+            let body = "$eol${obj.indent}$key_json: $formatted_val$trailing$eol${obj.parent_indent}"
+            edits.push(TextEdit { start: obj.open_brace + 1u64, end: obj.close_brace, replacement: move body })
+        } else {
+            let close_ls = line_start_of(bytes, obj.close_brace)
+            let close_own = is_ws_only(bytes, close_ls, obj.close_brace)
+            if close_own {
+                let prefix = if close_ls > 0u64 && bytes[close_ls - 1u64] != '\n' { eol.clone() } else { "" }
+                let ins = "$prefix${obj.indent}$key_json: $formatted_val$trailing$eol"
+                edits.push(TextEdit { start: close_ls, end: close_ls, replacement: move ins })
+            } else {
+                let ins = "$eol${obj.indent}$key_json: $formatted_val$trailing$eol${obj.parent_indent}"
+                edits.push(TextEdit { start: obj.close_brace, end: obj.close_brace, replacement: move ins })
+            }
+        }
+        return
+    }
+
+    let last = obj.members[obj.members.len() - 1u64]
+    if last.comma_pos.is_none() {
+        // Place comma immediately after value, BEFORE any inline comment on `last`'s line.
+        edits.push(TextEdit { start: last.val_end, end: last.val_end, replacement: "," })
+    }
+    let close_ls = line_start_of(bytes, obj.close_brace)
+    let close_own = is_ws_only(bytes, close_ls, obj.close_brace)
+    if obj.multiline && close_own {
+        let prefix = if close_ls > 0u64 && bytes[close_ls - 1u64] != '\n' { eol.clone() } else { "" }
+        let ins = "$prefix${obj.indent}$key_json: $formatted_val$trailing$eol"
+        edits.push(TextEdit { start: close_ls, end: close_ls, replacement: move ins })
+    } else {
+        let ins = "$eol${obj.indent}$key_json: $formatted_val$trailing$eol${obj.parent_indent}"
+        edits.push(TextEdit { start: obj.close_brace, end: obj.close_brace, replacement: move ins })
+    }
+}
+
+/// Surgically edits members inside an existing JSONC container object: removes `remove_ids` and optionally upserts `upsert`.
+priv fn build_container_member_edits(
+    bytes: [u8],
+    obj: JsoncObjectSpan,
+    remove_ids: [str],
+    upsert: Option<(str, str)>,
+    style: JsoncFormatStyle,
+    mut edits: Vec<TextEdit>,
+) {
+    let eol = style.eol
+    let upsert_key_opt: Option<str> = match upsert {
+        .Some((k, _)) => .Some(k.clone())
+        .None => .None
+    }
+    let upsert_existing_idx: Option<u64> = .None
+    if upsert_key_opt is .Some(uk) {
+        for i in 0..obj.members.len() {
+            if obj.members[i].key == uk {
+                upsert_existing_idx = .Some(i)
+                break
+            }
+        }
+    }
+
+    let kept_indices: Vec<u64> = []
+    let removed_indices: Vec<u64> = []
+    for i in 0..obj.members.len() {
+        let is_upsert = match upsert_existing_idx {
+            .Some(ui) => ui == i
+            .None => false
+        }
+        if !is_upsert && contains_str(remove_ids, obj.members[i].key) {
+            removed_indices.push(i)
+        } else {
+            kept_indices.push(i)
+        }
+    }
+
+    // 1. Delete all removed members.
+    for ri in removed_indices {
+        let m = obj.members[ri]
+        edits.push(TextEdit { start: m.del_start, end: m.del_end, replacement: "" })
+    }
+
+    // 2. Handle upsert (either in-place update or append).
+    match upsert {
+        .Some((uk, pretty_val)) => {
+            match upsert_existing_idx {
+                .Some(ui) => {
+                    // Replace existing entry value in-place, preserving surrounding comments & key order.
+                    let m = obj.members[ui]
+                    let base = if m.starts_own_line {
+                        bytes_slice_str(bytes, m.line_start, m.key_start)
+                    } else {
+                        obj.indent.clone()
+                    }
+                    let formatted_val = reindent_pretty_json(pretty_val, base, style)
+                    let existing_val = bytes_slice_str(bytes, m.val_start, m.val_end)
+                    if existing_val != formatted_val {
+                        edits.push(TextEdit { start: m.val_start, end: m.val_end, replacement: move formatted_val })
+                    }
+                    // If removing trailing siblings left a comma on the new last member in strict JSON, drop it.
+                    if !kept_indices.is_empty() && !obj.has_trailing_comma {
+                        let last_ki = kept_indices[kept_indices.len() - 1u64]
+                        let last_m = obj.members[last_ki]
+                        if last_m.comma_pos is .Some(cp) {
+                            edits.push(TextEdit { start: cp, end: cp + 1u64, replacement: "" })
+                        }
+                    }
+                }
+                .None => {
+                    let key_json = std.json.encode(uk)
+                    let formatted_val = reindent_pretty_json(pretty_val, obj.indent, style)
+                    let trailing = if obj.has_trailing_comma { "," } else { "" }
+
+                    if obj.members.is_empty() {
+                        build_insert_member_edits(bytes, obj, uk, pretty_val, style, mut edits)
+                    } else if kept_indices.is_empty() {
+                        // All prior members were removed; insert the new entry cleanly inside `{ ... }`.
+                        let close_ls = line_start_of(bytes, obj.close_brace)
+                        let close_own = is_ws_only(bytes, close_ls, obj.close_brace)
+                        if obj.multiline && close_own {
+                            let ins = "${obj.indent}$key_json: $formatted_val$trailing$eol"
+                            edits.push(TextEdit { start: close_ls, end: close_ls, replacement: move ins })
+                        } else {
+                            let ins = "$eol${obj.indent}$key_json: $formatted_val$trailing$eol${obj.parent_indent}"
+                            edits.push(TextEdit { start: obj.close_brace, end: obj.close_brace, replacement: move ins })
+                        }
+                    } else {
+                        let last_ki = kept_indices[kept_indices.len() - 1u64]
+                        let last_m = obj.members[last_ki]
+                        if last_m.comma_pos.is_none() {
+                            edits.push(TextEdit { start: last_m.val_end, end: last_m.val_end, replacement: "," })
+                        }
+                        let close_ls = line_start_of(bytes, obj.close_brace)
+                        let close_own = is_ws_only(bytes, close_ls, obj.close_brace)
+                        if obj.multiline && close_own {
+                            let prefix = if close_ls > 0u64 && bytes[close_ls - 1u64] != '\n' { eol.clone() } else { "" }
+                            let ins = "$prefix${obj.indent}$key_json: $formatted_val$trailing$eol"
+                            edits.push(TextEdit { start: close_ls, end: close_ls, replacement: move ins })
+                        } else {
+                            let ins = "$eol${obj.indent}$key_json: $formatted_val$trailing$eol${obj.parent_indent}"
+                            edits.push(TextEdit { start: obj.close_brace, end: obj.close_brace, replacement: move ins })
+                        }
+                    }
+                }
+            }
+        }
+        .None => {
+            // Disconnect/remove only: ensure strict JSON does not gain a trailing comma on the new last member.
+            if !kept_indices.is_empty() && !obj.has_trailing_comma {
+                let last_ki = kept_indices[kept_indices.len() - 1u64]
+                let last_m = obj.members[last_ki]
+                if last_m.comma_pos is .Some(cp) {
+                    edits.push(TextEdit { start: cp, end: cp + 1u64, replacement: "" })
+                }
+            }
+        }
+    }
+}
+
+priv fn find_member_index(obj: JsoncObjectSpan, key: str) -> Option<u64> {
+    for i in 0..obj.members.len() {
+        if obj.members[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Surgically patches a JSONC/JSON document at `container_path` (1 or 2 keys deep), preserving comments,
+/// key ordering, trailing-comma conventions, indentation, line endings, and all unrelated keys.
+pub fn patch_jsonc_container(
+    raw: str,
+    container_path: [str],
+    remove_ids: [str],
+    upsert: Option<(str, str)>,
+) -> str fails { ClientSyncError } {
+    if container_path.is_empty() || container_path.len() > 2u64 {
+        fail sync_err("container_path must have 1 or 2 segments")
+    }
+    let bytes: [u8] = raw
+    let eol = detect_eol(raw)
+    let indent_unit = detect_indent_unit(bytes)
+    let style = JsoncFormatStyle { indent_unit, eol }
+    let first = skip_ws_and_comments(bytes, 0u64)?
+
+    // Empty or comment-only file.
+    if first >= bytes.len() {
+        let .Some((uk, entry_raw)) = upsert else {
+            return raw.clone()
+        }
+        let uk_json = std.json.encode(uk)
+        let compact = if container_path.len() == 1u64 {
+            let k1 = std.json.encode(container_path[0])
+            "{$k1:{$uk_json:$entry_raw}}"
+        } else {
+            let k1 = std.json.encode(container_path[0])
+            let k2 = std.json.encode(container_path[1])
+            "{$k1:{$k2:{$uk_json:$entry_raw}}}"
+        }
+        let pretty = std.json.format_pretty(compact) ?? compact
+        let formatted = reindent_pretty_json(pretty, "", style)
+        let out = raw.clone()
+        if !out.is_empty() && !out.ends_with("\n") {
+            out.push(style.eol)
+        }
+        out.push(formatted)
+        out.push(style.eol)
+        return out
+    }
+
+    if bytes[first] != '{' {
+        fail sync_err("target JSONC root must be an object")
+    }
+    let root_obj = parse_jsonc_object(bytes, first)?
+    let edits: Vec<TextEdit> = []
+
+    // Pre-format upsert value via std.json.format_pretty for clean indentation.
+    let pretty_upsert: Option<(str, str)> = match upsert {
+        .Some((uk, raw_val)) => {
+            let p = try { std.json.format_pretty(raw_val)? } catch {
+                e => fail sync_err("invalid generated JSON entry: $e")
+            }
+            .Some((uk.clone(), p))
+        }
+        .None => .None
+    }
+
+    let k1 = container_path[0]
+    match find_member_index(root_obj, k1) {
+        .None => {
+            if pretty_upsert is .Some((uk, _)) {
+                let raw_val = match upsert { .Some((_, rv)) => rv, .None => "{}" }
+                let uk_json = std.json.encode(uk)
+                let wrapped_compact = if container_path.len() == 1u64 {
+                    "{$uk_json:$raw_val}"
+                } else {
+                    let k2_json = std.json.encode(container_path[1])
+                    "{$k2_json:{$uk_json:$raw_val}}"
+                }
+                let wrapped_pretty = std.json.format_pretty(wrapped_compact) ?? wrapped_compact
+                build_insert_member_edits(bytes, root_obj, k1, wrapped_pretty, style, mut edits)
+            }
+        }
+        .Some(idx1) => {
+            let m1 = root_obj.members[idx1]
+            if bytes[m1.val_start] != '{' {
+                fail sync_err("field '$k1' in target file is not a JSON object")
+            }
+            let obj1 = parse_jsonc_object(bytes, m1.val_start)?
+            if container_path.len() == 1u64 {
+                build_container_member_edits(bytes, obj1, remove_ids, pretty_upsert, style, mut edits)
+            } else {
+                let k2 = container_path[1]
+                match find_member_index(obj1, k2) {
+                    .None => {
+                        if pretty_upsert is .Some((uk, _)) {
+                            let raw_val = match upsert { .Some((_, rv)) => rv, .None => "{}" }
+                            let uk_json = std.json.encode(uk)
+                            let wrapped_compact = "{$uk_json:$raw_val}"
+                            let wrapped_pretty = std.json.format_pretty(wrapped_compact) ?? wrapped_compact
+                            build_insert_member_edits(bytes, obj1, k2, wrapped_pretty, style, mut edits)
+                        }
+                    }
+                    .Some(idx2) => {
+                        let m2 = obj1.members[idx2]
+                        if bytes[m2.val_start] != '{' {
+                            fail sync_err("field '$k1.$k2' in target file is not a JSON object")
+                        }
+                        let obj2 = parse_jsonc_object(bytes, m2.val_start)?
+                        build_container_member_edits(bytes, obj2, remove_ids, pretty_upsert, style, mut edits)
+                    }
+                }
+            }
+        }
+    }
+
+    let patched = apply_text_edits(raw, move edits)?
+
+    // Validation gate: guarantee output is always valid JSONC (and valid strict JSON when original was strict JSON).
+    let stripped = strip_jsonc(patched)
+    if (try std.json.Doc.parse(stripped)).is_err() {
+        fail sync_err("patched JSONC failed validation; aborting write to preserve original file")
+    }
+    if (try std.json.Doc.parse(raw)).is_ok() {
+        if (try std.json.Doc.parse(patched)).is_err() {
+            fail sync_err("patched strict JSON failed validation; aborting write to preserve original file")
+        }
+    }
+    patched
+}
+
+// ============================================================================
+// Comment-Preserving TOML Patcher (Codex)
+// ============================================================================
+
+priv fn toml_seg(key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(key.len() + 4u64)
+    toml.write_toml_key_seg(mut out, key)
+    out.to_str() ?? key.clone()
+}
+
+priv fn toml_str_array_literal(items: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_str(", ") }
+        toml.write_toml_basic_str(mut out, items[i])
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+priv fn patch_codex_toml_text(
+    raw: str,
+    remove_ids: [str],
+    opts: ClientSyncOptions,
+) -> str fails { ClientSyncError } {
+    let ops: Vec<toml.EditOp> = []
+    for id in remove_ids {
+        if opts.mode != .Disconnect && id == "hemogoblin" {
+            continue
+        }
+        ops.push(.Del { path: "mcp_servers.${toml_seg(id)}", if_exists: true })
+    }
+
+    if opts.mode == .Disconnect {
+        ops.push(.Del { path: "mcp_servers.hemogoblin", if_exists: true })
+    } else if opts.use_stdio {
+        ops.push(.Del { path: "mcp_servers.hemogoblin.url", if_exists: true })
+        ops.push(.Del { path: "mcp_servers.hemogoblin.http_headers", if_exists: true })
+        ops.push(.Del { path: "mcp_servers.hemogoblin.headers", if_exists: true })
+        ops.push(.Del { path: "mcp_servers.hemogoblin.bearer_token_env_var", if_exists: true })
+        ops.push(.Del { path: "mcp_servers.hemogoblin.env_http_headers", if_exists: true })
+        ops.push(.Set { path: "mcp_servers.hemogoblin.command", raw_value: opts.launcher_path.clone(), as_string: true })
+        let args = build_stdio_launcher_args(opts.config_path, opts.profile)
+        ops.push(.Set { path: "mcp_servers.hemogoblin.args", raw_value: toml_str_array_literal(args.view_of()), as_string: false })
+    } else {
+        ops.push(.Del { path: "mcp_servers.hemogoblin.command", if_exists: true })
+        ops.push(.Del { path: "mcp_servers.hemogoblin.args", if_exists: true })
+        ops.push(.Del { path: "mcp_servers.hemogoblin.cwd", if_exists: true })
+        ops.push(.Del { path: "mcp_servers.hemogoblin.env", if_exists: true })
+        let url = effective_gateway_url(opts.gateway_host, opts.gateway_port, opts.gateway_endpoint, opts.profile)
+        ops.push(.Set { path: "mcp_servers.hemogoblin.url", raw_value: move url, as_string: true })
+        match opts.bearer_token {
+            .Some(tok) if !tok.trim().is_empty() => {
+                ops.push(.Set {
+                    path: "mcp_servers.hemogoblin.http_headers.Authorization"
+                    raw_value: "Bearer ${tok.trim()}"
+                    as_string: true
+                })
+            }
+            _ => {
+                ops.push(.Del { path: "mcp_servers.hemogoblin.http_headers.Authorization", if_exists: true })
+            }
+        }
+    }
+
+    let patched = try { toml.edit(raw, ops.view_of())? } catch {
+        e => fail sync_err("failed to patch Codex TOML: $e")
+    }
+
+    // If disconnecting or clearing Authorization left an empty `[mcp_servers.hemogoblin.http_headers]`, prune it.
+    if opts.mode != .Disconnect && !opts.use_stdio {
+        let has_token = match opts.bearer_token {
+            .Some(t) if !t.trim().is_empty() => true
+            _ => false
+        }
+        if !has_token {
+            if (try toml.parse(patched)) is .Ok(doc) {
+                if doc.get_table("mcp_servers") is .Some(ms)
+                    && ms.get_table("hemogoblin") is .Some(hg)
+                    && hg.get_table("http_headers") is .Some(.Table { entries })
+                    && entries.is_empty()
+                {
+                    patched = try {
+                        toml.delete_path_with(patched, "mcp_servers.hemogoblin.http_headers", true, .V1_1)?
+                    } catch {
+                        e => fail sync_err("failed to prune empty http_headers table in Codex TOML: $e")
+                    }
+                }
+            }
+        }
+    }
+
+    // Validation gate.
+    if (try toml.parse(patched)).is_err() {
+        fail sync_err("patched Codex TOML failed validation; aborting write")
+    }
+    patched
+}
+
+// ============================================================================
+// Client Container Routing & Pure Patch Entrypoint
+// ============================================================================
+
+priv fn resolve_jsonc_container_path(client: ClientKind, raw: str, target_path: str) -> Vec<str> {
+    let lower_path = std.text.ascii_lower_str(target_path)
+    match client {
+        .OpenCode => {
+            // Preserve legacy nested `mcp.servers` if already used in this file; otherwise use native `mcp`.
+            let clean = strip_jsonc(raw)
+            if (try std.json.Doc.parse(clean)) is .Ok(doc) {
+                if doc.root().get("mcp") is .Some(mcp) && mcp.is_object() {
+                    if mcp.get("servers") is .Some(s)
+                        && s.is_object()
+                        && s.get("command").is_none()
+                        && s.get("url").is_none()
+                        && s.get("serverUrl").is_none()
+                        && s.get("type").is_none()
+                    {
+                        return ["mcp", "servers"]
+                    }
+                }
+            }
+            ["mcp"]
+        }
+        .VsCode => {
+            if lower_path.ends_with("settings.json") {
+                ["mcp", "servers"]
+            } else if lower_path.ends_with("mcp-config.json") {
+                ["mcpServers"]
+            } else {
+                ["servers"]
+            }
+        }
+        .Zed => ["context_servers"]
+        _ => ["mcpServers"]
+    }
+}
+
+/// Pure text-to-text surgical patcher for any of the 9 supported AI clients (JSONC or TOML).
+pub fn patch_client_config_text(
+    client: ClientKind,
+    raw_text: str,
+    target_path: str,
+    remove_ids: [str],
+    opts: ClientSyncOptions,
+) -> str fails { ClientSyncError } {
+    if client.config_format() == .Toml {
+        return patch_codex_toml_text(raw_text, remove_ids, opts)?
+    }
+    let container = resolve_jsonc_container_path(client, raw_text, target_path)
+    let upsert: Option<(str, str)> = if opts.mode == .Disconnect {
+        .None
+    } else {
+        let entry_body = build_client_json_entry_body(
+            client,
+            opts.gateway_host,
+            opts.gateway_port,
+            opts.gateway_endpoint,
+            opts.use_stdio,
+            opts.launcher_path,
+            opts.config_path,
+            opts.profile,
+            opts.bearer_token,
+        )
+        .Some(("hemogoblin", move entry_body))
+    }
+    patch_jsonc_container(raw_text, container.view_of(), remove_ids, upsert)?
+}
+
+// ============================================================================
+// Unified Readable Diff Generator
+// ============================================================================
+
+priv fn split_diff_lines(text: str) -> Vec<str> {
+    if text.is_empty() {
+        return []
+    }
+    let out: Vec<str> = []
+    let lines = text.lines()
+    for l in lines {
+        if l.ends_with("\r") {
+            out.push(l[0..l.len() - 1u64].clone())
+        } else {
+            out.push(l.clone())
+        }
+    }
+    out
+}
+
+/// Builds a readable unified diff (`--- a/...`, `+++ b/...`, `-`/`+` lines with context).
+pub fn build_unified_diff(path: str, old_text: str, new_text: str) -> str {
+    if old_text == new_text {
+        return ""
+    }
+    let a = split_diff_lines(old_text)
+    let b = split_diff_lines(new_text)
+
+    // Trim identical prefix & suffix lines to keep diff minimal and fast even on large editor settings files.
+    let prefix: u64 = 0u64
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1u64
+    }
+    let suffix: u64 = 0u64
+    while suffix + prefix < a.len()
+        && suffix + prefix < b.len()
+        && a[a.len() - 1u64 - suffix] == b[b.len() - 1u64 - suffix]
+    {
+        suffix += 1u64
+    }
+
+    let a_mid_len = a.len() - prefix - suffix
+    let b_mid_len = b.len() - prefix - suffix
+    let ctx: u64 = 3u64
+    let ctx_before = if prefix > ctx { ctx } else { prefix }
+    let ctx_after = if suffix > ctx { ctx } else { suffix }
+
+    let hunk_old_start = prefix - ctx_before + 1u64
+    let hunk_old_count = ctx_before + a_mid_len + ctx_after
+    let hunk_new_start = prefix - ctx_before + 1u64
+    let hunk_new_count = ctx_before + b_mid_len + ctx_after
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("--- a/$path\n")
+    out.push_str("+++ b/$path\n")
+    out.push_str("@@ -$hunk_old_start,$hunk_old_count +$hunk_new_start,$hunk_new_count @@\n")
+
+    for i in (prefix - ctx_before)..prefix {
+        out.push_str(" ${a[i]}\n")
+    }
+
+    // Use exact LCS when the changed region is bounded; fall back to block replace on giant diffs.
+    if a_mid_len <= 250u64 && b_mid_len <= 250u64 {
+        let rows = a_mid_len + 1u64
+        let cols = b_mid_len + 1u64
+        let dp = Vec.filled<u64>(rows * cols, 0u64)
+        let r = a_mid_len
+        while r > 0u64 {
+            r -= 1u64
+            let c = b_mid_len
+            while c > 0u64 {
+                c -= 1u64
+                if a[prefix + r] == b[prefix + c] {
+                    dp[r * cols + c] = dp[(r + 1u64) * cols + (c + 1u64)] + 1u64
+                } else {
+                    let down = dp[(r + 1u64) * cols + c]
+                    let right = dp[r * cols + (c + 1u64)]
+                    dp[r * cols + c] = if down >= right { down } else { right }
+                }
+            }
+        }
+        let i: u64 = 0u64
+        let j: u64 = 0u64
+        while i < a_mid_len && j < b_mid_len {
+            if a[prefix + i] == b[prefix + j] {
+                out.push_str(" ${a[prefix + i]}\n")
+                i += 1u64
+                j += 1u64
+            } else if dp[(i + 1u64) * cols + j] >= dp[i * cols + (j + 1u64)] {
+                out.push_str("-${a[prefix + i]}\n")
+                i += 1u64
+            } else {
+                out.push_str("+${b[prefix + j]}\n")
+                j += 1u64
+            }
+        }
+        while i < a_mid_len {
+            out.push_str("-${a[prefix + i]}\n")
+            i += 1u64
+        }
+        while j < b_mid_len {
+            out.push_str("+${b[prefix + j]}\n")
+            j += 1u64
+        }
+    } else {
+        for i in 0..a_mid_len {
+            out.push_str("-${a[prefix + i]}\n")
+        }
+        for j in 0..b_mid_len {
+            out.push_str("+${b[prefix + j]}\n")
+        }
+    }
+
+    for i in 0..ctx_after {
+        out.push_str(" ${a[a.len() - suffix + i]}\n")
+    }
+
+    out.to_str() ?? ""
+}
+
+// ============================================================================
+// Status, Preview, Atomic Backup, Apply & Byte-for-Byte Restore
+// ============================================================================
+
+/// Classifies the current connection status of an existing client config file text.
+pub fn client_connection_status(
+    client: ClientKind,
+    text: str,
+    source_path: str,
+    gateway_host: str = "127.0.0.1",
+    gateway_port: u16 = 7420u16,
+    gateway_endpoint: str = "/mcp",
+) -> ClientConnectionStatus {
+    let parsed = parse_client_config(client, text, source_path, .Global, gateway_host, gateway_port, gateway_endpoint)
+    let has_hemo = !parsed.hemogoblin_ids.is_empty()
+    let has_other = !parsed.servers.is_empty()
+    if has_hemo && has_other {
+        .Mixed
+    } else if has_hemo {
+        .Connected
+    } else if has_other {
+        .Standalone
+    } else {
+        .Empty
+    }
+}
+
+/// Computes a full dry-run `ClientSyncPlan` (diff, migrated servers, warnings, scope guard) without writing to disk.
+pub fn preview_client_sync(
+    opts: ClientSyncOptions,
+    home_dir: str,
+) -> ClientSyncPlan needs { std.sys.Fs } fails { ClientSyncError } {
+    let target_path = ""
+    let scope = opts.scope
+
+    match opts.target_path {
+        .Some(p) if !p.trim().is_empty() => {
+            target_path = p.clone()
+        }
+        _ => {
+            let candidates = client_candidate_paths(opts.client, home_dir, opts.workspace_dir)
+            let picked_with_mcp = false
+            let picked_any = false
+            for cand in candidates {
+                if cand.scope != opts.scope { continue }
+                if !(std.sys.Fs.exists(cand.path) ?? false) { continue }
+                if !picked_any {
+                    target_path = cand.path.clone()
+                    scope = cand.scope
+                    picked_any = true
+                }
+                let txt_opt: Option<str> = try std.sys.Fs.read_text(cand.path)
+                if txt_opt is .Some(txt) {
+                    let p = parse_client_config(
+                        opts.client,
+                        txt,
+                        cand.path,
+                        cand.scope,
+                        opts.gateway_host,
+                        opts.gateway_port,
+                        opts.gateway_endpoint,
+                    )
+                    if (!p.servers.is_empty() || !p.hemogoblin_ids.is_empty()) && !picked_with_mcp {
+                        target_path = cand.path.clone()
+                        scope = cand.scope
+                        picked_with_mcp = true
+                    }
+                }
+            }
+            if !picked_any {
+                target_path = default_client_target_path(opts.client, home_dir, opts.workspace_dir, opts.scope)
+                scope = opts.scope
+            }
+        }
+    }
+
+    let file_existed = std.sys.Fs.exists(target_path) ?? false
+    let original_text = if file_existed {
+        try { std.sys.Fs.read_text(target_path)? } catch {
+            std.sys.IoError { kind, .. } => fail sync_err("failed to read '$target_path': $kind")
+            std.Malformed { .. } => fail sync_err("cannot patch '$target_path': file is not valid UTF-8")
+        }
+    } else {
+        ""
+    }
+
+    let status: ClientConnectionStatus = if !file_existed {
+        .NotFound
+    } else {
+        client_connection_status(
+            opts.client,
+            original_text,
+            target_path,
+            opts.gateway_host,
+            opts.gateway_port,
+            opts.gateway_endpoint,
+        )
+    }
+
+    let warnings: Vec<str> = []
+    let migrated_server_ids: Vec<str> = []
+    let migrated_servers: Vec<ServerConfig> = []
+    let skipped_server_ids: Vec<str> = []
+    let remove_ids: Vec<str> = []
+    let suggested_profile: Option<str> = .None
+
+    if file_existed {
+        let parsed = parse_client_config(
+            opts.client,
+            original_text,
+            target_path,
+            scope,
+            opts.gateway_host,
+            opts.gateway_port,
+            opts.gateway_endpoint,
+        )
+        // Propagate meaningful parse warnings (skip benign "no container" & self-loop skip notices).
+        if !parsed.missing_container {
+            for w in parsed.warnings {
+                if !w.contains("points back to the gateway") {
+                    warnings.push(w.clone())
+                }
+            }
+        }
+
+        if opts.mode == .Disconnect {
+            for hid in parsed.hemogoblin_ids {
+                remove_ids.push(hid.clone())
+            }
+            if !contains_str(remove_ids.view_of(), "hemogoblin") {
+                remove_ids.push("hemogoblin")
+            }
+        } else {
+            // Remove duplicate custom-named gateway entries pointing back to Hemogoblin so only canonical `hemogoblin` stays.
+            for hid in parsed.hemogoblin_ids {
+                if hid != "hemogoblin" {
+                    remove_ids.push(hid.clone())
+                }
+            }
+
+            if opts.mode == .ConnectAndMigrate {
+                let ws_root = resolve_workspace_root_from_target(target_path, opts.workspace_dir)
+                for srv in parsed.servers {
+                    if opts.migrate_server_ids is .Some(want) && !contains_str(want.view_of(), srv.id) {
+                        skipped_server_ids.push(srv.id.clone())
+                        continue
+                    }
+                    let binding = analyze_workspace_binding(srv, scope)
+                    if binding.has_unresolvable_input {
+                        skipped_server_ids.push(srv.id.clone())
+                        let detail = std.text.join(binding.reasons, "; ")
+                        warnings.push("Skipped migrating '${srv.id}' ($detail); kept in '$target_path'.")
+                        continue
+                    }
+                    if binding.is_workspace_bound {
+                        let prof_slug = derive_workspace_profile_slug(ws_root)
+                        if suggested_profile.is_none() {
+                            suggested_profile = .Some(prof_slug.clone())
+                        }
+                        let detail = std.text.join(binding.reasons, "; ")
+                        match opts.workspace_policy {
+                            .SkipRepoLocal => {
+                                skipped_server_ids.push(srv.id.clone())
+                                warnings.push("Workspace-scoped server '${srv.id}' ($detail) was kept repo-local in '$target_path'. Pin paths with project profile '$prof_slug' to migrate it.")
+                            }
+                            .PinAbsolutePaths => {
+                                if is_abs_path_token(ws_root) {
+                                    let pinned = pin_server_to_workspace(srv, ws_root)
+                                    remove_ids.push(srv.id.clone())
+                                    migrated_server_ids.push(srv.id.clone())
+                                    migrated_servers.push(move pinned)
+                                    warnings.push("Pinned workspace-scoped server '${srv.id}' to '$ws_root'; consider routing this workspace via profile '$prof_slug'.")
+                                } else {
+                                    skipped_server_ids.push(srv.id.clone())
+                                    warnings.push("Cannot pin workspace-scoped server '${srv.id}' without an absolute workspace directory; kept in '$target_path'.")
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    remove_ids.push(srv.id.clone())
+                    migrated_server_ids.push(srv.id.clone())
+                    migrated_servers.push(srv.clone_val())
+                }
+            }
+        }
+    } else if opts.mode == .Disconnect {
+        // Nothing to disconnect when file does not exist.
+        return ClientSyncPlan {
+            client: opts.client
+            target_path
+            scope
+            status
+            file_existed: false
+            changed: false
+            diff: ""
+            original_text: ""
+            patched_text: ""
+            warnings
+        }
+    }
+
+    let patched_text = patch_client_config_text(opts.client, original_text, target_path, remove_ids.view_of(), opts)?
+    let changed = patched_text != original_text
+    let diff = if changed { build_unified_diff(target_path, original_text, patched_text) } else { "" }
+    let contains_secret = match opts.bearer_token {
+        .Some(t) if !t.trim().is_empty() && !opts.use_stdio && opts.client.supports_http() => true
+        _ => false
+    }
+
+    ClientSyncPlan {
+        client: opts.client
+        target_path
+        scope
+        status
+        file_existed
+        changed
+        diff
+        original_text
+        patched_text
+        migrated_server_ids
+        migrated_servers
+        skipped_server_ids
+        warnings
+        suggested_profile
+        contains_secret
+    }
+}
+
+/// Convenience wrapper for `preview_client_sync` reading `$HOME` from the environment.
+pub fn preview_client_sync_from_env(
+    opts: ClientSyncOptions,
+) -> ClientSyncPlan needs { std.sys.Env, std.sys.Fs } fails { ClientSyncError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    preview_client_sync(opts, home)?
+}
+
+/// Returns the default private backup directory for client config snapshots.
+pub fn default_client_backup_dir(home_dir: str) -> str {
+    let clean = trim_trailing_slash(home_dir)
+    if std.os.target() is .MacOs {
+        "$clean/Library/Application Support/Hemogoblin/backups"
+    } else {
+        "$clean/.config/hemogoblin/backups"
+    }
+}
+
+priv fn write_private_bytes_0600(path: str, data: [u8]) -> bool needs { ProcessMetricsSys } {
+    let pb: [u8] = path
+    ProcessMetricsSys.write_private_file_0600(pb, data) == 0i32
+}
+
+priv fn format_backup_timestamp() -> str needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    let dt = std.time.utc(std.time.Timestamp { ns })
+    std.time.format_civil(dt, "%Y%m%dT%H%M%S-%NZ")
+}
+
+priv fn encode_backup_meta(client: ClientKind, target_path: str, timestamp: str, size_bytes: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"client\":")
+    std.json.push_str(mut buf, client.slug())
+    buf.push_str(",\"target_path\":")
+    std.json.push_str(mut buf, target_path)
+    buf.push_str(",\"timestamp\":")
+    std.json.push_str(mut buf, timestamp)
+    buf.push_str(",\"size_bytes\":")
+    buf.push_u64(size_bytes)
+    buf.push_str("}\n")
+    buf.to_str() ?? "{}\n"
+}
+
+priv fn meta_path_for_backup(backup_path: str) -> str {
+    if backup_path.ends_with(".bak") {
+        "${backup_path[0..backup_path.len() - 4u64]}.meta"
+    } else {
+        "$backup_path.meta"
+    }
+}
+
+/// Atomically applies a `ClientSyncPlan`: creates a timestamped `0600` backup first, then writes the patched file.
+pub fn apply_client_sync(
+    plan: ClientSyncPlan,
+    backup_dir: str,
+) -> ClientSyncApplied needs { std.sys.Fs, std.sys.Clock, ProcessMetricsSys } fails { ClientSyncError } {
+    if !plan.changed {
+        return ClientSyncApplied {
+            client: plan.client
+            target_path: plan.target_path.clone()
+            scope: plan.scope
+            changed: false
+            backup_path: .None
+            created_new_file: false
+            migrated_server_ids: plan.migrated_server_ids.clone()
+            migrated_servers: {
+                let cp: Vec<ServerConfig> = []
+                for s in plan.migrated_servers { cp.push(s.clone_val()) }
+                cp
+            }
+            skipped_server_ids: plan.skipped_server_ids.clone()
+            warnings: plan.warnings.clone()
+        }
+    }
+
+    let backup_path_opt: Option<str> = .None
+    if plan.file_existed {
+        let live_bytes = try { std.sys.Fs.read(plan.target_path)? } catch {
+            e => fail sync_err("failed to read '${plan.target_path}' before backup: ${e.kind}")
+        }
+        let expected_bytes: [u8] = plan.original_text
+        if live_bytes.view_of() != expected_bytes {
+            fail sync_err("target file '${plan.target_path}' changed on disk since preview; re-run preview before applying")
+        }
+
+        let clean_bdir = trim_trailing_slash(backup_dir)
+        try { std.sys.Fs.make_dir_all(clean_bdir)? } catch {
+            e => fail sync_err("failed to create backup directory '$clean_bdir': ${e.kind}")
+        }
+        let ts = format_backup_timestamp()
+        let slug = plan.client.slug()
+        let candidate = "$clean_bdir/$slug-$ts.bak"
+        let seq: u64 = 1u64
+        while std.sys.Fs.exists(candidate) ?? false {
+            candidate = "$clean_bdir/$slug-$ts-$seq.bak"
+            seq += 1u64
+        }
+
+        if !write_private_bytes_0600(candidate, live_bytes.view_of()) {
+            fail sync_err("failed to write private 0600 backup '$candidate'")
+        }
+        let meta = encode_backup_meta(plan.client, plan.target_path, ts, live_bytes.len())
+        let meta_bytes: [u8] = meta
+        let _ = write_private_bytes_0600(meta_path_for_backup(candidate), meta_bytes)
+        backup_path_opt = .Some(move candidate)
+    }
+
+    if (try std.path.parent(plan.target_path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            e => fail sync_err("failed to create parent directory '$parent': ${e.kind}")
+        }
+    }
+
+    let patched_bytes: [u8] = plan.patched_text
+    if plan.contains_secret || plan.scope == .Global {
+        if !write_private_bytes_0600(plan.target_path, patched_bytes) {
+            fail sync_err("failed to atomically write '${plan.target_path}'")
+        }
+    } else {
+        try { std.sys.Fs.write_atomic(plan.target_path, patched_bytes)? } catch {
+            e => fail sync_err("failed to atomically write '${plan.target_path}': ${e.kind}")
+        }
+    }
+
+    let migrated_copy: Vec<ServerConfig> = []
+    for s in plan.migrated_servers {
+        migrated_copy.push(s.clone_val())
+    }
+
+    ClientSyncApplied {
+        client: plan.client
+        target_path: plan.target_path.clone()
+        scope: plan.scope
+        changed: true
+        backup_path: backup_path_opt
+        created_new_file: !plan.file_existed
+        migrated_server_ids: plan.migrated_server_ids.clone()
+        migrated_servers: migrated_copy
+        skipped_server_ids: plan.skipped_server_ids.clone()
+        warnings: plan.warnings.clone()
+    }
+}
+
+priv fn match_backup_filename(name: str) -> Option<(ClientKind, str)> {
+    if !name.ends_with(".bak") {
+        return .None
+    }
+    let stem = name[0..name.len() - 4u64].clone()
+    for client in ClientKind.all() {
+        let prefix = "${client.slug()}-"
+        if stem.starts_with(prefix) && stem.len() > prefix.len() {
+            let ts = stem[prefix.len()..stem.len()].clone()
+            return .Some((client, ts))
+        }
+    }
+    .None
+}
+
+priv fn read_meta_target_path(backup_path: str) -> Option<str> needs { std.sys.Fs } {
+    let mp = meta_path_for_backup(backup_path)
+    if !(std.sys.Fs.exists(mp) ?? false) {
+        return .None
+    }
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(mp)
+    let .Some(txt) = txt_opt else { return .None }
+    let doc_opt: Option<std.json.Doc> = try std.json.Doc.parse(txt)
+    let .Some(doc) = doc_opt else { return .None }
+    match doc.root().get("target_path") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+}
+
+/// Lists available client backups in `backup_dir`, newest first, optionally filtered to one `ClientKind`.
+pub fn list_client_backups(
+    backup_dir: str,
+    client_filter: Option<ClientKind> = .None,
+) -> Vec<ClientBackupInfo> needs { std.sys.Fs } fails { ClientSyncError } {
+    let clean_bdir = trim_trailing_slash(backup_dir)
+    if !(std.sys.Fs.exists(clean_bdir) ?? false) {
+        return []
+    }
+    let entries = try { std.sys.Fs.list(clean_bdir)? } catch {
+        e => fail sync_err("failed to list backup directory '$clean_bdir': ${e.kind}")
+    }
+    let out: Vec<ClientBackupInfo> = []
+    for ent in entries {
+        let .Some((client, ts)) = match_backup_filename(ent.name) else {
+            continue
+        }
+        if client_filter is .Some(want) && client != want {
+            continue
+        }
+        let full_path = "$clean_bdir/${ent.name}"
+        let size = match try std.sys.Fs.lstat(full_path) {
+            .Ok(st) => st.len
+            .Err(_) => 0u64
+        }
+        let target_path = read_meta_target_path(full_path)
+        out.push(ClientBackupInfo {
+            client
+            backup_path: full_path
+            file_name: ent.name.clone()
+            timestamp: ts
+            target_path
+            size_bytes: size
+        })
+    }
+    // Sort newest first by timestamp (lexicographic ISO UTC descending), then filename descending.
+    out.sort_by({ (a: ClientBackupInfo, b: ClientBackupInfo) -> Ordering =>
+        if a.timestamp > b.timestamp { .Less }
+        else if a.timestamp < b.timestamp { .Greater }
+        else if a.file_name > b.file_name { .Less }
+        else if a.file_name < b.file_name { .Greater }
+        else { .Equal }
+    })
+    out
+}
+
+/// Restores a client configuration file byte-for-byte from a `.bak` snapshot created by `apply_client_sync`.
+pub fn restore_client_sync(
+    backup_path: str,
+    target_path_override: Option<str> = .None,
+) -> ClientRestoreResult needs { std.sys.Fs, ProcessMetricsSys } fails { ClientSyncError } {
+    if !(std.sys.Fs.exists(backup_path) ?? false) {
+        fail sync_err("backup file '$backup_path' does not exist")
+    }
+    let raw_bytes = try { std.sys.Fs.read(backup_path)? } catch {
+        e => fail sync_err("failed to read backup '$backup_path': ${e.kind}")
+    }
+    let target_path = match target_path_override {
+        .Some(p) if !p.trim().is_empty() => p.clone()
+        _ => match read_meta_target_path(backup_path) {
+            .Some(tp) if !tp.trim().is_empty() => tp
+            _ => fail sync_err("cannot determine restore target path for '$backup_path'; pass target_path_override")
+        }
+    }
+    let fname = sync_path_basename(backup_path)
+    let client: ClientKind = match match_backup_filename(fname) {
+        .Some((c, _)) => c
+        .None => .OpenCode
+    }
+    if (try std.path.parent(target_path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            e => fail sync_err("failed to create restore parent directory '$parent': ${e.kind}")
+        }
+    }
+    if !write_private_bytes_0600(target_path, raw_bytes.view_of()) {
+        fail sync_err("failed to atomically restore '$target_path' from '$backup_path'")
+    }
+    ClientRestoreResult {
+        client
+        backup_path: backup_path.clone()
+        target_path
+        restored_bytes: raw_bytes.len()
+    }
+}
