@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="348" viewBox="0 0 1120 348" role="img" aria-labelledby="title">
+  <title id="title">Hemogoblin — One gateway for all your AI tools.</title>
+  <rect width="1120" height="348" rx="18" fill="#0c0c0d"/>
+  <g fill="none" stroke="#38383b" stroke-width="2">
+    <path d="M0 74h84c82 0 78 100 162 100H0m0 100h84c82 0 78-100 162-100M0 124h94c66 0 75 50 152 50M0 224h94c66 0 75-50 152-50"/>
+    <circle cx="235" cy="174" r="13" fill="#401c1c" stroke="none"/>
+    <circle cx="235" cy="174" r="6" fill="#ed6a61" stroke="none"/>
+  </g>
+  <g transform="translate(252 78) scale(3)" fill="none">
+  <path d="M23.8 20.6L18.0 16.5L15.5 8.2L12.6 16.4L14.8 23.5L19.0 28.8" stroke="#e5615b" stroke-width="2.5" stroke-linejoin="miter" stroke-miterlimit="6" stroke-linecap="butt"/>
+  <path d="M40.2 20.6L46.0 16.5L48.5 8.2L51.4 16.4L49.2 23.5L45.0 28.8" stroke="#e5615b" stroke-width="2.5" stroke-linejoin="miter" stroke-miterlimit="6" stroke-linecap="butt"/>
+  <path d="M32.0 6.8L47.07 32.30C48.65 34.97 49.5 38.01 49.5 41.2C49.5 50.865 41.665 58.7 32.0 58.7C22.335 58.7 14.5 50.865 14.5 41.2C14.5 38.01 15.35 34.97 16.93 32.30Z" stroke="#e5615b" stroke-width="2.6" stroke-linejoin="miter" stroke-miterlimit="6"/>
+  <path d="M32.0 16.4L42.74 35.0C43.82 36.87 44.4 39.0 44.4 41.2C44.4 48.05 38.85 53.6 32.0 53.6C25.15 53.6 19.6 48.05 19.6 41.2C19.6 39.0 20.18 36.87 21.26 35.0Z" fill="#451b1a"/>
+  <path d="M32.0 16.4L21.26 35.0C20.18 36.87 19.6 39.0 19.6 41.2C19.6 45.2 21.45 48.75 24.4 51.0C22.7 48.1 21.6 44.8 21.6 41.2C21.6 39.3 22.1 37.5 23.05 35.85L32.0 20.2Z" fill="#e5615b"/>
+  <path d="M40.1 38.2C41.5 43.2 38.5 48.4 32.4 49.4C36.6 47.4 39.2 43.1 40.1 38.2Z" fill="#e5615b"/>
+  </g>
+  <g font-family="system-ui, sans-serif" x="460">
+    <text x="460" y="118" font-size="15" font-weight="600" letter-spacing="3" fill="#ee817a">MCP GATEWAY</text>
+    <text x="456" y="192" font-size="76" letter-spacing="-3" font-weight="650" fill="#fafafa">Hemogoblin</text>
+    <text x="460" y="240" font-size="28" fill="#c7c7ca">One gateway for all your AI tools.</text>
+  </g>
+</svg>

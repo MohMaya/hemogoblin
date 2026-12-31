@@ -86,7 +86,7 @@ test "gateway routes tools, resources, prompts, filters live, and records traffi
         assert pr.messages.len() == 1
 
         // Toggle tool off live and verify context savings rise.
-        eng.toggle_tool("alpha", "echo")
+        eng.set_tool_enabled(snap0.routes.tool_list[0].change(false))?
         let snap1 = eng.snapshot()
         assert snap1.routes.context.active_tools == 1u64
         assert snap1.routes.context.total_saved_tokens > saved_before
@@ -182,7 +182,7 @@ for line in sys.stdin:
         cfg.servers.push(ServerConfig {
             id: "py"
             name: "Python Mock"
-            transport: .Stdio { command: "python3", args: [script] }
+            transport: .Stdio { command: "python3", args: [script.clone()] }
             filters: FilterConfig { deny_tools: ["blocked"] }
         })
         let eng = GatewayEngine.new(move cfg, .None)?
@@ -209,13 +209,39 @@ for line in sys.stdin:
         }
         assert txt == "hello hemogoblin from py"
 
-        eng.toggle_server("py")
+        eng.set_server_enabled("py", false)?
         let stopped = eng.snapshot()
         assert stopped.total_server_rss_kb == 0u64
         let assert .Some(metrics) = stopped.metrics.get_view("py")
         assert metrics.pid == .None
         assert metrics.rss_kb == .None
 
+        // The desktop schedules discovery off the UI thread. A failed restart must
+        // not leave the last successful inventory callable, and retry must recover.
+        std.sync.Shared.with_mutex(eng.state) { mut st => st.desktop_worker = true }
+        eng.set_server_enabled("py", true)?
+        eng.connect_server("py")
+        let starting = eng.snapshot_for_http()
+        assert starting.statuses.lookup("py") == .Some(.Starting)
+        assert starting.routes.context.active_tools == 0
+        assert (try eng.set_server_enabled("py", false)).is_err()
+        assert (try eng.delete_server("py")).is_err()
+        let pending = std.sync.Shared.with_mutex(eng.state) { mut st => st.pending_connections.len() }
+        assert pending == 1
+        let env = snapshot_env()
+        eng.drain_connections(env)
+        assert eng.snapshot_for_http().routes.context.active_tools == 1
+        std.sys.write_text(script, "raise SystemExit(1)\n")?
+        eng.connect_server("py")
+        eng.drain_connections(env)
+        let failed = eng.snapshot_for_http()
+        assert failed.statuses.lookup("py") is .Some(.Error { .. })
+        assert failed.routes.context.active_tools == 0
+        std.sys.write_text(script, py)?
+        eng.connect_server("py")
+        eng.drain_connections(env)
+        assert eng.snapshot_for_http().statuses.lookup("py") == .Some(.Connected)
+        assert !eng.dispatch_tool_call(.Http, "py__hello", "{}").is_error()
         eng.shutdown_stdio_all()
     }
 }
@@ -284,6 +310,284 @@ for line in sys.stdin:
         let assert .Some(rb) = mb.rss_kb
         assert rb > 0u64
 
+        std.sync.Shared.with_mutex(eng.state) { mut st => st.desktop_worker = true }
+        eng.connect_server("py_a")
+        eng.connect_server("py_b")
+        assert eng.snapshot_for_http().routes.context.active_tools == 0
+        eng.drain_connections(snapshot_env())
+        let restarted = eng.snapshot_for_http()
+        assert restarted.statuses.lookup("py_a") == .Some(.Connected)
+        assert restarted.statuses.lookup("py_b") == .Some(.Connected)
+        assert restarted.routes.context.active_tools == 2
+
         eng.shutdown_stdio_all()
     }
+}
+
+test "Account save failure leaves the running gateway unchanged" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, ProcessMetricsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("hemo-account-")?
+        defer { let _ = try tmp.close() }
+        let file = tmp.join("file")?
+        std.sys.write_text(file, "unchanged")?
+        let cfg = GatewayConfig {}
+        cfg.servers.push(ServerConfig {
+            id: "docs"
+            name: "Docs"
+            transport: .Http { url: "https://example.invalid/mcp", headers: Map.new() }
+        })
+        let eng = GatewayEngine.new(move cfg, .Some("$file/config.toml"))?
+        defer eng.release()
+        let before = eng.snapshot_for_http()
+        let result = try eng.add_server_account("docs", "Work", .None)
+        assert result.is_err()
+        let after = eng.snapshot_for_http()
+        assert after.revision == before.revision
+        assert after.config.servers.len() == 1
+        assert !after.auth.contains("docs_work")
+        assert !after.statuses.contains("docs_work")
+        assert std.sys.Fs.read_text(file)? == "unchanged"
+    }
+}
+
+test "Desktop edits persist on first run and cannot replace a malformed file" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("hemo-first-")?
+        defer { let _ = try tmp.close() }
+        let path = tmp.join("settings/config.toml")?
+        let assert .Some(cfg) = load_or_default_config(path)
+        let eng = GatewayEngine.new(move cfg, .Some(path.clone()))?
+        defer eng.release()
+        eng.add_server(ServerConfig { id: "docs", name: "Documents", enabled: false, transport: .Stdio { command: "stub" } })?
+        let saved = load_config(path)?
+        assert saved.servers.len() == 1 && saved.servers[0].id == "docs"
+        let broken = "[gateway\nbroken"
+        std.sys.write_text(path, broken)?
+        assert load_or_default_config(path).is_none()
+        // An edit can land before the watcher delivers its next batch.
+        assert (try eng.update_settings("--", false, .Light)).is_err()
+        assert std.sys.Fs.read_text(path)? == broken
+        assert !eng.reload_from_disk(path)
+        assert (try eng.delete_server("docs")).is_err()
+        assert (try eng.update_settings("--", false, .Light)).is_err()
+        assert eng.snapshot_for_http().config.servers.len() == 1
+        assert std.sys.Fs.read_text(path)? == broken
+        save_config(path, saved)?
+        assert eng.reload_from_disk(path)
+        eng.update_settings("--", false, .Light)?
+        assert load_config(path)?.gateway.theme == .Light
+    }
+}
+
+test "Launch overrides survive reloads without leaking into desktop saves" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("hemo-options-")?
+        defer { let _ = try tmp.close() }
+        let path = tmp.join("config.toml")?
+        let cfg = GatewayConfig.default()
+        let original = cfg.gateway.clone()
+        let opts = LaunchOptions { port: .Some(17433u16), debug: true, debug_log: .Some("temporary.jsonl") }
+        opts.apply(mut cfg.gateway)
+        let eng = GatewayEngine.new(move cfg, .Some(path.clone()))?
+        defer eng.release()
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.launch = opts
+            st.saved_settings = .Some(original)
+        }
+        eng.update_settings("__", true, .Light)?
+        let disk = load_config(path)?
+        assert disk.gateway.theme == .Light
+        assert disk.gateway.port == 7420u16 && !disk.gateway.debug && disk.gateway.debug_log.is_none()
+        disk.gateway.port = 9182u16
+        save_config(path, disk)?
+        assert (try eng.update_settings("__", true, .Dark)).is_err()
+        assert load_config(path)?.gateway.port == 9182u16
+        assert eng.reload_from_disk(path)
+        let snap = eng.snapshot_for_http()
+        assert snap.config.gateway.port == 17433u16 && snap.debug_enabled
+        eng.update_settings("__", true, .Dark)?
+        assert load_config(path)?.gateway.port == 9182u16
+    }
+}
+
+test "A tool switch restores duplicate exclusions on just one account and survives restart" {
+    provide { std.sys.Host, std.sys.Threads.Live, ProcessMetricsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("hemo-tool-switch-")?
+        defer { let _ = try tmp.close() }
+        let path = tmp.join("accounts.toml")?
+        let config = GatewayConfig {}
+        for id in ["personal", "work"] {
+            config.servers.push(ServerConfig {
+                id: id.clone()
+                name: "Documents"
+                account: .Some(id.clone())
+                transport: .Http { url: "https://example.invalid/mcp" }
+                filters: FilterConfig { disabled_tools: ["read", "archive_*", "read"], deny_tools: ["delete"] }
+            })
+        }
+        save_config(path, config)?
+        let eng = GatewayEngine.new(move config, .Some(path.clone()))?
+        defer eng.release()
+        for id in ["personal", "work"] {
+            eng.register_mock(id, MockServerDef {
+                inventory: make_test_inv(["read", "archive_set", "delete"], "$id://status", "help")
+                reply_prefix: id.clone()
+                resource_text: "document"
+                prompt_text: "help"
+            })?
+        }
+        let before = eng.snapshot()
+        let assert .Some(tool) = before.routes.tools.get_view("work__read")
+        let on = tool.change(true)
+        eng.set_tool_enabled(on)?
+        let revision = eng.snapshot().catalog_revision
+        eng.set_tool_enabled(on)?
+        assert eng.snapshot().catalog_revision == revision
+        let assert .Some(locked) = before.routes.tools.get_view("work__archive_set")
+        assert (try eng.set_tool_enabled(locked.change(true))).is_err()
+        let old = tool.change(false)
+        old.connection_id = 1234
+        assert (try eng.set_tool_enabled(old)).is_err()
+        let snap = eng.snapshot()
+        assert snap.routes.context.active_tools == 1
+        assert snap.routes.tools.get_view("work__read") is .Some(t) && t.enabled
+        let disk = load_config(path)?
+        assert disk.servers[0].filters.disabled_tools == ["read", "archive_*", "read"]
+        assert disk.servers[1].filters.disabled_tools == ["archive_*"]
+        let next = GatewayEngine.new(move disk, .Some(path.clone()))?
+        defer next.release()
+        next.register_mock("work", MockServerDef {
+            inventory: make_test_inv(["read", "archive_set", "delete"], "work://status", "help")
+            reply_prefix: "work"
+            resource_text: "document"
+            prompt_text: "help"
+        })?
+        assert next.snapshot().routes.context.active_tools == 1
+    }
+}
+
+test "A conflicting edit rolls back the tool switch and leaves both accounts untouched" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("hemo-switch-conflict-")?
+        defer { let _ = try tmp.close() }
+        let path = tmp.join("config.toml")?
+        let cfg = GatewayConfig {}
+        for id in ["personal", "work"] {
+            cfg.servers.push(ServerConfig { id: id.clone(), name: "Docs", account: .Some(id.clone()), transport: .Http { url: "https://example.invalid/mcp" } })
+        }
+        save_config(path, cfg)?
+        let eng = GatewayEngine.new(move cfg, .Some(path.clone()))?
+        defer eng.release()
+        for id in ["personal", "work"] {
+            eng.register_mock(id, MockServerDef {
+                inventory: make_test_inv(["lookup"], "$id://status", "help")
+                reply_prefix: id.clone()
+                resource_text: "document"
+                prompt_text: "help"
+            })?
+        }
+        let s = UiState.new(eng.snapshot_for_http(), [])
+        let revision = s.snapshot.catalog_revision
+        let off = s.snapshot.routes.tool_list[1].change(false)
+        let cmds = ui.Cmds.new<UiMsg>()
+        ui_update(mut s, .SetToolEnabled { change: off }, mut cmds)
+        assert s.snapshot.routes.context.active_tools == 1
+        let external = load_config(path)?
+        external.servers[0].name = "Edited elsewhere"
+        save_config(path, external)?
+        flush_ui_actions(mut s, eng)
+        assert s.toast is .Some(note) && note.is_error && note.message.contains("Reload")
+        assert s.snapshot.catalog_revision == revision
+        assert s.snapshot.routes.context.active_tools == 2
+        assert s.snapshot.routes.tool_list[1].enabled
+        assert s.snapshot.routes.context.per_server[1].active_tool_count == 1
+        let saved = load_config(path)?
+        assert saved.servers[0].name == "Edited elsewhere"
+        assert saved.servers[1].filters.disabled_tools.is_empty()
+    }
+}
+
+test "Repair a missing command without losing the server or starting an unreviewed replacement" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("hemo-repair-")?
+        defer { let _ = try tmp.close() }
+        let path = tmp.join("accounts.toml")?
+        let script = tmp.join("mcp fixture.py")?
+        std.sys.write_text(script, r#"import json, os, sys
+assert os.environ["FIXTURE"] == "test" and sys.argv[1] == "two words"
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req: continue
+    if req["method"] == "initialize":
+        result = {"protocolVersion": req["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo":{"name":"fixture", "version":"1"}}
+    elif req["method"] == "tools/list":
+        result = {"tools":[{"name":name, "inputSchema":{"type":"object"}} for name in ("lookup","hidden")]}
+    else:
+        print(json.dumps({"jsonrpc":"2.0", "id":req["id"], "error":{"code":-32601,"message":"Method not found"}}), flush=True)
+        continue
+    print(json.dumps({"jsonrpc":"2.0", "id":req["id"], "result":result}), flush=True)
+"#)?
+        let cfg = GatewayConfig {}
+        let env: Map<str, str> = Map.new()
+        env.insert("FIXTURE", "test")
+        cfg.servers.push(ServerConfig {
+            id: "work"
+            name: "Documents"
+            account: .Some("Team")
+            prefix: .Some("docs")
+            transport: .Stdio { command: "missing-command-fixture", args: [script.clone(), "two words"], env, cwd: .Some(tmp.join(".")?) }
+            filters: FilterConfig { deny_tools: ["hidden"] }
+        })
+        save_config(path, cfg)?
+        let eng = GatewayEngine.new(move cfg, .Some(path.clone()))?
+        defer eng.release()
+        eng.connect_server("work")
+        std.sync.Shared.with_mutex(eng.state) { mut st => st.desktop_worker = true }
+        let s = UiState.new(eng.snapshot_for_http(), [])
+        assert s.snapshot.statuses.get_view("work") is .Some(.Error { missing_command: true, .. })
+        let cmds = ui.Cmds.new<UiMsg>()
+        ui_update(mut s, .SelectServer { id: "work" }, mut cmds)
+        let w = ui.Scene.open<UiMsg>(512, 1120.0, 720.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+        let form = ui.key("root").child("shell").child("content").child("srv_split").child("srv_detail").child("err_banner").child("repair")
+        assert w.slab.v.decl.find(form.child("command")).is_some()
+        ui_update(mut s, .EditCommand { id: "work", text: "also-missing-fixture" }, mut cmds)
+        ui_update(mut s, .SaveCommand { id: "work" }, mut cmds)
+        flush_ui_actions(mut s, eng)
+        assert s.command_error.is_some()
+        assert load_config(path)?.servers[0].transport is .Stdio { command, .. } && command == "missing-command-fixture"
+        let stale = CommandRepair { id: "work", original: .Stdio { command: "missing-command-fixture" }, replacement: "python3" }
+        assert (try eng.repair_command(stale)).is_err()
+        ui_update(mut s, .EditCommand { id: "work", text: "python3" }, mut cmds)
+        ui_update(mut s, .SaveCommand { id: "work" }, mut cmds)
+        flush_ui_actions(mut s, eng)
+        assert s.command_error.is_none() && s.command_repair.is_none()
+        assert s.snapshot.statuses.lookup("work") == .Some(.Starting)
+        let saved = load_config(path)?
+        assert saved.servers[0].account == .Some("Team")
+        assert saved.servers[0].transport is .Stdio { command, .. } && command == "python3"
+        eng.drain_connections(snapshot_env())
+        let snap = eng.snapshot_for_http()
+        assert snap.statuses.lookup("work") == .Some(.Connected)
+        assert snap.routes.context.active_tools == 1 && snap.routes.context.suppressed_tools == 1
+        assert snap.routes.tools.contains("docs__lookup")
+        eng.shutdown_stdio_all()
+    }
+}
+
+test "Discovery retry respects permission errors, rate limits and execution state" {
+    let err = mcp.client.Error { kind: .Transport, execution: .NotStarted, message: "offline" }
+    assert retryable_discovery(err)
+    err.execution = .MayHaveRun
+    assert !retryable_discovery(err)
+    err.execution = .NotStarted
+    for code in [400u16, 401u16, 403u16, 404u16, 429u16, 501u16] {
+        err.kind = .Http { status: code, kind: .Other }
+        assert !retryable_discovery(err)
+    }
+    err.kind = .Http { status: 503u16, kind: .Other }
+    assert retryable_discovery(err)
+    err.retry_after = .Some(std.time.millis(5000))
+    assert !retryable_discovery(err)
 }

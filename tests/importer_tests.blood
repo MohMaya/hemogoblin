@@ -211,9 +211,48 @@ test "generate_client_snippet emits valid JSON for all clients" {
     for src in sources {
         let http_snip = generate_client_snippet(src, "127.0.0.1", 7420u16, "/mcp", false)
         assert (try std.json.Doc.parse(http_snip)).is_ok()
-        assert http_snip.contains("http://127.0.0.1:7420/mcp")
+        if src == .ClaudeDesktop {
+            assert http_snip.contains("stdio") && !http_snip.contains("http://")
+        } else {
+            assert http_snip.contains("http://127.0.0.1:7420/mcp")
+        }
+        let local = generate_client_snippet(src, "127.0.0.1", 7420u16, "/mcp", true, "/Applications/Hemo App/bin", .Some("/tmp/work \"two\".toml"))
+        assert (try std.json.Doc.parse(local)).is_ok()
+        assert local.contains("/Applications/Hemo App/bin") && local.contains("--config")
         let stdio_snip = generate_client_snippet(src, "127.0.0.1", 7420u16, "/mcp", true)
         assert (try std.json.Doc.parse(stdio_snip)).is_ok()
         assert stdio_snip.contains("hemogoblin")
     }
+}
+
+test "Desktop import stages only selected entries and leaves existing servers untouched" {
+    let preview = parse_import_json(.Cursor, r#"{"mcpServers":{"docs":{"command":"example"},"calendar":{"url":"https://example.invalid/mcp"}}}"#, "sample.json")
+    let cfg = GatewayConfig {}
+    let one = stage_import(mut cfg, preview, .Some("docs"))
+    assert one.added == ["docs"]
+    assert cfg.servers.len() == 1 && !cfg.servers[0].enabled
+    cfg.servers[0].enabled = true
+    let rest = stage_import(mut cfg, preview, .None)
+    assert rest.added == ["calendar"] && rest.skipped == ["docs"]
+    assert cfg.servers[0].enabled && !cfg.servers[1].enabled
+    assert preview.servers[0].enabled
+}
+
+test "Import skips the gateway's own client entries across all setup formats" {
+    let sources: [ImportSource; 5] = [.OpenCode, .ClaudeDesktop, .Cursor, .VsCode, .Antigravity]
+    for source in sources {
+        for local in [true, false] {
+            let snippet = generate_client_snippet(source, "127.0.0.1", 7420u16, "/mcp", local, "/Applications/Hemogoblin.app/Contents/MacOS/hemogoblin", .Some("/tmp/config.toml"))
+            let preview = parse_import_json(source, snippet, "fixture.json")
+            assert preview.servers.is_empty()
+            assert preview.warnings.len() == 1
+            assert preview.warnings[0].contains("gateway")
+        }
+    }
+}
+
+test "Import keeps unrelated local tools beside the gateway in a Copilot config" {
+    let preview = parse_import_json(.VsCode, r#"{"mcpServers":{"hemogoblin":{"type":"http","url":"http://localhost:7420/mcp"},"docs":{"type":"stdio","command":"docs"}}}"#, ".mcp.json")
+    assert preview.servers.len() == 1 && preview.servers[0].id == "docs"
+    assert preview.warnings.len() == 1
 }

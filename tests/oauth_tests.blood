@@ -32,7 +32,7 @@ test "oauth token store encodes, parses, saves, loads, and isolates multiple acc
     })
 
     let encoded = encode_oauth_store_json(recs)
-    let parsed = parse_oauth_store_json(encoded)
+    let .Some(parsed) = parse_oauth_store_json(encoded) else { assert false; return }
     assert parsed.len() == 2u64
     let .Some(w) = parsed.get_view("linear_work") else { assert false; return }
     assert w.access_token == "tok-work-123"
@@ -206,7 +206,7 @@ priv fn run_oauth_cb_client(
         match move res {
             .Ok(resp) => {
                 let body = match try resp.text() { .Ok(b) => b, .Err(_) => "" }
-                resp.status == 200u16 && body.contains("Signed in to Linear")
+                resp.status == 200u16 && body.contains("Authorization received for Linear") && !body.contains("Connected")
             }
             .Err(_) => false
         }
@@ -389,8 +389,44 @@ test "build_http_client_config_with_env supports Legacy protocol mode and HTTP c
             }
             let status_ok = snap.statuses.get_view("mock_dd") is .Some(.Connected)
             let has_tool = snap.routes.tools.contains("mock_dd__dd_query")
+            // A replacement sign-in can be cancelled while the original client is still live.
+            defer eng.release()
+            let dir = std.r#test.TempDir.with_prefix("hemo-cancel")?
+            defer dir.close_quiet()
+            let path = "${dir.path()}/accounts.json"
+            std.sys.write_text(path, "{")?
+            std.sync.Shared.with_mutex(eng.state) { mut st =>
+                st.oauth_store_path = path.clone()
+                st.oauth_records.insert("mock_dd", StoredOAuthRecord {
+                    access_token: "fixture"
+                    issuer: "http://127.0.0.1:$port"
+                    resource: "http://127.0.0.1:$port/mcp"
+                    token_endpoint: "http://127.0.0.1:$port/token"
+                    client_id: "test"
+                    endpoint_url: "http://127.0.0.1:$port/mcp"
+                })
+                st.statuses.insert("mock_dd", .Authorizing)
+                st.auth.insert("mock_dd", ServerAuthInfo {
+                    kind: .OAuth
+                    account_label: .Some("Work")
+                    status: .Authorizing { auth_url: "" }
+                })
+            }
+            eng.cancel_oauth_login("mock_dd")
+            let restored = eng.snapshot()
+            let signout = try eng.disconnect_oauth("mock_dd")
+            let unchanged = eng.snapshot()
+            std.sys.write_text(path, "{\"tokens\":{}}")?
+            let retry = try eng.disconnect_oauth("mock_dd")
+            let signed_out = eng.snapshot()
             eng.shutdown_stdio_all()
-            eng.release()
+            assert restored.statuses.lookup("mock_dd") == .Some(.Connected)
+            assert restored.auth.get_view("mock_dd") is .Some(a) && a.status == .Authenticated && a.account_label == .Some("Work")
+            assert signout.is_err()
+            assert unchanged.routes.tools.contains("mock_dd__dd_query")
+            assert unchanged.statuses.lookup("mock_dd") == .Some(.Connected)
+            assert !retry.is_err()
+            assert !signed_out.routes.tools.contains("mock_dd__dd_query")
             assert status_ok
             assert has_tool
         } else {
@@ -524,6 +560,12 @@ test "upsert_oauth_record and delete_oauth_record persist privately with lockfil
         delete_oauth_record(path, "linear")?
         let after_del = load_oauth_store(path)
         assert after_del.len() == 0u64
+        for broken in ["{", "{}", "{\"tokens\":{\"personal\":{}}}"] {
+            std.sys.write_text(path, broken)?
+            assert (try delete_oauth_record(path, "linear")) is .Err
+            assert (try upsert_oauth_record(path, "linear", rec)) is .Err
+            assert std.sys.Fs.read_text(path)? == broken
+        }
     }
 }
 
@@ -579,4 +621,36 @@ test "upsert_oauth_record preserves concurrent updates under flock and keeps 060
         let st = std.sys.Fs.lstat(path)?
         assert (st.mode & 0o777u16) == 0o600u16
     }
+}
+
+test "New accounts inherit restrictions, separate credentials and reject ambiguous names" {
+    let cfg = GatewayConfig {}
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Authorization", "placeholder")
+    headers.insert("Accept", "application/json")
+    cfg.servers.push(ServerConfig {
+        id: "docs"
+        name: "Documents"
+        account: .Some("Work")
+        prefix: .Some("team")
+        filters: FilterConfig { deny_tools: ["delete_*"], disabled_tools: ["send"] }
+        transport: .Http { url: "https://example.org/MCP", headers, bearer_env: .Some("DOCS_KEY") }
+    })
+    let other = cfg.new_account("docs", " Personal ", .None)?
+    assert other.id == "docs_personal"
+    assert other.filters == cfg.servers[0].filters
+    let .Http { headers: copied, bearer_env, .. } = other.transport else { assert false; return }
+    assert bearer_env.is_none()
+    assert !copied.contains("Authorization")
+    assert copied.contains("Accept")
+    assert (try cfg.new_account("docs", " work ", .None)).is_err()
+    assert (try cfg.new_account("docs", "Home", .Some(" team "))).is_err()
+    assert normalize_endpoint_key("https://example.org/MCP") != normalize_endpoint_key("https://example.org/mcp")
+    assert normalize_endpoint_key("https://example.org/?id=A") != normalize_endpoint_key("https://example.org/?id=a")
+}
+
+test "Account summaries display only the server origin" {
+    assert display_server_origin("https://example.org/tenant/path?q=fixture#test") == "https://example.org"
+    assert display_server_origin("http://127.0.0.1:9911/mcp") == "http://127.0.0.1:9911"
+    assert display_server_origin("no url") == "Unavailable"
 }

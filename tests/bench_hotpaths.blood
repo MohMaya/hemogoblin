@@ -109,6 +109,8 @@ pub fn bench_ui_draw_overview(mut b: std.perf.Bencher) -> u64 {
     let sh = ui.FakeShell {}
     let acc: u64 = 0u64
     while b.step() {
+        // An unchanged scene otherwise measures the idle frame after the first iteration.
+        w.invalidate()
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
         acc = acc.wrapping_add(w.slab.v.decl.len())
     }

@@ -164,7 +164,7 @@ pub fn hemo_status_dot<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color, size
 pub fn hemo_pill<Msg>(mut v: ui.View<Msg>, key: str, label: str, fg: ui.Color, bg: ui.Color) {
     let pill_st = v.style(ui.Style.plain().with_bg(bg).with_radius(R_SM).with_corners(.Rounded).with_pad(ui.Insets.xy(6.0, 2.0)))
     let txt_st = v.style(ui.Style.plain().with_font(font_meta_medium()).with_color(fg))
-    v.row(key, ui.Box { align: .Center, style: pill_st }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_st }) { mut v =>
         v.text("lbl", label, txt_st)
     }
 }
@@ -190,9 +190,11 @@ pub fn hemo_card<Msg>(
     }
 }
 
-pub fn hemo_field_style<Msg>(mut v: ui.View<Msg>, p: HexPalette) -> ui.StyleId {
+pub fn hemo_field_style<Msg>(mut v: ui.View<Msg>, p: HexPalette, key: str) -> ui.StyleId {
+    let id = v.scope_id().child(key)
     v.style(
         ui.Style.plain()
+            .with_focus_for(id)
             .with_bg(p.surface_raised)
             .with_border(1.0, p.border_base)
             .with_radius(R_MD)

@@ -48,22 +48,30 @@ priv fn matches_any(patterns: [str], name: str) -> bool {
     false
 }
 
+/// Only an exact disabled_tools entry can be reversed by one switch.
+pub fn tool_visibility(rules: FilterConfig, name: str) -> (bool, bool) {
+    if matches_any(rules.deny_tools.view_of(), name)
+        || (!rules.allow_tools.is_empty() && !matches_any(rules.allow_tools.view_of(), name)) {
+        return (false, true)
+    }
+    let enabled = true
+    for pattern in rules.disabled_tools {
+        if pattern == name {
+            enabled = false
+        } else if glob_match(pattern, name) {
+            return (false, true)
+        }
+    }
+    (enabled, false)
+}
+
 /// Returns whether `rules` allows exposing `name` of `kind`.
 /// Deny rules and `disabled_tools` always win over allow rules.
 pub fn filter_allows(rules: FilterConfig, kind: ItemKind, name: str) -> bool {
     match kind {
         .Tool => {
-            if matches_any(rules.disabled_tools.view_of(), name) {
-                return false
-            }
-            if matches_any(rules.deny_tools.view_of(), name) {
-                return false
-            }
-            if rules.allow_tools.is_empty() {
-                true
-            } else {
-                matches_any(rules.allow_tools.view_of(), name)
-            }
+            let (enabled, _) = tool_visibility(rules, name)
+            enabled
         }
         .Resource => {
             if matches_any(rules.deny_resources.view_of(), name) {
@@ -90,6 +98,8 @@ pub fn filter_allows(rules: FilterConfig, kind: ItemKind, name: str) -> bool {
 
 /// Discovered upstream MCP inventory for a single server.
 pub struct ServerInventory {
+    /// Stable through filter edits, unique across live upstream replacements.
+    pub connection_id: u64 = 0u64
     pub tools: Vec<mcp.Tool> = []
     pub resources: Vec<mcp.Resource> = []
     pub resource_templates: Vec<mcp.Resource.Template> = []
@@ -108,9 +118,36 @@ pub struct ToolRoute {
     pub upstream_name: str
     pub description: str
     pub enabled: bool
+    pub locked: bool = false
+    pub connection_id: u64 = 0u64
     pub schema_bytes: u64
     pub est_tokens: u64
     pub input_schema_json: str
+}
+
+/// Carry the intended result through the UI queue. A replacement account
+/// can publish the same name while an earlier click is waiting to be saved.
+pub struct ToolChange {
+    pub public_name: str
+    pub server_id: str
+    pub upstream_name: str
+    pub connection_id: u64
+    pub enabled: bool
+}
+
+pub fn ToolRoute.change(t: ToolRoute, enabled: bool) -> ToolChange {
+    ToolChange {
+        public_name: t.public_name.clone()
+        server_id: t.server_id.clone()
+        upstream_name: t.upstream_name.clone()
+        connection_id: t.connection_id
+        enabled
+    }
+}
+
+pub fn ToolChange.targets(c: ToolChange, t: ToolRoute) -> bool {
+    c.connection_id == t.connection_id && c.server_id == t.server_id
+        && c.upstream_name == t.upstream_name && c.public_name == t.public_name
 }
 
 /// Routing entry for one upstream prompt.
@@ -228,7 +265,8 @@ pub fn build_route_table(
                 let desc = tool.description.clone() ?? ""
                 let schema_text: str = tool.input_schema.as_str().to_owned()
                 let schema_bytes = schema_text.len()
-                let allowed = srv.enabled && filter_allows(srv.filters, .Tool, raw_name)
+                let (visible, locked) = tool_visibility(srv.filters, raw_name)
+                let allowed = srv.enabled && visible
                 let base_name = make_namespaced(prefix, sep, raw_name)
                 let public_name = disambiguate_name(base_name, used_tools)
                 used_tools.insert(public_name.clone(), true)
@@ -252,6 +290,8 @@ pub fn build_route_table(
                     upstream_name: raw_name.clone()
                     description: desc.clone()
                     enabled: allowed
+                    locked: locked || !srv.enabled
+                    connection_id: inv.connection_id
                     schema_bytes
                     est_tokens
                     input_schema_json: schema_text

@@ -181,7 +181,7 @@ pub struct DebugRing {
     pub next_seq: u64 = 1u64
     pub flushed_seq: u64 = 0u64
     pub total_events: u64 = 0u64
-    priv events: Vec<DebugEvent> = []
+    priv events: std.VecDeque<DebugEvent> = std.VecDeque.new()
     priv ops: Map<str, OpProfileStats> = Map.new()
 }
 
@@ -205,26 +205,23 @@ pub fn DebugRing.configure(mut r: DebugRing, enabled: bool, log_path: Option<str
         r.started_ns = std.perf.now_ns()
     }
     while r.events.len() > r.capacity {
-        match try r.events.remove(0) {
-            .Ok(_) => ()
-            .Err(_) => break
-        }
+        let _ = r.events.pop_front()
     }
 }
 
 priv fn is_error_status(status: str) -> bool {
     let low = std.text.ascii_lower_str(status)
-    low == "error" || low == "timeout" || low == "err" || low == "fail"
+    low == "error" || low == "timeout" || low == "err" || low == "fail" || low == "forbidden" || low == "needs_auth"
 }
 
 priv fn bump_op_stats(mut r: DebugRing, category: str, op: str, status: str, sample: DebugSample) {
     let is_err = is_error_status(status)
-    let updated = match r.ops.get_view(op) {
-        .Some(existing) => existing.clone_val()
-        .None => OpProfileStats { op: op.clone(), category: category.clone() }
+    let found = r.ops.modify(op) { mut stats => stats.record_sample(sample, is_err) }
+    if !found {
+        let stats = OpProfileStats { op: op.clone(), category: category.clone() }
+        stats.record_sample(sample, is_err)
+        r.ops.insert(op.clone(), move stats)
     }
-    updated.record_sample(sample, is_err)
-    r.ops.insert(op.clone(), move updated)
 }
 
 /// Updates per-op stats without appending an event (for high-frequency `ui.draw` frames).
@@ -276,12 +273,9 @@ pub fn DebugRing.record(
     }
     bump_op_stats(mut r, category, op, status, sample)
     if r.events.len() >= r.capacity {
-        match try r.events.remove(0) {
-            .Ok(_) => ()
-            .Err(_) => ()
-        }
+        let _ = r.events.pop_front()
     }
-    r.events.push(ev.clone_val())
+    r.events.push_back(ev.clone_val())
     .Some(ev)
 }
 
@@ -291,16 +285,12 @@ pub fn DebugRing.drain_unflushed(mut r: DebugRing) -> Vec<DebugEvent> {
     if !r.enabled || r.events.is_empty() {
         return out
     }
-    let max_seq = r.flushed_seq
-    for ev in r.events {
-        if ev.seq > r.flushed_seq {
-            out.push(ev.clone_val())
-            if ev.seq > max_seq {
-                max_seq = ev.seq
-            }
-        }
+    // Sequence numbers are contiguous even after eviction or a capacity change.
+    let pending = r.next_seq - 1u64 - r.flushed_seq
+    for i in r.events.len().saturating_sub(pending)..r.events.len() {
+        if r.events.get(i) is .Some(ev) { out.push(ev.clone_val()) }
     }
-    r.flushed_seq = max_seq
+    r.flushed_seq = r.next_seq - 1u64
     out
 }
 
@@ -318,7 +308,7 @@ pub fn DebugRing.snapshot_events_newest_first(r: DebugRing) -> Vec<DebugEvent> {
     let i = r.events.len()
     while i > 0u64 {
         i = i - 1u64
-        out.push(r.events[i].clone_val())
+        if r.events.get(i) is .Some(ev) { out.push(ev.clone_val()) }
     }
     out
 }
@@ -362,6 +352,7 @@ pub struct DebugSnapshot {
     pub uptime_ms: u64
     pub log_path: Option<str>
     pub gateway_rss_kb: Option<u64>
+    pub physical_footprint_kb: Option<u64> = .None
     pub peak_rss_kb: Option<u64>
     pub total_server_rss_kb: u64
     pub revision: u64
@@ -421,6 +412,10 @@ pub fn build_debug_profile_json(snap: DebugSnapshot) -> str {
     buf.push_u64(snap.revision)
     buf.push_str(",\"rss\":{\"gateway_rss_kb\":")
     buf.push_u64(snap.gateway_rss_kb ?? 0u64)
+    if snap.physical_footprint_kb is .Some(kb) {
+        buf.push_str(",\"physical_footprint_kb\":")
+        buf.push_u64(kb)
+    }
     buf.push_str(",\"peak_rss_kb\":")
     buf.push_u64(snap.peak_rss_kb ?? 0u64)
     buf.push_str(",\"total_server_rss_kb\":")

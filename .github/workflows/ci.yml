@@ -67,6 +67,15 @@ jobs:
           ! echo "$INSPECT_OUT" | grep -q "Gateway RSS: —"
           test -x target/Hemogoblin.app/Contents/MacOS/hemogoblin
 
+      - name: Test the app copied from the Apple disk image
+        run: |
+          command -v uv >/dev/null || brew install uv
+          make test-login
+          uv run --no-project --python 3.13 python -B scripts/test_archive.py
+          make candidate
+          cd target/local
+          shasum -a 256 -c Hemogoblin.dmg.sha256
+
   linux-x86_64:
     name: Linux x86_64 (Secondary)
     runs-on: ubuntu-24.04

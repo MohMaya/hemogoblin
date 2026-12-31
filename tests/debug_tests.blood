@@ -137,7 +137,14 @@ test "GatewayEngine debug mode records spans, writes NDJSON log, and builds vali
         let dsnap = eng.debug_snapshot()
         assert dsnap.debug_enabled
         assert dsnap.total_events >= 3u64
-        assert (try std.json.Doc.parse(build_debug_profile_json(dsnap))).is_ok()
+        let profile = std.json.Doc.parse(build_debug_profile_json(dsnap))?
+        let assert .Some(memory) = profile.root().get("rss")
+        if std.os.target() is .MacOs {
+            let assert .Some(footprint) = memory.get("physical_footprint_kb")
+            assert (footprint.as_u64() ?? 0u64) > 0u64
+        } else {
+            assert memory.get("physical_footprint_kb").is_none()
+        }
         assert (try std.json.Doc.parse(build_debug_events_json(dsnap))).is_ok()
     }
 }
@@ -151,4 +158,31 @@ test "classify_watch_batch ignores debug log path to prevent feedback loops" {
 
     let mixed_cfg: [str; 2] = ["/repo/target/debug-trace.jsonl", "/repo/hemogoblin.toml"]
     assert classify_watch_batch(mixed_cfg, "/repo/hemogoblin.toml", .Some("/repo/target/debug-trace.jsonl")) == (true, 1u64)
+}
+
+test "Debug sink drains pending events once across resize and rollover" {
+    let ring = DebugRing.new(true, .None, 4u64)
+    for n in 0..5 {
+        let _ = ring.record("ui", "draw", "frame_$n", "ok", DebugSample {}, "")
+    }
+    ring.configure(true, .None, 2u64)
+    let pending = ring.drain_unflushed()
+    assert pending.len() == 2 && pending[0].target == "frame_3" && pending[1].target == "frame_4"
+    assert ring.drain_unflushed().is_empty()
+    ring.configure(true, .None, 8u64)
+    let _ = ring.record("ui", "draw", "new", "ok", DebugSample {}, "")
+    let fresh = ring.drain_unflushed()
+    assert fresh.len() == 1 && fresh[0].target == "new"
+    assert ring.snapshot_events_newest_first().len() == 3
+}
+
+test "Debug profiles count rejected connections and exclude successful retries" {
+    let ring = DebugRing.new(true, .None, 8u64)
+    for status in ["needs_auth", "forbidden", "ok"] {
+        let _ = ring.record("upstream", "upstream.connect", "work", status, DebugSample {}, "")
+    }
+    let ops = ring.snapshot_ops_by_total_us()
+    assert ops.len() == 1u64
+    assert ops[0].count == 3u64
+    assert ops[0].errors == 2u64
 }

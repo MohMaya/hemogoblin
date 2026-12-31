@@ -200,10 +200,10 @@ ${ICON_PLIST_ENTRY}
 </plist>
 EOF
 
-  if command -v codesign >/dev/null 2>&1; then
-    codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || echo "warning: ad-hoc codesign failed; continuing" >&2
-    echo "==> Ad-hoc signed ${APP_DIR}"
-  fi
+  plutil -lint "$APP_DIR/Contents/Info.plist"
+  codesign --force --sign - "$APP_DIR"
+  codesign --verify --strict --deep "$APP_DIR"
+  echo "==> Verified local ad-hoc signature. Public distribution requires Developer ID and notarization."
 fi
 
 if [[ "$DO_INSTALL" -eq 1 ]]; then

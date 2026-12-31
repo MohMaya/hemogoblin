@@ -68,6 +68,8 @@ test "build_route_table namespaces, disambiguates collisions, and computes conte
     assert built.routes.tools.contains("fs__read_file")
     assert built.routes.tools.contains("fs__read_file_2")
     assert built.routes.tool_list.len() == 3u64
+    assert !built.routes.tool_list[0].locked
+    assert built.routes.tool_list[1].locked
     assert built.routes.tools.len() == 3u64
     let _ = built.catalog
 }
@@ -99,4 +101,14 @@ test "build_route_table disambiguates duplicate resource templates like skill://
     assert built.routes.resolve_resource("skill://foo/bar") == .Some(("srv_a", "skill://foo/bar"))
     assert built.routes.resolve_resource("hemo://srv_b/skill://foo/bar") == .Some(("srv_b", "skill://foo/bar"))
     let _ = built.catalog
+}
+
+test "tool switches only reverse individual exclusions" {
+    let rules = FilterConfig { allow_tools: ["read_*"], disabled_tools: ["read_a", "read_private", "*private"] }
+    let (visible, locked) = tool_visibility(rules, "read_a")
+    assert !visible && !locked
+    let (shown, restricted) = tool_visibility(rules, "read_private")
+    assert !shown && restricted
+    let (_, excluded) = tool_visibility(rules, "write_a")
+    assert excluded
 }

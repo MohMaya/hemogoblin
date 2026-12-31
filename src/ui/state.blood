@@ -39,19 +39,20 @@ pub enum NewServerKind {
 
 /// Side-effect action emitted by the UI reducer and executed against `GatewayEngine`.
 pub enum UiAction {
-    ToggleServer { id: str }
+    RepairCommand { repair: CommandRepair }
+    SetServerEnabled { id: str, enabled: bool }
     RestartServer { id: str }
     DeleteServer { id: str }
     AddServer { server: ServerConfig }
-    AuthenticateServer { id: str }
+    AuthenticateServer { id: str, open_browser: bool = true }
     ReopenAuthUrl { url: str }
     CancelAuth { id: str }
     DisconnectAuth { id: str }
-    AddServerAccount { base_server_id: str, account_label: str, prefix: Option<str> }
-    ToggleTool { server_id: str, upstream_name: str }
+    AddServerAccount { base_server_id: str, account_label: str, prefix: Option<str>, open_browser: bool }
+    SetToolEnabled { change: ToolChange }
     ClearTraffic
     RescanImports
-    ImportSourceServers { source: ImportSource, overwrite: bool }
+    ImportSourceServers { source: ImportSource, server_id: Option<str> }
     ReloadConfig
     SaveSettings { separator: str, hot_reload: bool, theme: ThemeMode }
 }
@@ -64,56 +65,72 @@ pub struct ToastNote {
 
 /// Pure UI state model rendered by all 6 panes and modals.
 pub struct UiState {
+    pub window_visible: bool = true
+    pub retry_gateway: bool = false
     pub pane: Pane = .Overview
     pub theme: ThemeMode = .Dark
     pub snapshot: GatewaySnapshot
     pub selected_server_id: Option<str> = .None
     pub servers_search: str = ""
+    pub command_repair: Option<CommandRepair> = .None
+    pub command_error: Option<str> = .None
+    pub tools_page: u64 = 0
     pub tools_search: str = ""
     pub tools_server_filter: Option<str> = .None
     pub inspector_search: str = ""
     pub inspector_filter: InspectorFilter = .All
     pub selected_traffic_seq: Option<u64> = .None
     pub quick_find_open: bool = false
+    pub find_focus_seq: u64 = 0
+    pub quick_find_cursor: u64 = 0
     pub quick_find_query: str = ""
     pub add_server_open: bool = false
     pub draft_id: str = ""
     pub draft_name: str = ""
     pub draft_kind: NewServerKind = .Stdio
     pub draft_target: str = ""
+    pub other_target: str = ""
     pub draft_args: str = ""
     pub draft_prefix: str = ""
-    pub draft_error: Option<str> = .None
+    pub draft_error: Option<ConfigError> = .None
+    pub dialog_trigger: Option<ui.Id> = .None
     pub add_account_base_id: Option<str> = .None
     pub draft_account_label: str = ""
     pub draft_account_prefix: str = ""
-    pub draft_account_error: Option<str> = .None
     pub armed_delete_server: Option<str> = .None
     pub import_previews: Vec<ImportResult> = []
     pub snippet_client: ImportSource = .OpenCode
+    pub executable: str = "hemogoblin"
+    pub temporary_bundle: bool = false
+    pub snippet_config: Option<str> = .None
     pub snippet_stdio: bool = false
     pub settings_separator: str = "__"
     pub settings_hot_reload: bool = true
     pub toast: Option<ToastNote> = .None
+    pub clipboard_request: Option<str> = .None
     pub pending_actions: Vec<UiAction> = []
 }
 
 /// All interactive messages dispatched by views and keyboard shortcuts.
 pub enum UiMsg {
-    Noop
+    HideWindow
+    RetryGateway
     SelectPane { pane: Pane }
     SetTheme { theme: ThemeMode }
     OpenQuickFind
     CloseOverlays
     SetQuickFindQuery { query: str }
+    HighlightResult { index: u64 }
     SelectServer { id: str }
     SetServersSearch { query: str }
-    ToggleServer { id: str }
+    EditCommand { id: str, text: str }
+    SaveCommand { id: str }
+    SetServerEnabled { id: str, enabled: bool }
     RestartServer { id: str }
     ArmDeleteServer { id: str }
     CancelDeleteServer
     ConfirmDeleteServer { id: str }
-    OpenAddServer
+    OpenAddServer { trigger: ui.Id }
     SetDraftId { text: str }
     SetDraftName { text: str }
     SetDraftKind { kind: NewServerKind }
@@ -121,23 +138,26 @@ pub enum UiMsg {
     SetDraftArgs { text: str }
     SetDraftPrefix { text: str }
     SubmitAddServer
-    AuthenticateServer { id: str }
+    AuthenticateServer { id: str, open_browser: bool = true }
     ReopenAuthUrl { url: str }
     CancelAuth { id: str }
     DisconnectAuth { id: str }
-    OpenAddAccount { base_server_id: str }
+    OpenAddAccount { base_server_id: str, trigger: ui.Id }
     SetAccountLabel { text: str }
     SetAccountPrefix { text: str }
-    SubmitAddAccount
+    SubmitAddAccount { open_browser: bool }
+    OpenTool { server_id: str, name: str }
+    SetToolsPage { page: u64 }
     SetToolsSearch { query: str }
     SetToolsServerFilter { server_id: Option<str> }
-    ToggleTool { server_id: str, upstream_name: str }
+    SetToolEnabled { change: ToolChange }
     SetInspectorSearch { query: str }
     SetInspectorFilter { filter: InspectorFilter }
     SelectTraffic { seq: u64 }
     ClearTraffic
     ScanImports
-    RunImport { source: ImportSource }
+    RunImport { source: ImportSource, server_id: Option<str> = .None }
+    CopyText { text: str }
     SelectSnippetClient { source: ImportSource }
     SetSnippetTransport { use_stdio: bool }
     SetSettingsSeparator { text: str }
@@ -150,20 +170,24 @@ pub enum UiMsg {
 /// Stable low-cardinality name for a `UiMsg` variant (used in debug profiling).
 pub fn UiMsg.label(m: UiMsg) -> str {
     match m {
-        .Noop => "Noop"
+        .RetryGateway => "RetryGateway"
+        .HideWindow => "HideWindow"
         .SelectPane { .. } => "SelectPane"
         .SetTheme { .. } => "SetTheme"
         .OpenQuickFind => "OpenQuickFind"
         .CloseOverlays => "CloseOverlays"
         .SetQuickFindQuery { .. } => "SetQuickFindQuery"
+        .HighlightResult { .. } => "HighlightResult"
         .SelectServer { .. } => "SelectServer"
+        .EditCommand { .. } => "EditCommand"
+        .SaveCommand { .. } => "SaveCommand"
         .SetServersSearch { .. } => "SetServersSearch"
-        .ToggleServer { .. } => "ToggleServer"
+        .SetServerEnabled { .. } => "SetServerEnabled"
         .RestartServer { .. } => "RestartServer"
         .ArmDeleteServer { .. } => "ArmDeleteServer"
         .CancelDeleteServer => "CancelDeleteServer"
         .ConfirmDeleteServer { .. } => "ConfirmDeleteServer"
-        .OpenAddServer => "OpenAddServer"
+        .OpenAddServer { .. } => "OpenAddServer"
         .SetDraftId { .. } => "SetDraftId"
         .SetDraftName { .. } => "SetDraftName"
         .SetDraftKind { .. } => "SetDraftKind"
@@ -178,16 +202,19 @@ pub fn UiMsg.label(m: UiMsg) -> str {
         .OpenAddAccount { .. } => "OpenAddAccount"
         .SetAccountLabel { .. } => "SetAccountLabel"
         .SetAccountPrefix { .. } => "SetAccountPrefix"
-        .SubmitAddAccount => "SubmitAddAccount"
+        .SubmitAddAccount { .. } => "SubmitAddAccount"
+        .OpenTool { .. } => "OpenTool"
+        .SetToolsPage { .. } => "SetToolsPage"
         .SetToolsSearch { .. } => "SetToolsSearch"
         .SetToolsServerFilter { .. } => "SetToolsServerFilter"
-        .ToggleTool { .. } => "ToggleTool"
+        .SetToolEnabled { .. } => "SetToolEnabled"
         .SetInspectorSearch { .. } => "SetInspectorSearch"
         .SetInspectorFilter { .. } => "SetInspectorFilter"
         .SelectTraffic { .. } => "SelectTraffic"
         .ClearTraffic => "ClearTraffic"
         .ScanImports => "ScanImports"
         .RunImport { .. } => "RunImport"
+        .CopyText { .. } => "CopyText"
         .SelectSnippetClient { .. } => "SelectSnippetClient"
         .SetSnippetTransport { .. } => "SetSnippetTransport"
         .SetSettingsSeparator { .. } => "SetSettingsSeparator"
@@ -224,67 +251,133 @@ pub fn UiState.new(move snapshot: GatewaySnapshot, move import_previews: Vec<Imp
     }
 }
 
-/// Rebuilds `snapshot.routes` locally so headless UI tests and instant toggles reflect immediately.
-priv fn refresh_local_tool_toggle(mut s: UiState, server_id: str, upstream_name: str) {
-    let sep = s.snapshot.config.gateway.separator.clone()
-    for srv in mut s.snapshot.config.servers {
-        if srv.id == server_id {
-            let found_idx: Option<u64> = .None
-            for i in 0..srv.filters.disabled_tools.len() {
-                if srv.filters.disabled_tools[i] == upstream_name {
-                    found_idx = .Some(i)
-                    break
-                }
-            }
-            match found_idx {
-                .Some(i) => { let _ = try srv.filters.disabled_tools.remove(i) }
-                .None => srv.filters.disabled_tools.push(upstream_name.clone())
-            }
+/// Preview the switch and counts together. The engine supplies the saved
+/// snapshot after the action, including when saving fails.
+priv fn preview_tool_change(mut routes: RouteTable, change: ToolChange) -> bool {
+    for tr in mut routes.tool_list {
+        if !change.targets(tr) { continue }
+        if tr.locked || tr.enabled == change.enabled { return false }
+        tr.enabled = change.enabled
+        routes.tools.insert(tr.public_name.clone(), tr.clone())
+        let added = if tr.enabled { 1u64 } else { 0u64 }
+        let removed = 1u64 - added
+        let active = added * tr.est_tokens
+        let saved = removed * tr.est_tokens
+        routes.context.active_tools = routes.context.active_tools + added - removed
+        routes.context.suppressed_tools = routes.context.suppressed_tools + removed - added
+        routes.context.total_active_tokens = routes.context.total_active_tokens + active - saved
+        routes.context.total_saved_tokens = routes.context.total_saved_tokens + saved - active
+        for stats in mut routes.context.per_server {
+            if stats.server_id != tr.server_id { continue }
+            stats.active_tool_count = stats.active_tool_count + added - removed
+            stats.active_tokens = stats.active_tokens + active - saved
+            stats.suppressed_tokens = stats.suppressed_tokens + saved - active
             break
         }
+        return true
     }
-    let _ = sep
-    let active_tokens: u64 = 0
-    let saved_tokens: u64 = 0
-    let active_tools: u64 = 0
-    let suppressed_tools: u64 = 0
-    for tr in mut s.snapshot.routes.tool_list {
-        if tr.server_id == server_id && tr.upstream_name == upstream_name {
-            tr.enabled = !tr.enabled
-            s.snapshot.routes.tools.insert(tr.public_name.clone(), tr.clone())
-        }
-        if tr.enabled {
-            active_tools = active_tools + 1
-            active_tokens = active_tokens + tr.est_tokens
-        } else {
-            suppressed_tools = suppressed_tools + 1
-            saved_tokens = saved_tokens + tr.est_tokens
-        }
-    }
-    s.snapshot.routes.context.active_tools = active_tools
-    s.snapshot.routes.context.suppressed_tools = suppressed_tools
-    s.snapshot.routes.context.total_active_tokens = active_tokens
-    s.snapshot.routes.context.total_saved_tokens = saved_tokens
+    false
 }
 
-priv fn split_args_simple(raw: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for part in raw.split(" ") {
-        let trimmed = part.trim()
-        if !trimmed.is_empty() {
-            out.push(trimmed.clone())
+/// Build argv directly. Quotes group text, with no shell, globbing or substitution.
+priv fn parse_local_args(raw: str) -> Vec<str> fails { ConfigError } {
+    let args: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let started = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        i += 1
+        if b == 0 { fail ConfigError { message: "Arguments cannot contain a null character." } }
+        if quote == 0 && (b == ' ' || b == '\t' || b == '\n' || b == '\r') {
+            if started {
+                args.push(word.to_str() ?? fail ConfigError { message: "Check the argument text." })
+                word.clear()
+                started = false
+            }
+            continue
+        }
+        started = true
+        if b == quote {
+            quote = 0
+        } else if quote == 0 && (b == '"' || b == 39u8) {
+            quote = b
+        } else if b == '\\' && quote != 39u8 {
+            if i == raw.len() {
+                fail ConfigError { message: "Use two backslashes for a literal backslash." }
+            }
+            let next = raw.byte(i)
+            if next == '"' || next == '\\' || (quote == 0 && (next == 39u8 || next == ' ' || next == '\t')) {
+                word.push_byte(next)
+                i += 1
+            } else {
+                word.push_byte(b)
+            }
+        } else {
+            word.push_byte(b)
         }
     }
-    out
+    if quote != 0 { fail ConfigError { message: "Close the unmatched quote in Arguments." } }
+    if started { args.push(word.to_str() ?? fail ConfigError { message: "Check the argument text." }) }
+    args
+}
+
+priv fn UiState.show_setup_error(mut s: UiState, move error: ConfigError, mut cmds: ui.Cmds<UiMsg>) {
+    let server = ui.key("root").child("add_backdrop").child("add_modal")
+    let account = ui.key("root").child("acc_backdrop").child("acc_modal")
+    if error.field is .Some(field) {
+        cmds.focus(match field {
+            .ServerId => server.child("f_id").child("id_in")
+            .Target => server.child("f_tgt").child("tgt_in")
+            .Arguments => server.child("f_args").child("args_in")
+            .AccountLabel => account.child("f_acc_lbl").child("acc_lbl_in")
+            .Prefix if s.add_server_open => server.child("f_pref").child("pref_in")
+            .Prefix => account.child("f_acc_pref").child("acc_pref_in")
+        })
+    }
+    s.draft_error = .Some(move error)
+}
+
+priv fn UiState.edited(mut s: UiState, field: ConfigField) {
+    if s.draft_error is .Some(err) && err.field == .Some(field) { s.draft_error = .None }
 }
 
 /// Pure UI message reducer (compatible with both `ui.app.Runner` and `ui.Scene.input_with`).
 pub fn ui_update(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
-    let _ = cmds
+    match msg {
+        .SetServerEnabled { id, .. } | .RestartServer { id } | .ConfirmDeleteServer { id } => {
+            if s.snapshot.statuses.get_view(id) is .Some(.Starting) {
+                s.toast = .Some(ToastNote { message: "This server is still connecting." })
+                return
+            }
+        }
+        _ => ()
+    }
+    if s.snapshot.connecting {
+        match msg {
+            .SubmitAddServer | .SubmitAddAccount { .. } => {
+                s.draft_error = .Some(ConfigError { message: "Servers are still starting. Try again in a moment." })
+                return
+            }
+            .SaveCommand { .. } | .SetServerEnabled { .. } | .RestartServer { .. } | .ConfirmDeleteServer { .. }
+                | .RunImport { .. } | .ReloadConfig | .AuthenticateServer { .. } | .DisconnectAuth { .. } => {
+                s.toast = .Some(ToastNote { message: "Servers are still starting. Try again in a moment.", is_error: true })
+                return
+            }
+            _ => ()
+        }
+    }
     match move msg {
-        .Noop => ()
+        .RetryGateway => s.retry_gateway = s.snapshot.listener_error.is_some()
+        .HideWindow => s.window_visible = false
         .SelectPane { pane } => {
+            s.command_repair = .None
+            s.command_error = .None
             s.pane = pane
+            if pane == .Import && s.import_previews.is_empty() {
+                s.pending_actions.push(.RescanImports)
+            }
             s.quick_find_open = false
             s.armed_delete_server = .None
         }
@@ -292,8 +385,8 @@ pub fn ui_update(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
             s.theme = theme
             s.snapshot.config.gateway.theme = theme
             s.pending_actions.push(.SaveSettings {
-                separator: s.settings_separator.clone()
-                hot_reload: s.settings_hot_reload
+                separator: s.snapshot.config.gateway.separator.clone()
+                hot_reload: s.snapshot.config.gateway.hot_reload
                 theme
             })
         }
@@ -301,40 +394,94 @@ pub fn ui_update(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
             s.quick_find_open = true
             s.add_server_open = false
             s.add_account_base_id = .None
+            s.quick_find_cursor = 0
             s.quick_find_query = ""
+            cmds.focus(ui.key("root").child("qf_backdrop").child("qf_modal").child("qf_input"))
         }
         .CloseOverlays => {
+            if s.quick_find_open {
+                cmds.focus(ui.key("root").child("shell").child("sidebar").child("quick_search"))
+            } else if (s.add_server_open || s.add_account_base_id.is_some()) && s.dialog_trigger is .Some(trigger) {
+                cmds.focus(trigger)
+            }
+            s.dialog_trigger = .None
             s.quick_find_open = false
             s.add_server_open = false
             s.add_account_base_id = .None
             s.draft_error = .None
-            s.draft_account_error = .None
             s.armed_delete_server = .None
         }
-        .SetQuickFindQuery { query } => s.quick_find_query = query
+        .SetQuickFindQuery { query } => {
+            s.quick_find_cursor = 0
+            s.quick_find_query = query
+        }
+        .HighlightResult { index } => {
+            s.find_focus_seq += 1
+            s.quick_find_cursor = index
+            cmds.focus(ui.key("root").child("qf_backdrop").child("qf_modal").child("qf_input"))
+        }
         .SelectServer { id } => {
+            s.command_repair = .None
+            s.command_error = .None
+            s.pane = .Servers
+            s.quick_find_open = false
+            if !s.servers_search.is_empty() {
+                let query = std.text.ascii_lower_str(s.servers_search.trim())
+                for srv in s.snapshot.config.servers {
+                    if srv.id == id && !srv.matches_search(query) {
+                        s.servers_search = ""
+                    }
+                }
+            }
             s.selected_server_id = .Some(id)
             s.armed_delete_server = .None
         }
-        .SetServersSearch { query } => s.servers_search = query
-        .ToggleServer { id } => {
+        .SetServersSearch { query } => {
+            s.armed_delete_server = .None
+            s.servers_search = query
+        }
+        .EditCommand { id, text } => {
+            s.command_error = .None
+            if s.command_repair is .Some(draft) && draft.id == id {
+                s.command_repair = .Some(CommandRepair { id, original: draft.original.clone_val(), replacement: text })
+                return
+            }
+            for srv in s.snapshot.config.servers {
+                if srv.id == id {
+                    s.command_repair = .Some(CommandRepair { id, original: srv.transport.clone_val(), replacement: text })
+                    break
+                }
+            }
+        }
+        .SaveCommand { id } => {
+            if s.command_repair is .Some(repair) && repair.id == id && !repair.replacement.trim().is_empty() {
+                s.pending_actions.push(.RepairCommand { repair: repair.clone() })
+            }
+        }
+        .SetServerEnabled { id, enabled } => {
+            s.command_repair = .None
+            s.command_error = .None
             for srv in mut s.snapshot.config.servers {
                 if srv.id == id {
-                    srv.enabled = !srv.enabled
+                    if srv.enabled == enabled { return }
+                    srv.enabled = enabled
                     s.snapshot.statuses.insert(id.clone(), if srv.enabled { .Starting } else { .Stopped })
                     break
                 }
             }
-            s.pending_actions.push(.ToggleServer { id })
+            s.pending_actions.push(.SetServerEnabled { id, enabled })
         }
         .RestartServer { id } => {
+            s.command_repair = .None
+            s.command_error = .None
             s.snapshot.statuses.insert(id.clone(), .Starting)
             s.pending_actions.push(.RestartServer { id })
-            s.toast = .Some(ToastNote { message: "Restarting upstream server…" })
+            s.toast = .None
         }
         .ArmDeleteServer { id } => s.armed_delete_server = .Some(id)
         .CancelDeleteServer => s.armed_delete_server = .None
         .ConfirmDeleteServer { id } => {
+            if s.armed_delete_server != .Some(id.clone()) || s.selected_server_id != .Some(id.clone()) { return }
             let next: Vec<ServerConfig> = []
             for srv in s.snapshot.config.servers {
                 if srv.id != id {
@@ -354,37 +501,62 @@ pub fn ui_update(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
             s.pending_actions.push(.DeleteServer { id: id.clone() })
             s.toast = .Some(ToastNote { message: "Removed server '$id'" })
         }
-        .OpenAddServer => {
+        .OpenAddServer { trigger } => {
+            s.dialog_trigger = .Some(trigger)
+            cmds.focus(ui.key("root").child("add_backdrop").child("add_modal").child("f_id").child("id_in"))
             s.add_server_open = true
             s.quick_find_open = false
             s.draft_id = ""
             s.draft_name = ""
-            s.draft_kind = .Stdio
+            s.draft_kind = .Http
             s.draft_target = ""
+            s.other_target = ""
             s.draft_args = ""
             s.draft_prefix = ""
             s.draft_error = .None
         }
-        .SetDraftId { text } => s.draft_id = text
+        .SetDraftId { text } => {
+            s.draft_id = text
+            s.edited(.ServerId)
+        }
         .SetDraftName { text } => s.draft_name = text
-        .SetDraftKind { kind } => s.draft_kind = kind
-        .SetDraftTarget { text } => s.draft_target = text
-        .SetDraftArgs { text } => s.draft_args = text
-        .SetDraftPrefix { text } => s.draft_prefix = text
+        .SetDraftKind { kind } => {
+            if kind != s.draft_kind {
+                std.mem.swap(mut s.draft_target, mut s.other_target)
+                s.draft_kind = kind
+                s.draft_error = .None
+            }
+        }
+        .SetDraftTarget { text } => {
+            s.draft_target = text
+            s.edited(.Target)
+        }
+        .SetDraftArgs { text } => {
+            s.draft_args = text
+            s.edited(.Arguments)
+        }
+        .SetDraftPrefix { text } => {
+            s.draft_prefix = text
+            s.edited(.Prefix)
+        }
         .SubmitAddServer => {
             let id = s.draft_id.trim().clone()
             let target = s.draft_target.trim().clone()
             if id.is_empty() {
-                s.draft_error = .Some("Server ID is required.")
+                s.show_setup_error(ConfigError { message: "Server ID is required.", field: .Some(.ServerId) }, mut cmds)
                 return
             }
             if target.is_empty() {
-                s.draft_error = .Some(if s.draft_kind == .Stdio { "Command is required." } else { "HTTP URL is required." })
+                s.show_setup_error(ConfigError { message: if s.draft_kind == .Stdio { "Enter a command to run." } else { "Enter the server URL." }, field: .Some(.Target) }, mut cmds)
                 return
             }
-            if s.draft_kind == .Http && !target.starts_with("http://") && !target.starts_with("https://") {
-                s.draft_error = .Some("URL must start with http:// or https://")
-                return
+            if s.draft_kind == .Http {
+                let parsed = try std.url.parse(target)
+                if !(parsed is .Ok(url) && !url.host.is_empty() && (url.scheme == "http" || url.scheme == "https"))
+                    || (!target.starts_with("http://") && !target.starts_with("https://")) {
+                    s.show_setup_error(ConfigError { message: "Enter a URL like https://example.com/mcp.", field: .Some(.Target) }, mut cmds)
+                    return
+                }
             }
             let name = if s.draft_name.trim().is_empty() { id.clone() } else { s.draft_name.trim().clone() }
             let prefix: Option<str> = if s.draft_prefix.trim().is_empty() {
@@ -393,22 +565,33 @@ pub fn ui_update(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
                 .Some(s.draft_prefix.trim().clone())
             }
             let transport: TransportConfig = match s.draft_kind {
-                .Stdio => .Stdio { command: target, args: split_args_simple(s.draft_args), cwd: .None, env: Map.new() }
+                .Stdio => {
+                    let args = parse_local_args(s.draft_args) catch {
+                        e => {
+                            s.show_setup_error(ConfigError { message: e.message, field: .Some(.Arguments) }, mut cmds)
+                            return
+                        }
+                    }
+                    .Stdio { command: target, args }
+                }
                 .Http => .Http { url: target, headers: Map.new(), bearer_env: .None, oauth_client_id: .None, oauth_client_secret_env: .None, oauth_scopes: [] }
             }
             let srv = ServerConfig { id: id.clone(), name, transport, prefix }
-            s.snapshot.config.servers.push(srv.clone_val())
-            s.snapshot.statuses.insert(id.clone(), .Starting)
-            s.selected_server_id = .Some(id.clone())
+            for existing in s.snapshot.config.servers {
+                if existing.id == id {
+                    s.show_setup_error(ConfigError { message: "That server ID is already in use. Choose another.", field: .Some(.ServerId) }, mut cmds)
+                    return
+                }
+            }
             s.add_server_open = false
             s.draft_error = .None
             s.pending_actions.push(.AddServer { server: move srv })
-            s.toast = .Some(ToastNote { message: "Added server '$id'" })
+            s.toast = .None
         }
-        .AuthenticateServer { id } => {
+        .AuthenticateServer { id, open_browser } => {
             s.snapshot.statuses.insert(id.clone(), .Authorizing)
-            s.pending_actions.push(.AuthenticateServer { id: id.clone() })
-            s.toast = .Some(ToastNote { message: "Opening browser to authenticate '$id'…" })
+            s.pending_actions.push(.AuthenticateServer { id: id.clone(), open_browser })
+            s.toast = .None
         }
         .ReopenAuthUrl { url } => {
             s.pending_actions.push(.ReopenAuthUrl { url })
@@ -422,24 +605,32 @@ pub fn ui_update(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
             s.pending_actions.push(.DisconnectAuth { id: id.clone() })
             s.toast = .Some(ToastNote { message: "Disconnected '$id'" })
         }
-        .OpenAddAccount { base_server_id } => {
+        .OpenAddAccount { base_server_id, trigger } => {
+            s.dialog_trigger = .Some(trigger)
+            cmds.focus(ui.key("root").child("acc_backdrop").child("acc_modal").child("f_acc_lbl").child("acc_lbl_in"))
             s.add_account_base_id = .Some(base_server_id)
             s.quick_find_open = false
             s.add_server_open = false
             s.draft_account_label = ""
             s.draft_account_prefix = ""
-            s.draft_account_error = .None
+            s.draft_error = .None
         }
-        .SetAccountLabel { text } => s.draft_account_label = text
-        .SetAccountPrefix { text } => s.draft_account_prefix = text
-        .SubmitAddAccount => {
+        .SetAccountLabel { text } => {
+            s.draft_account_label = text
+            s.edited(.AccountLabel)
+        }
+        .SetAccountPrefix { text } => {
+            s.draft_account_prefix = text
+            s.edited(.Prefix)
+        }
+        .SubmitAddAccount { open_browser } => {
             let base_id = match s.add_account_base_id {
                 .Some(id) => id.clone()
                 .None => return
             }
             let label = s.draft_account_label.trim().clone()
             if label.is_empty() {
-                s.draft_account_error = .Some("Account label is required (e.g. work, personal).")
+                s.show_setup_error(ConfigError { message: "Enter a label like Work or Personal.", field: .Some(.AccountLabel) }, mut cmds)
                 return
             }
             let pref: Option<str> = if s.draft_account_prefix.trim().is_empty() {
@@ -447,20 +638,41 @@ pub fn ui_update(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
             } else {
                 .Some(s.draft_account_prefix.trim().clone())
             }
+            if (try s.snapshot.config.new_account(base_id, label, pref)) is .Err(err) {
+                s.show_setup_error(move err, mut cmds)
+                return
+            }
             s.add_account_base_id = .None
-            s.draft_account_error = .None
+            s.draft_error = .None
             s.pending_actions.push(.AddServerAccount {
                 base_server_id: base_id
                 account_label: label.clone()
                 prefix: pref
+                open_browser
             })
-            s.toast = .Some(ToastNote { message: "Adding '$label' account — opening browser…" })
+            s.toast = .None
         }
-        .SetToolsSearch { query } => s.tools_search = query
-        .SetToolsServerFilter { server_id } => s.tools_server_filter = server_id
-        .ToggleTool { server_id, upstream_name } => {
-            refresh_local_tool_toggle(mut s, server_id, upstream_name)
-            s.pending_actions.push(.ToggleTool { server_id, upstream_name })
+        .OpenTool { server_id, name } => {
+            s.pane = .Tools
+            s.quick_find_open = false
+            s.armed_delete_server = .None
+            s.tools_page = 0
+            s.tools_search = name
+            s.tools_server_filter = if server_id.is_empty() { .None } else { .Some(server_id) }
+        }
+        .SetToolsPage { page } => s.tools_page = page
+        .SetToolsSearch { query } => {
+            s.tools_page = 0
+            s.tools_search = query
+        }
+        .SetToolsServerFilter { server_id } => {
+            s.tools_page = 0
+            s.tools_server_filter = server_id
+        }
+        .SetToolEnabled { change } => {
+            if preview_tool_change(mut s.snapshot.routes, change) {
+                s.pending_actions.push(.SetToolEnabled { change })
+            }
         }
         .SetInspectorSearch { query } => s.inspector_search = query
         .SetInspectorFilter { filter } => s.inspector_filter = filter
@@ -472,12 +684,12 @@ pub fn ui_update(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
         }
         .ScanImports => {
             s.pending_actions.push(.RescanImports)
-            s.toast = .Some(ToastNote { message: "Scanning local AI client configs…" })
+            s.toast = .None
         }
-        .RunImport { source } => {
-            s.pending_actions.push(.ImportSourceServers { source, overwrite: false })
-            s.toast = .Some(ToastNote { message: "Importing from ${source.label()}…" })
+        .RunImport { source, server_id } => {
+            s.pending_actions.push(.ImportSourceServers { source, server_id })
         }
+        .CopyText { text } => s.clipboard_request = .Some(text)
         .SelectSnippetClient { source } => s.snippet_client = source
         .SetSnippetTransport { use_stdio } => s.snippet_stdio = use_stdio
         .SetSettingsSeparator { text } => s.settings_separator = text
@@ -498,4 +710,13 @@ pub fn ui_update(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
         }
         .DismissToast => s.toast = .None
     }
+}
+
+/// Both the server list and Quick Find accept a trimmed, lowercase query.
+pub fn ServerConfig.matches_search(srv: ServerConfig, query: str) -> bool {
+    query.is_empty()
+        || std.text.ascii_lower_str(srv.name).contains(query)
+        || std.text.ascii_lower_str(srv.id).contains(query)
+        || (srv.account is .Some(label) && std.text.ascii_lower_str(label).contains(query))
+        || (srv.prefix is .Some(prefix) && std.text.ascii_lower_str(prefix).contains(query))
 }

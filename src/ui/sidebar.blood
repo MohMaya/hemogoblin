@@ -1,6 +1,6 @@
 namespace hemogoblin
 
-priv fn draw_hemogoblin_logo(mut v: ui.View<UiMsg>, key: str, size_pt: f32) {
+pub fn draw_hemogoblin_logo(mut v: ui.View<UiMsg>, key: str, size_pt: f32) {
     let tile_st = v.style(
         ui.Style.plain()
             .with_bg(ui.Color.from_rgb(0x080808u32, 1.0))
@@ -173,6 +173,7 @@ priv fn sidebar_item(
     let lbl_st = v.style(ui.Style.plain().with_font(font).with_color(fg))
     v.row(key, ui.Box { w: .Fill, h: .Fixed(SIDEBAR_ITEM_H), align: .Center, gap: 8.0, style: row_st }) { mut v =>
         v.on_click(move msg)
+        v.describe_click_label(label)
         let dot_color = if selected { p.accent } else { p.text_faint.with_alpha(0.35) }
         hemo_status_dot(mut v, "dot", dot_color, 6.0)
         v.text("lbl", label, lbl_st)
@@ -256,6 +257,7 @@ pub fn draw_sidebar(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
         // 32 pt Search bar triggering ⌘K quick find
         v.row("quick_search", ui.Box { w: .Fill, h: .Fixed(SIDEBAR_SEARCH_H), align: .Center, gap: 6.0, style: search_st }) { mut v =>
             v.on_click(.OpenQuickFind)
+            v.describe_click_label("Search accounts, servers, tools and pages")
             v.text("placeholder", "Search…", search_txt_st)
             v.space()
             v.text("kbd", "⌘K", kbd_st)
@@ -276,7 +278,11 @@ pub fn draw_sidebar(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
         // Footer telemetry pill (real gateway state, RAM, active tokens)
         v.col("footer", ui.Box { w: .Fill, gap: 6.0, style: foot_st }) { mut v =>
             let live_color = if s.snapshot.listening { p.ok } else { p.warn }
-            let live_text = if s.snapshot.listening {
+            let live_text = if s.snapshot.listener_error.is_some() {
+                "Gateway offline"
+            } else if s.snapshot.retrying_port is .Some(port) {
+                "Retrying :$port"
+            } else if s.snapshot.listening {
                 "Listening :${s.snapshot.bound_port}"
             } else {
                 "Starting :${s.snapshot.config.gateway.port}"

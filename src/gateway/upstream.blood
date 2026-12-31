@@ -8,7 +8,7 @@ pub enum ServerStatus {
     Authorizing
     NeedsAuth { message: str }
     Connected
-    Error { message: str }
+    Error { message: str, missing_command: bool = false }
 }
 
 /// Returns a short display label for `ServerStatus`.
@@ -16,8 +16,8 @@ pub fn ServerStatus.label(st: ServerStatus) -> str {
     match st {
         .Stopped => "Stopped"
         .Starting => "Starting"
-        .Authorizing => "Authorizing…"
-        .NeedsAuth { .. } => "Needs auth"
+        .Authorizing => "Signing in…"
+        .NeedsAuth { .. } => "Sign in required"
         .Connected => "Connected"
         .Error { .. } => "Error"
     }
@@ -34,6 +34,7 @@ pub struct UpstreamDiscovery {
 /// Error returned by an upstream MCP call or connection attempt.
 @derive(Eq, Show)
 pub struct UpstreamError {
+    pub missing_command: bool = false
     pub message: str
     pub is_timeout: bool = false
     pub stderr_tail: Option<str> = .None
@@ -116,46 +117,74 @@ pub fn client_prompt_result_to_server(pr: mcp.client.PromptResult) -> mcp.Prompt
     }
 }
 
-/// Builds a `std.sys.Command` from stdio transport config with `${VAR}` expansion from an explicit env snapshot.
+pub const COMMAND_UNAVAILABLE: str = "Command not found or not executable. Install it or use its full path."
+
+/// Finder and GUI clients may inherit only the system directories. Preserve
+/// user search order and never extend a server's explicit PATH.
+priv fn connector_path(env: Map<str, str>, parent: Map<str, str>) -> str {
+    if env.get_view("PATH") is .Some(custom) {
+        return expand_env_vars_with(custom, parent)
+    }
+    let system = "/usr/bin:/bin:/usr/sbin:/sbin"
+    let inherited = parent.get("PATH") ?? system.clone()
+    if !(std.os.target() is .MacOs) || inherited != system { return inherited }
+    let result = "$inherited:/opt/homebrew/bin:/usr/local/bin"
+    if parent.get_view("HOME") is .Some(home) && home.starts_with("/") && !home.contains(":") {
+        result.push(":$home/.local/bin")
+    }
+    result
+}
+
+priv fn command_location(program: str, path: str, cwd: str) -> str needs { ProcessMetricsSys } fails { UpstreamError } {
+    if program.is_empty() { fail UpstreamError { message: COMMAND_UNAVAILABLE.clone(), missing_command: true } }
+    let direct = program.contains("/")
+    let dirs: Vec<str> = if direct { [""] } else { path.split(":") }
+    for dir in dirs {
+        let candidate = if direct { program.clone() } else if dir.is_empty() { "./$program" } else { "$dir/$program" }
+        let check = if candidate.starts_with("/") || cwd.is_empty() { candidate.clone() } else { "$cwd/$candidate" }
+        if ProcessMetricsSys.is_executable(check) == 1i32 { return candidate }
+    }
+    fail UpstreamError { message: COMMAND_UNAVAILABLE.clone(), missing_command: true }
+}
+
+/// Resolve the program before spawning. A child PATH alone does not control
+/// the parent's executable lookup, and scripts also need PATH for helpers.
 pub fn build_stdio_command_with_env(
     command: str,
     args: [str],
     cwd: Option<str>,
     env: Map<str, str>,
     parent_env: Map<str, str>,
-) -> std.sys.Command {
-    let cmd = std.sys.command(expand_env_vars_with(command, parent_env))
+) -> std.sys.Command needs { ProcessMetricsSys } fails { UpstreamError } {
+    let path = connector_path(env, parent_env)
+    let dir = expand_env_vars_with(cwd ?? "", parent_env)
+    let location = command_location(expand_env_vars_with(command, parent_env), path, dir)?
+    let cmd = std.sys.command(location)
     for a in args {
         cmd.args.push(expand_env_vars_with(a, parent_env))
     }
-    if cwd is .Some(dir) && !dir.is_empty() {
-        cmd.cwd = expand_env_vars_with(dir, parent_env)
-    }
-    if env.len() > 0 {
-        let merged: Map<str, str> = Map.new()
-        for (pk, pv) in parent_env.entries() {
-            merged.insert(pk.clone(), pv.clone())
+    if !dir.is_empty() { cmd.cwd = dir }
+    if !env.is_empty() || parent_env.get_view("PATH") != .Some(path) {
+        let entries: Vec<str> = []
+        for (k, v) in parent_env.entries() {
+            if k != "PATH" && !env.contains(k) { entries.push("$k=$v") }
         }
         for (k, v) in env.entries() {
-            merged.insert(k.clone(), expand_env_vars_with(v, parent_env))
+            if k != "PATH" { entries.push("$k=${expand_env_vars_with(v, parent_env)}") }
         }
-        let entries: Vec<str> = []
-        for (k, v) in merged.entries() {
-            entries.push("$k=$v")
-        }
+        entries.push("PATH=$path")
         cmd.env = .Some(entries)
     }
     cmd
 }
 
-/// Builds a `std.sys.Command` from stdio transport config with `${VAR}` expansion.
 pub fn build_stdio_command(
     command: str,
     args: [str],
     cwd: Option<str>,
     env: Map<str, str>,
-) -> std.sys.Command needs { std.sys.Env } {
-    build_stdio_command_with_env(command, args, cwd, env, snapshot_env())
+) -> std.sys.Command needs { std.sys.Env, ProcessMetricsSys } fails { UpstreamError } {
+    build_stdio_command_with_env(command, args, cwd, env, snapshot_env())?
 }
 
 /// Builds an `mcp.http.Client.Config` from HTTP transport config with `${VAR}` expansion from an explicit env snapshot.
@@ -171,7 +200,7 @@ pub fn build_http_client_config_with_env(
     oauth_bearer: Option<str> = .None,
     protocol_mode: mcp.client.ProtocolMode = .Auto,
 ) -> mcp.http.Client.Config fails { mcp.http.Error } {
-    let client_cfg = mcp.client.Client.Config.new("hemogoblin", "0.1.0")
+    let client_cfg = mcp.client.Client.Config.new("hemogoblin", VERSION.clone())
     client_cfg.max_message_bytes = max_message_bytes
     client_cfg.mode = protocol_mode
     let hdrs: Vec<mcp.http.Header> = []
@@ -394,11 +423,11 @@ priv fn open_stdio_upstream_with_mode(
     parent_env: Map<str, str>,
     mode: mcp.client.ProtocolMode,
 ) -> (mcp.process.Child, mcp.client.Client, UpstreamDiscovery)
-    needs { std.sys.Process, std.sys.Clock }
+    needs { std.sys.Process, std.sys.Clock, ProcessMetricsSys }
     fails { mcp.client.Error, UpstreamError }
 {
-    let cmd = build_stdio_command_with_env(command, args, cwd, env, parent_env)
-    let client_cfg = mcp.client.Client.Config.new("hemogoblin", "0.1.0")
+    let cmd = build_stdio_command_with_env(command, args, cwd, env, parent_env)?
+    let client_cfg = mcp.client.Client.Config.new("hemogoblin", VERSION.clone())
     client_cfg.max_message_bytes = max_message_bytes
     client_cfg.mode = mode
     let proc_cfg = mcp.process.Config {
@@ -426,7 +455,7 @@ pub fn open_stdio_upstream_with_env(
     max_message_bytes: u64,
     parent_env: Map<str, str>,
 ) -> (mcp.process.Child, mcp.client.Client, UpstreamDiscovery)
-    needs { std.sys.Process, std.sys.Clock }
+    needs { std.sys.Process, std.sys.Clock, ProcessMetricsSys }
     fails { UpstreamError }
 {
     try {
@@ -458,7 +487,7 @@ pub fn open_stdio_upstream(
     call_timeout_ms: u64,
     max_message_bytes: u64,
 ) -> (mcp.process.Child, mcp.client.Client, UpstreamDiscovery)
-    needs { std.sys.Env, std.sys.Process, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock, ProcessMetricsSys }
     fails { UpstreamError }
 {
     open_stdio_upstream_with_env(command, args, cwd, env, startup_timeout_ms, call_timeout_ms, max_message_bytes, snapshot_env())?
@@ -541,6 +570,7 @@ pub enum StdioActorOp {
 
 /// One response returned by a dedicated upstream stdio actor thread.
 pub enum StdioActorReply {
+    Replaced
     Tool { result: Result<mcp.Tool.Result, UpstreamError>, stderr_tail: Option<str> }
     Resource { result: Result<Vec<mcp.Resource.Contents>, UpstreamError>, stderr_tail: Option<str> }
     Prompt { result: Result<mcp.Prompt.Result, UpstreamError>, stderr_tail: Option<str> }
@@ -642,7 +672,11 @@ pub fn spawn_stdio_actor(
                         .Ok((tr, _)) => .Ok(tr)
                         .Err(e) => .Err(e)
                     }
-                    let _ = reply.send(.Tool { result: move mapped, stderr_tail: tail })
+                    if mapped.is_err() && cl.phase() is .Closed {
+                        let _ = reply.send(.Closed)
+                    } else {
+                        let _ = reply.send(.Tool { result: move mapped, stderr_tail: tail })
+                    }
                     std.sync.Sink.release(move reply)
                 }
                 .ReadResource { uri, timeout_ms } => {
@@ -652,7 +686,11 @@ pub fn spawn_stdio_actor(
                         .Ok((contents, _)) => .Ok(contents)
                         .Err(e) => .Err(e)
                     }
-                    let _ = reply.send(.Resource { result: move mapped, stderr_tail: tail })
+                    if mapped.is_err() && cl.phase() is .Closed {
+                        let _ = reply.send(.Closed)
+                    } else {
+                        let _ = reply.send(.Resource { result: move mapped, stderr_tail: tail })
+                    }
                     std.sync.Sink.release(move reply)
                 }
                 .GetPrompt { name, args, timeout_ms } => {
@@ -662,7 +700,11 @@ pub fn spawn_stdio_actor(
                         .Ok((pr, _)) => .Ok(pr)
                         .Err(e) => .Err(e)
                     }
-                    let _ = reply.send(.Prompt { result: move mapped, stderr_tail: tail })
+                    if mapped.is_err() && cl.phase() is .Closed {
+                        let _ = reply.send(.Closed)
+                    } else {
+                        let _ = reply.send(.Prompt { result: move mapped, stderr_tail: tail })
+                    }
                     std.sync.Sink.release(move reply)
                 }
                 .Shutdown => {

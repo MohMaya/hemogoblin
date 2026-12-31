@@ -42,8 +42,8 @@ pub fn AuthStatus.label(s: AuthStatus) -> str {
     match s {
         .NotRequired => "No auth required"
         .Configured { .. } => "Authenticated"
-        .NeedsAuth { .. } => "Needs auth"
-        .Authorizing { .. } => "Authorizing…"
+        .NeedsAuth { .. } => "Sign in required"
+        .Authorizing { .. } => "Signing in…"
         .Authenticated => "Authenticated"
         .Expired { .. } => "Expired"
     }
@@ -60,6 +60,7 @@ pub struct ServerAuthInfo {
     pub has_refresh_token: bool = false
     pub issuer: Option<str> = .None
     pub www_authenticate: Option<str> = .None
+    pub permission_denied: bool = false
     pub last_error: Option<str> = .None
 }
 
@@ -188,18 +189,18 @@ pub fn encode_oauth_store_json(records: Map<str, StoredOAuthRecord>) -> str {
 }
 
 /// Parses an OAuth token map from JSON text.
-pub fn parse_oauth_store_json(text: str) -> Map<str, StoredOAuthRecord> {
+pub fn parse_oauth_store_json(text: str) -> Option<Map<str, StoredOAuthRecord>> {
     let out: Map<str, StoredOAuthRecord> = Map.new()
     let doc_res = try std.json.Doc.parse(text)
-    let .Ok(doc) = move doc_res else { return out }
+    let .Ok(doc) = move doc_res else { return .None }
     let root = doc.root()
-    if !root.is_object() { return out }
-    let .Some(toks) = root.get("tokens") else { return out }
-    if !toks.is_object() { return out }
+    if !root.is_object() { return .None }
+    let .Some(toks) = root.get("tokens") else { return .None }
+    if !toks.is_object() { return .None }
 
     let it = toks.fields()
     while it.next(toks) is .Some(f) {
-        if !f.value.is_object() { continue }
+        if out.contains(f.key_str()) || !f.value.is_object() { return .None }
         let obj = f.value
         let access_token = match obj.get("access_token") { .Some(v) => v.as_str() ?? "", .None => "" }
         let issuer = match obj.get("issuer") { .Some(v) => v.as_str() ?? "", .None => "" }
@@ -207,7 +208,7 @@ pub fn parse_oauth_store_json(text: str) -> Map<str, StoredOAuthRecord> {
         let token_endpoint = match obj.get("token_endpoint") { .Some(v) => v.as_str() ?? "", .None => "" }
         let client_id = match obj.get("client_id") { .Some(v) => v.as_str() ?? "", .None => "" }
         if access_token.is_empty() || token_endpoint.is_empty() || client_id.is_empty() {
-            continue
+            return .None
         }
         let token_type = match obj.get("token_type") { .Some(v) => v.as_str() ?? "Bearer", .None => "Bearer" }
         let refresh_token: Option<str> = match obj.get("refresh_token") { .Some(v) => v.as_str(), .None => .None }
@@ -231,18 +232,26 @@ pub fn parse_oauth_store_json(text: str) -> Map<str, StoredOAuthRecord> {
             endpoint_url
         })
     }
-    out
+    .Some(move out)
+}
+
+/// Missing files are new stores. An unreadable or partial store must never be rewritten.
+pub fn read_oauth_store(path: str) -> Map<str, StoredOAuthRecord> needs { std.sys.Fs } fails { ConfigError } {
+    if (try std.sys.Fs.exists(path)) is .Ok(false) {
+        return Map.new()
+    }
+    let txt: Option<str> = try std.sys.Fs.read_text(path)
+    if txt is .Some(body) && parse_oauth_store_json(body) is .Some(records) {
+        return records
+    }
+    fail ConfigError { message: "Cannot read saved accounts. Check the permissions and contents of '$path'." }
 }
 
 /// Loads all stored OAuth records from disk, returning an empty map if absent or unreadable.
 pub fn load_oauth_store(path: str) -> Map<str, StoredOAuthRecord> needs { std.sys.Fs } {
-    if !(std.sys.Fs.exists(path) ?? false) {
-        return Map.new()
-    }
-    let txt_opt: Option<str> = try std.sys.Fs.read_text(path)
-    match txt_opt {
-        .Some(txt) => parse_oauth_store_json(txt)
-        .None => Map.new()
+    match try read_oauth_store(path) {
+        .Ok(records) => records
+        .Err(_) => Map.new()
     }
 }
 
@@ -278,9 +287,13 @@ pub fn upsert_oauth_record(
     let lock_path = "$path.lock"
     let lock_res = try {
         std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive) {
-            let records = load_oauth_store(path)
-            records.insert(server_id.clone(), rec.clone_val())
-            try save_oauth_store(path, records)
+            match try read_oauth_store(path) {
+                .Err(e) => Result.Err(e)
+                .Ok(records) => {
+                    records.insert(server_id.clone(), rec.clone_val())
+                    try save_oauth_store(path, records)
+                }
+            }
         }?
     }
     match lock_res {
@@ -296,18 +309,22 @@ pub fn delete_oauth_record(
     server_id: str,
 ) needs { std.sys.Fs, ProcessMetricsSys } fails { ConfigError } {
     let lock_path = "$path.lock"
-    if !(std.sys.Fs.exists(path) ?? false) && !(std.sys.Fs.exists(lock_path) ?? false) {
+    if (try std.sys.Fs.exists(path)) is .Ok(false) && (try std.sys.Fs.exists(lock_path)) is .Ok(false) {
         return
     }
     ensure_oauth_store_dir(path)?
     let lock_res = try {
         std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive) {
-            let records = load_oauth_store(path)
-            if records.contains(server_id) {
-                records.remove(server_id)
-                try save_oauth_store(path, records)
-            } else {
-                Result.Ok(())
+            match try read_oauth_store(path) {
+                .Err(e) => Result.Err(e)
+                .Ok(records) => {
+                    if records.contains(server_id) {
+                        records.remove(server_id)
+                        try save_oauth_store(path, records)
+                    } else {
+                        Result.Ok(())
+                    }
+                }
             }
         }?
     }
@@ -327,22 +344,26 @@ pub fn delete_oauth_record_if_token_matches(
     expected_access_token: str,
 ) needs { std.sys.Fs, ProcessMetricsSys } fails { ConfigError } {
     let lock_path = "$path.lock"
-    if !(std.sys.Fs.exists(path) ?? false) && !(std.sys.Fs.exists(lock_path) ?? false) {
+    if (try std.sys.Fs.exists(path)) is .Ok(false) && (try std.sys.Fs.exists(lock_path)) is .Ok(false) {
         return
     }
     ensure_oauth_store_dir(path)?
     let lock_res = try {
         std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive) {
-            let records = load_oauth_store(path)
-            let should_delete = match records.get_view(server_id) {
-                .Some(r) => r.access_token == expected_access_token
-                .None => false
-            }
-            if should_delete {
-                records.remove(server_id)
-                try save_oauth_store(path, records)
-            } else {
-                Result.Ok(())
+            match try read_oauth_store(path) {
+                .Err(e) => Result.Err(e)
+                .Ok(records) => {
+                    let should_delete = match records.get_view(server_id) {
+                        .Some(r) => r.access_token == expected_access_token
+                        .None => false
+                    }
+                    if should_delete {
+                        records.remove(server_id)
+                        try save_oauth_store(path, records)
+                    } else {
+                        Result.Ok(())
+                    }
+                }
             }
         }?
     }
@@ -983,11 +1004,11 @@ pub fn html_escape(s: str) -> str {
 }
 
 priv fn callback_html(title: str, detail: str, ok: bool) -> str {
-    let badge_color = if ok { "#4ade80" } else { "#e5615b" }
-    let badge_text = if ok { "Connected" } else { "Sign-in failed" }
+    let badge_color = if ok { "#a5b4fc" } else { "#e5615b" }
+    let badge_text = if ok { "Hemogoblin" } else { "Sign-in failed" }
     let esc_title = html_escape(title)
     let esc_detail = html_escape(detail)
-    "<!doctype html><html><head><meta charset=\"utf-8\"><title>Hemogoblin — $esc_title</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0a0c;color:#f5f5f5;font-family:-apple-system,BlinkMacSystemFont,sans-serif}.card{max-width:420px;padding:28px 32px;border:1px solid rgba(255,255,255,.12);border-radius:14px;background:#141417}.pill{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;color:$badge_color;background:rgba(255,255,255,.06);margin-bottom:12px}h1{margin:0 0 8px;font-size:20px}p{margin:0;color:#a1a1aa;font-size:14px;line-height:1.5}</style></head><body><div class=\"card\"><div class=\"pill\">$badge_text</div><h1>$esc_title</h1><p>$esc_detail</p></div></body></html>"
+    "<!doctype html><html lang=\"en\"><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta charset=\"utf-8\"><title>Hemogoblin — $esc_title</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0a0c;color:#f5f5f5;font-family:-apple-system,BlinkMacSystemFont,sans-serif}.card{overflow-wrap:anywhere;margin:16px;max-width:420px;padding:28px 32px;border:1px solid rgba(255,255,255,.12);border-radius:14px;background:#141417}.pill{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;color:$badge_color;background:rgba(255,255,255,.06);margin-bottom:12px}h1{margin:0 0 8px;font-size:20px}p{margin:0;color:#a1a1aa;font-size:14px;line-height:1.5}</style></head><body><div class=\"card\"><div class=\"pill\">$badge_text</div><h1>$esc_title</h1><p>$esc_detail</p></div></body></html>"
 }
 
 priv layer OAuthCallbackApp(
@@ -1014,7 +1035,11 @@ priv layer OAuthCallbackApp(
                     (true, true, st.server_name.clone(), "")
                 }
                 .Ok(.Denied { error, .. }) => {
-                    let msg = error.error_description ?? error.error
+                    let msg = if error.error == "access_denied" {
+                        "Access wasn’t granted. Return to Hemogoblin to try again."
+                    } else {
+                        "The provider couldn’t complete sign-in. Return to Hemogoblin to try again."
+                    }
                     st.result = .Some(.Err(msg.clone()))
                     (false, true, st.server_name.clone(), msg)
                 }
@@ -1027,19 +1052,22 @@ priv layer OAuthCallbackApp(
         if should_finish {
             done_flag.with { a => a.store(true, .Release) }
         }
-        if ok {
+        let response = if ok {
             http.Response.ok(callback_html(
-                "Signed in to $sname",
-                "Authentication succeeded. You can close this browser tab and return to Hemogoblin.",
+                "Authorization received for $sname",
+                "You can close this tab. Return to Hemogoblin to check whether the connection succeeded.",
                 true
-            )).with_content_type("text/html; charset=utf-8")
+            ))
         } else {
             http.Response.text(400u16, callback_html(
                 "Could not sign in to $sname",
                 err_txt,
                 false
-            )).with_content_type("text/html; charset=utf-8")
+            ))
         }
+        response.with_content_type("text/html; charset=utf-8")
+            .with_header("Cache-Control", "no-store")
+            .with_header("Referrer-Policy", "no-referrer")
     }
 }
 
@@ -1124,7 +1152,7 @@ pub fn wait_oauth_callback(
     }
     match cb_res {
         .Some(.Ok(c)) => c
-        .Some(.Err(msg)) => fail oauth_err("authorization failed: $msg")
+        .Some(.Err(msg)) => fail oauth_err(msg)
         .None => {
             if serve_err is .Some(se) {
                 fail oauth_err("OAuth callback server failed: $se")
@@ -1158,6 +1186,7 @@ pub fn run_interactive_oauth_flow(
     my_gen: u64,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     on_auth_url: |str| -> (),
+    open_browser: bool = true,
 ) -> StoredOAuthRecord
     needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, ProcessMetricsSys }
     fails { OAuthError }
@@ -1208,7 +1237,17 @@ pub fn run_interactive_oauth_flow(
     }
 
     on_auth_url(auth_url.clone())
-    let _ = open_external_url(auth_url)
+    if open_browser {
+        let current = std.sync.Shared.with_mutex(auth_gens) { mut gens =>
+            match gens.get_view(server_id) {
+                .Some(generation) => generation == my_gen
+                .None => my_gen == 0u64
+            }
+        }
+        if current && !(stop_flag.with { flag => flag.load(.Acquire) }) {
+            let _ = open_external_url(auth_url)
+        }
+    }
 
     let code = wait_oauth_callback(
         listener,

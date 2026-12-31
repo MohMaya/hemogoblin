@@ -1,5 +1,58 @@
 namespace hemogoblin
 
+priv const FIND_PAGE: u64 = 8
+
+priv enum FindResult {
+    Page { pane: Pane }
+    Server { index: u64 }
+    Tool { index: u64 }
+}
+
+priv fn FindResult.open(result: FindResult, s: UiState) -> UiMsg {
+    match result {
+        .Page { pane } => .SelectPane { pane }
+        .Server { index } => .SelectServer { id: s.snapshot.config.servers[index].id.clone() }
+        .Tool { index } => {
+            let tool = s.snapshot.routes.tool_list[index]
+            .OpenTool { server_id: tool.server_id.clone(), name: tool.public_name.clone() }
+        }
+    }
+}
+
+// Keep the current page and one lookahead. Never construct a widget for a hidden result.
+priv fn find_results(s: UiState, query: str, limit: u64) -> Vec<FindResult> {
+    let results: Vec<FindResult> = []
+    let panes: [Pane; 6] = [.Overview, .Servers, .Tools, .Inspector, .Import, .Settings]
+    let exact = s.quick_find_query.trim()
+    let exact_tool = !query.is_empty() && s.snapshot.routes.tools.contains(exact)
+    if exact_tool {
+        for i in 0..s.snapshot.routes.tool_list.len() {
+            if s.snapshot.routes.tool_list[i].public_name == exact {
+                results.push(.Tool { index: i })
+                break
+            }
+        }
+    }
+    for pane in panes {
+        if query.is_empty() || std.text.ascii_lower_str(pane.label()).contains(query) {
+            results.push(.Page { pane })
+        }
+    }
+    for i in 0..s.snapshot.config.servers.len() {
+        if results.len() >= limit { break }
+        if s.snapshot.config.servers[i].matches_search(query) { results.push(.Server { index: i }) }
+    }
+    if !query.is_empty() {
+        for i in 0..s.snapshot.routes.tool_list.len() {
+            if results.len() >= limit { break }
+            let name = s.snapshot.routes.tool_list[i].public_name
+            if exact_tool && name == exact { continue }
+            if std.text.ascii_lower_str(name).contains(query) { results.push(.Tool { index: i }) }
+        }
+    }
+    results
+}
+
 /// Renders the ⌘K Quick-Find command palette overlay.
 pub fn draw_quick_find_modal(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
     let base_bg = ui.Style.plain().with_bg(ui.Color.from_rgb(0x000000u32, 0.45))
@@ -14,48 +67,98 @@ pub fn draw_quick_find_modal(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
     )
     let title_st = v.style(ui.Style.plain().with_font(font_row_title()).with_color(p.text_base))
     let meta_st = v.style(ui.Style.plain().with_font(font_meta()).with_color(p.text_muted))
-    let f_st = hemo_field_style(mut v, p)
     let q_low = std.text.ascii_lower_str(s.quick_find_query.trim())
+    let requested = s.quick_find_cursor / FIND_PAGE * FIND_PAGE
+    let matches = find_results(s, q_low, requested + FIND_PAGE + 1)
+    let last = matches.len().saturating_sub(1)
+    let cursor = if s.quick_find_cursor > last { last } else { s.quick_find_cursor }
+    let start = cursor / FIND_PAGE * FIND_PAGE
+    let end = if matches.len() < start + FIND_PAGE { matches.len() } else { start + FIND_PAGE }
 
-    v.stack("qf_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+    v.col("qf_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, pad: ui.Insets { top: 94.0, left: 0.0, bottom: 0.0, right: 0.0 }, style: backdrop_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseOverlays)
+        v.key(.Char { ch: '.' }, ui.Mods { cmd: true }, .CloseOverlays)
         v.col("qf_modal", ui.Box { w: .Fixed(520.0), h: .Hug, gap: 10.0, style: panel_st }) { mut v =>
+            v.describe_dialog()
+            v.describe_label("Quick Find")
             v.row("qf_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
                 v.text("qf_t", "Quick Find", title_st)
                 v.space()
                 ui.kit.button(mut v, "qf_close", "Esc", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, p.theme, .CloseOverlays)
+                v.describe_label("Close Quick Find")
             }
-            v.field("qf_input", "Jump to pane, server, or tool…", s.quick_find_query, ui.FieldSpec { style: f_st, h: .Fixed(36.0) }) { move q =>
+            let f_st = hemo_field_style(mut v, p, "qf_input")
+            v.field("qf_input", "Search accounts, servers, tools or pages…", s.quick_find_query, ui.FieldSpec { style: f_st, h: .Fixed(36.0) }) { move q =>
                 .SetQuickFindQuery { query: q }
             }
+            v.describe_label("Search accounts, servers, tools or pages")
+            if !matches.is_empty() {
+                v.on_key(.Enter, ui.Mods {}, matches[cursor].open(s))
+                v.on_key(.Down, ui.Mods {}, .HighlightResult { index: if cursor < last { cursor + 1 } else { cursor } })
+                v.on_key(.Up, ui.Mods {}, .HighlightResult { index: cursor.saturating_sub(1) })
+            }
             hemo_divider_h(mut v, "qf_div", p)
-            let panes: [Pane; 6] = [.Overview, .Servers, .Tools, .Inspector, .Import, .Settings]
-            for i in 0..6u64 {
-                let pn = panes[i]
-                if !q_low.is_empty() && !std.text.ascii_lower_str(pn.label()).contains(q_low) {
-                    continue
+            let base = ui.Style.plain().with_radius(R_SM).with_corners(.Rounded).with_pad(ui.Insets.xy(10.0, 6.0))
+            let regular = v.style(base)
+            let selected = v.style(base.with_bg(p.surface_selected))
+            v.col("results", ui.Box { w: .Fill, h: .Hug, min_h: 36.0 }) { mut v =>
+                for pos in start..end {
+                    let (key, label, detail, tag) = match matches[pos] {
+                        .Page { pane } => ("page_${pane.label()}", pane.label(), "Page", "")
+                        .Server { index } => {
+                            let srv = s.snapshot.config.servers[index]
+                            ("qfs_$index", srv.name.clone(), (srv.account ?? "Server").clone(), srv.id.clone())
+                        }
+                        .Tool { index } => {
+                            let tool = s.snapshot.routes.tool_list[index]
+                            ("qft_$index", tool.public_name.clone(), if tool.enabled { "Tool" } else { "Disabled tool" }, tool.server_id.clone())
+                        }
+                    }
+                    let active = pos == cursor
+                    v.row(key, ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, gap: 8.0, style: if active { selected } else { regular } }) { mut v =>
+                        v.on_click(matches[pos].open(s))
+                        v.describe_label("$label, $detail $tag")
+                        v.describe_click_label("Open $label")
+                        if active {
+                            v.describe(ui.SELECTED, "")
+                            v.request_a11y_focus(s.find_focus_seq)
+                        }
+                        v.text("l", label, title_st)
+                        v.space()
+                        v.text("k", detail, meta_st)
+                        if !tag.is_empty() { hemo_pill(mut v, "id", tag, p.text_muted, p.surface_raised) }
+                    }
                 }
-                let r_st = v.style(ui.Style.plain().with_radius(R_SM).with_corners(.Rounded).with_pad(ui.Insets.xy(10.0, 6.0)))
-                v.row("qfp_$i", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, style: r_st }) { mut v =>
-                    v.on_click(.SelectPane { pane: pn })
-                    v.text("l", pn.label(), title_st)
-                    v.space()
-                    v.text("k", "Pane", meta_st)
+                if matches.is_empty() {
+                    let query = truncate_utf8(s.quick_find_query.trim(), 28u64)
+                    v.text("none", "No results for “$query”", title_st)
+                    v.describe_live_polite()
+                    v.text("tip", "Try a server name, account label or tool prefix.", meta_st)
                 }
             }
-            for i in 0..s.snapshot.config.servers.len() {
-                let srv = s.snapshot.config.servers[i]
-                if !q_low.is_empty() && !std.text.ascii_lower_str(srv.name).contains(q_low) && !std.text.ascii_lower_str(srv.id).contains(q_low) {
-                    continue
-                }
-                let r_st = v.style(ui.Style.plain().with_radius(R_SM).with_corners(.Rounded).with_pad(ui.Insets.xy(10.0, 6.0)))
-                v.row("qfs_$i", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, style: r_st }) { mut v =>
-                    v.on_click(.SelectServer { id: srv.id.clone() })
-                    v.text("l", srv.name, title_st)
+            v.row("find_nav", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, gap: 6.0 }) { mut v =>
+                if !matches.is_empty() {
+                    v.text("keys", "↑ ↓  Select     Return  Open", meta_st)
                     v.space()
-                    v.text("k", "Server", meta_st)
+                    if start > 0 || end < matches.len() {
+                        ui.kit.button(mut v, "prev", "Previous", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: start == 0 }, p.theme, .HighlightResult { index: start.saturating_sub(FIND_PAGE) })
+                        ui.kit.button(mut v, "next", "Next", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: end >= matches.len() }, p.theme, .HighlightResult { index: end })
+                    }
                 }
             }
         }
+    }
+}
+
+// Keep the corrective text attached to the field in the accessibility tree
+// even after the live announcement has finished.
+priv fn describe_setup_field(mut v: ui.View<UiMsg>, s: UiState, field: ConfigField, label: str, error_style: ui.StyleId) {
+    if s.draft_error is .Some(err) && err.field == .Some(field) {
+        v.describe_label("$label. ${err.message}")
+        v.text("field_error", err.message, error_style)
+        v.describe_live_polite()
+    } else {
+        v.describe_label(label)
     }
 }
 
@@ -74,48 +177,66 @@ pub fn draw_add_server_modal(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
     let title_st = v.style(ui.Style.plain().with_font(font_pane_title()).with_color(p.text_base))
     let lbl_st = v.style(ui.Style.plain().with_font(font_meta_medium()).with_color(p.text_muted))
     let err_st = v.style(ui.Style.plain().with_font(font_desc()).with_color(p.danger))
-    let f_st = hemo_field_style(mut v, p)
 
-    v.stack("add_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+    v.col("add_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseOverlays)
+        v.key(.Char { ch: '.' }, ui.Mods { cmd: true }, .CloseOverlays)
         v.col("add_modal", ui.Box { w: .Fixed(480.0), h: .Hug, gap: 12.0, style: panel_st }) { mut v =>
-            v.text("hdr", "Add MCP Server", title_st)
-            let kind_labels: [str; 2] = ["Local stdio", "Streamable HTTP"]
+            v.describe_dialog()
+            v.describe_label("Add server")
+            v.text("hdr", "Add a server", title_st)
+            let kind_labels: [str; 2] = ["Local command", "Server URL"]
             ui.kit.segments(mut v, "add_kind", kind_labels, if s.draft_kind == .Stdio { 0u64 } else { 1u64 }, 260.0, p.theme) { idx =>
                 .SetDraftKind { kind: if idx == 0u64 { .Stdio } else { .Http } }
             }
             v.col("f_id", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
                 v.text("l", "Server ID", lbl_st)
-                v.field("id_in", "e.g. filesystem", s.draft_id, ui.FieldSpec { style: f_st, h: .Fixed(34.0) }) { move t => .SetDraftId { text: t } }
+                let f_st = hemo_field_style(mut v, p, "id_in")
+                v.field("id_in", if s.draft_kind == .Http { "e.g. docs" } else { "e.g. filesystem" }, s.draft_id, ui.FieldSpec { style: f_st, h: .Fixed(34.0) }) { move t => .SetDraftId { text: t } }
+                describe_setup_field(mut v, s, .ServerId, "Server ID", err_st)
             }
             v.col("f_name", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                v.text("l", "Display Name (optional)", lbl_st)
-                v.field("name_in", "e.g. Local Files", s.draft_name, ui.FieldSpec { style: f_st, h: .Fixed(34.0) }) { move t => .SetDraftName { text: t } }
+                v.text("l", "Display name (optional)", lbl_st)
+                let f_st = hemo_field_style(mut v, p, "name_in")
+                v.field("name_in", if s.draft_kind == .Http { "e.g. Team Documents" } else { "e.g. Local Files" }, s.draft_name, ui.FieldSpec { style: f_st, h: .Fixed(34.0) }) { move t => .SetDraftName { text: t } }
+                v.describe_label("Display name")
             }
             v.col("f_tgt", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                v.text("l", if s.draft_kind == .Stdio { "Executable Command" } else { "Endpoint URL" }, lbl_st)
+                v.text("l", if s.draft_kind == .Stdio { "Executable command" } else { "Endpoint URL" }, lbl_st)
+                let f_st = hemo_field_style(mut v, p, "tgt_in")
                 v.field(
                     "tgt_in",
                     if s.draft_kind == .Stdio { "e.g. npx" } else { "https://mcp.example.com/mcp" },
                     s.draft_target,
                     ui.FieldSpec { style: f_st, h: .Fixed(34.0) }
                 ) { move t => .SetDraftTarget { text: t } }
+                describe_setup_field(mut v, s, .Target, if s.draft_kind == .Stdio { "Executable command" } else { "Endpoint URL" }, err_st)
             }
             if s.draft_kind == .Stdio {
                 v.col("f_args", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                    v.text("l", "Arguments (space-separated)", lbl_st)
+                    v.text("l", "Arguments", lbl_st)
+                    let f_st = hemo_field_style(mut v, p, "args_in")
                     v.field("args_in", "-y @modelcontextprotocol/server-filesystem .", s.draft_args, ui.FieldSpec { style: f_st, h: .Fixed(34.0) }) { move t => .SetDraftArgs { text: t } }
+                    describe_setup_field(mut v, s, .Arguments, "Command arguments", err_st)
+                    v.text("args_help", "Quote paths with spaces, like \"Team Documents\".", lbl_st)
                 }
             }
-            v.col("f_pref", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                v.text("l", "Namespace Prefix (optional)", lbl_st)
-                v.field("pref_in", "Defaults to Server ID", s.draft_prefix, ui.FieldSpec { style: f_st, h: .Fixed(34.0) }) { move t => .SetDraftPrefix { text: t } }
+            if s.draft_kind == .Stdio {
+                v.text("notice", "Adding this server runs the command with your permissions.", lbl_st)
             }
-            if s.draft_error is .Some(err) {
-                v.text("add_err", err, err_st)
+            v.col("f_pref", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("l", "Tool prefix (optional)", lbl_st)
+                let f_st = hemo_field_style(mut v, p, "pref_in")
+                v.field("pref_in", "Defaults to the server ID", s.draft_prefix, ui.FieldSpec { style: f_st, h: .Fixed(34.0) }) { move t => .SetDraftPrefix { text: t } }
+                describe_setup_field(mut v, s, .Prefix, "Tool prefix, optional", err_st)
+            }
+            if s.draft_error is .Some(err) && err.field.is_none() {
+                v.text("add_err", err.message, err_st)
+                v.describe_live_polite()
             }
             v.row("add_btns", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
                 ui.kit.button(mut v, "add_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, p.theme, .CloseOverlays)
-                ui.kit.button(mut v, "add_submit", "Add Server", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, p.theme, .SubmitAddServer)
+                ui.kit.button(mut v, "add_submit", if s.draft_kind == .Stdio { "Add and run" } else { "Add Server" }, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, p.theme, .SubmitAddServer)
             }
         }
     }
@@ -125,22 +246,14 @@ pub fn draw_add_server_modal(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
 pub fn draw_add_account_modal(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
     let .Some(base_id) = s.add_account_base_id else { return }
     let base_name = base_id.clone()
-    let base_url = ""
     let existing_ids: Vec<str> = []
     for srv in s.snapshot.config.servers {
         existing_ids.push(srv.id.clone())
         if srv.id == base_id {
             base_name = srv.name.clone()
-            if srv.transport is .Http { url, .. } {
-                base_url = url.clone()
-            }
         }
     }
-    let preview_label = if s.draft_account_label.trim().is_empty() {
-        "work"
-    } else {
-        s.draft_account_label.trim().clone()
-    }
+    let preview_label = s.draft_account_label.trim()
     let preview_id = make_account_server_id(base_id, preview_label, existing_ids.view_of())
     let preview_pref = if s.draft_account_prefix.trim().is_empty() {
         preview_id.clone()
@@ -163,32 +276,46 @@ pub fn draw_add_account_modal(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) 
     let desc_st = v.style(ui.Style.plain().with_font(font_desc()).with_color(p.text_muted))
     let mono_st = v.style(ui.Style.plain().with_font(font_mono()).with_color(p.text_muted))
     let err_st = v.style(ui.Style.plain().with_font(font_desc()).with_color(p.danger))
-    let f_st = hemo_field_style(mut v, p)
 
-    v.stack("acc_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+    v.col("acc_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseOverlays)
+        v.key(.Char { ch: '.' }, ui.Mods { cmd: true }, .CloseOverlays)
         v.col("acc_modal", ui.Box { w: .Fixed(480.0), h: .Hug, gap: 12.0, style: panel_st }) { mut v =>
+            v.describe_dialog()
+            v.describe_label("Add an account to $base_name")
             v.col("acc_hdr", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-                v.text("t", "Add Another Account", title_st)
-                v.text("sub", "Connect another account for $base_name", desc_st)
-                if !base_url.is_empty() {
-                    v.text("url", base_url, mono_st)
-                }
+                v.text("t", "Add an account to $base_name", title_st)
+                v.text("sub", "Choose the account in your browser. For another profile, get a link.", desc_st)
             }
             v.col("f_acc_lbl", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
                 v.text("l", "Account label", lbl_st)
+                let f_st = hemo_field_style(mut v, p, "acc_lbl_in")
                 v.field("acc_lbl_in", "e.g. work, personal", s.draft_account_label, ui.FieldSpec { style: f_st, h: .Fixed(34.0) }) { move t => .SetAccountLabel { text: t } }
+                describe_setup_field(mut v, s, .AccountLabel, "Account label", err_st)
             }
             v.col("f_acc_pref", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                v.text("l", "Namespace prefix (optional)", lbl_st)
-                v.field("acc_pref_in", "Defaults to $preview_id", s.draft_account_prefix, ui.FieldSpec { style: f_st, h: .Fixed(34.0) }) { move t => .SetAccountPrefix { text: t } }
+                v.text("l", "Tool prefix (optional)", lbl_st)
+                let f_st = hemo_field_style(mut v, p, "acc_pref_in")
+                v.field("acc_pref_in", if preview_label.is_empty() { "Use the server ID" } else { "Defaults to $preview_id" }, s.draft_account_prefix, ui.FieldSpec { style: f_st, h: .Fixed(34.0) }) { move t => .SetAccountPrefix { text: t } }
+                describe_setup_field(mut v, s, .Prefix, "Tool prefix, optional", err_st)
             }
-            v.text("acc_preview", "Server ID: $preview_id  ·  Tools: ${preview_pref}${s.snapshot.config.gateway.separator}*", mono_st)
-            if s.draft_account_error is .Some(err) {
-                v.text("acc_err", err, err_st)
+            hemo_card(mut v, "preview", p, 10.0, 4.0) { mut v =>
+                v.text("caption", "How your AI client will see these tools", lbl_st)
+                if preview_label.is_empty() {
+                    v.text("hint", "Enter an account label to preview tool names.", desc_st)
+                } else {
+                    v.text("acc_preview", "${preview_pref}${s.snapshot.config.gateway.separator}*", mono_st)
+                    v.text("server", "Server ID  ·  $preview_id", desc_st)
+                }
+            }
+            if s.draft_error is .Some(err) && err.field.is_none() {
+                v.text("acc_err", err.message, err_st)
+                v.describe_live_polite()
             }
             v.row("acc_btns", ui.Box { w: .Fill, justify: .End, gap: 8.0 }) { mut v =>
                 ui.kit.button(mut v, "acc_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, p.theme, .CloseOverlays)
-                ui.kit.button(mut v, "acc_submit", "Add & Authenticate", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, p.theme, .SubmitAddAccount)
+                ui.kit.button(mut v, "acc_link", "Get sign-in link", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, p.theme, .SubmitAddAccount { open_browser: false })
+                ui.kit.button(mut v, "acc_submit", "Continue in browser", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, p.theme, .SubmitAddAccount { open_browser: true })
             }
         }
     }
@@ -212,6 +339,7 @@ pub fn draw_app(s: UiState, mut v: ui.View<UiMsg>) {
         v.row("shell", ui.Box { w: .Fill, h: .Fill, gap: SHELL_MARGIN, pad: ui.Insets.all(SHELL_MARGIN) }) { mut v =>
             draw_sidebar(mut v, s, p)
             v.col("content", ui.Box { w: .Fill, h: .Fill, style: content_st }) { mut v =>
+                v.describe_pane_title(s.pane.label())
                 match s.pane {
                     .Overview => draw_overview_pane(mut v, s, p)
                     .Servers => draw_servers_pane(mut v, s, p)

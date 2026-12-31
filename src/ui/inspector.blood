@@ -20,7 +20,6 @@ pub fn draw_inspector_pane(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
     let muted_st = v.style(ui.Style.plain().with_font(font_desc()).with_color(p.text_muted))
     let meta_st = v.style(ui.Style.plain().with_font(font_meta()).with_color(p.text_muted))
     let mono_st = v.style(ui.Style.plain().with_font(font_mono()).with_color(p.text_base))
-    let f_st = hemo_field_style(mut v, p)
 
     let filter_labels: [str; 3] = ["All", "OK", "Errors"]
     let filter_idx: u64 = match s.inspector_filter {
@@ -49,9 +48,11 @@ pub fn draw_inspector_pane(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
     v.row("insp_split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         // Left traffic list (300 pt)
         v.col("insp_list_col", ui.Box { w: .Fixed(LIST_W), h: .Fill, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+            let f_st = hemo_field_style(mut v, p, "insp_search")
             v.field("insp_search", "Filter calls…", s.inspector_search, ui.FieldSpec { style: f_st, h: .Fixed(32.0) }) { move q =>
                 .SetInspectorSearch { query: q }
             }
+            v.describe_label("Filter calls")
             v.scroll("insp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
                 let shown: u64 = 0
                 for i in 0..s.snapshot.traffic.len() {
@@ -68,7 +69,7 @@ pub fn draw_inspector_pane(mut v: ui.View<UiMsg>, s: UiState, p: HexPalette) {
                             .with_corners(.Rounded)
                             .with_pad(ui.Insets.xy(10.0, 8.0))
                     )
-                    v.col("irow_$i", ui.Box { w: .Fill, h: .Fixed(52.0), gap: 3.0, style: row_st }) { mut v =>
+                    v.col("irow_${entry.seq}", ui.Box { w: .Fill, h: .Fixed(52.0), gap: 3.0, style: row_st }) { mut v =>
                         v.on_click(.SelectTraffic { seq: entry.seq })
                         v.row("top", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
                             hemo_status_dot(mut v, "d", call_status_color(entry.status, p), 7.0)

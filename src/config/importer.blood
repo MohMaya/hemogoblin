@@ -390,7 +390,9 @@ pub fn parse_vscode_json(text: str, source_path: str = ".vscode/mcp.json") -> Im
         }
     }
     let root = doc.root()
-    let servers_opt: Option<std.json.DocNode> = if root.get("servers") is .Some(s) && s.is_object() {
+    let servers_opt: Option<std.json.DocNode> = if root.get("mcpServers") is .Some(portable) && portable.is_object() {
+        .Some(portable)
+    } else if root.get("servers") is .Some(s) && s.is_object() {
         .Some(s)
     } else if root.get("mcp") is .Some(m) && m.is_object() {
         m.get("servers")
@@ -398,7 +400,7 @@ pub fn parse_vscode_json(text: str, source_path: str = ".vscode/mcp.json") -> Im
         .None
     }
     let .Some(servers_obj) = servers_opt else {
-        res.warnings.push("VS Code: no 'servers' or 'mcp.servers' object found")
+        res.warnings.push("VS Code: no 'mcpServers', 'servers' or 'mcp.servers' object found")
         return res
     }
     if !servers_obj.is_object() {
@@ -416,13 +418,31 @@ pub fn parse_vscode_json(text: str, source_path: str = ".vscode/mcp.json") -> Im
 
 /// Parses JSON for the specified `ImportSource`.
 pub fn parse_import_json(source: ImportSource, text: str, source_path: str) -> ImportResult {
-    match source {
+    let preview = match source {
         .OpenCode => parse_opencode_json(text, source_path)
         .ClaudeDesktop => parse_claude_json(text, source_path)
         .Cursor => parse_cursor_json(text, source_path)
         .VsCode => parse_vscode_json(text, source_path)
         .Antigravity => parse_antigravity_json(text, source_path)
     }
+    // A client that already uses this gateway may also contain other upstreams.
+    let i = preview.servers.len()
+    while i > 0 {
+        i -= 1
+        let srv = preview.servers[i]
+        let gateway = match srv.transport {
+            .Stdio { command, args, .. } => {
+                let binary = command == "hemogoblin" || command.ends_with("/hemogoblin") || command.ends_with("/hemogoblin-dev")
+                binary && args.len() > 0 && args[0] == "stdio"
+            }
+            .Http { url, .. } => srv.id == "hemogoblin" && is_loopback_http_endpoint(url)
+        }
+        if gateway {
+            preview.warnings.push("Skipped '${srv.id}' because it points back to the gateway.")
+            let _ = try preview.servers.remove(i)
+        }
+    }
+    preview
 }
 
 priv fn probe_source(source: ImportSource, candidates: [str]) -> ImportResult needs { std.sys.Fs } {
@@ -474,8 +494,9 @@ pub fn discover_client_configs() -> Vec<ImportResult> needs { std.sys.Env, std.s
     }
     out.push(probe_source(.Cursor, cursor_paths.view_of()))
 
-    let vscode_paths: Vec<str> = ["./.vscode/mcp.json"]
+    let vscode_paths: Vec<str> = ["./.mcp.json", "./.vscode/mcp.json"]
     if !home.is_empty() {
+        vscode_paths.push("$home/.copilot/mcp-config.json")
         vscode_paths.push("$home/Library/Application Support/Code/User/mcp.json")
         vscode_paths.push("$home/.config/Code/User/mcp.json")
     }
@@ -524,6 +545,18 @@ pub fn merge_imported_servers(
     summary
 }
 
+/// Desktop imports are staged disabled until the user chooses to run them.
+pub fn stage_import(mut cfg: GatewayConfig, preview: ImportResult, server_id: Option<str>) -> MergeSummary {
+    let incoming: Vec<ServerConfig> = []
+    for server in preview.servers {
+        if server_id is .Some(id) && server.id != id { continue }
+        let staged = server.clone_val()
+        staged.enabled = false
+        incoming.push(move staged)
+    }
+    merge_imported_servers(mut cfg, incoming, false)
+}
+
 /// Generates a ready-to-paste client config snippet pointing at Hemogoblin's single endpoint.
 pub fn generate_client_snippet(
     source: ImportSource,
@@ -531,18 +564,33 @@ pub fn generate_client_snippet(
     port: u16,
     endpoint: str,
     use_stdio: bool,
+    executable: str = "hemogoblin",
+    config_path: Option<str> = .None,
 ) -> str {
-    let url = "http://$host:$port$endpoint"
-    match (source, use_stdio) {
-        (.OpenCode, false) => "{\n  \"mcp\": {\n    \"hemogoblin\": {\n      \"type\": \"remote\",\n      \"url\": \"$url\",\n      \"enabled\": true\n    }\n  }\n}"
-        (.OpenCode, true) => "{\n  \"mcp\": {\n    \"hemogoblin\": {\n      \"type\": \"local\",\n      \"command\": [\"hemogoblin\", \"stdio\"],\n      \"enabled\": true\n    }\n  }\n}"
-        (.ClaudeDesktop, false) => "{\n  \"mcpServers\": {\n    \"hemogoblin\": {\n      \"url\": \"$url\"\n    }\n  }\n}"
-        (.ClaudeDesktop, true) => "{\n  \"mcpServers\": {\n    \"hemogoblin\": {\n      \"command\": \"hemogoblin\",\n      \"args\": [\"stdio\"]\n    }\n  }\n}"
-        (.Cursor, false) => "{\n  \"mcpServers\": {\n    \"hemogoblin\": {\n      \"url\": \"$url\"\n    }\n  }\n}"
-        (.Cursor, true) => "{\n  \"mcpServers\": {\n    \"hemogoblin\": {\n      \"command\": \"hemogoblin\",\n      \"args\": [\"stdio\"]\n    }\n  }\n}"
-        (.VsCode, false) => "{\n  \"servers\": {\n    \"hemogoblin\": {\n      \"type\": \"http\",\n      \"url\": \"$url\"\n    }\n  }\n}"
-        (.VsCode, true) => "{\n  \"servers\": {\n    \"hemogoblin\": {\n      \"type\": \"stdio\",\n      \"command\": \"hemogoblin\",\n      \"args\": [\"stdio\"]\n    }\n  }\n}"
-        (.Antigravity, false) => "{\n  \"mcpServers\": {\n    \"hemogoblin\": {\n      \"serverUrl\": \"$url\"\n    }\n  }\n}"
-        (.Antigravity, true) => "{\n  \"mcpServers\": {\n    \"hemogoblin\": {\n      \"command\": \"hemogoblin\",\n      \"args\": [\"stdio\"]\n    }\n  }\n}"
+    if use_stdio || source == .ClaudeDesktop {
+        let args: Vec<str> = ["stdio"]
+        if config_path is .Some(path) {
+            args.push("--config")
+            args.push(path.clone())
+        }
+        let command = std.json.encode(executable)
+        if source == .OpenCode {
+            let argv: Vec<str> = [executable.clone()]
+            for arg in args { argv.push(arg.clone()) }
+            let local = std.json.encode(argv)
+            return "{\"mcp\":{\"servers\":{\"hemogoblin\":{\"type\":\"local\",\"command\":$local}}}}"
+        }
+        let encoded = std.json.encode(args)
+        if source == .VsCode {
+            return "{\"mcpServers\":{\"hemogoblin\":{\"type\":\"stdio\",\"command\":$command,\"args\":$encoded}}}"
+        }
+        return "{\"mcpServers\":{\"hemogoblin\":{\n    \"command\":$command,\n    \"args\":$encoded}}}"
+    }
+    let url = std.json.encode("http://$host:$port$endpoint")
+    match source {
+        .OpenCode => "{\"mcp\":{\"servers\":{\"hemogoblin\":{\"type\":\"remote\",\"url\":$url}}}}"
+        .ClaudeDesktop | .Cursor => "{\n  \"mcpServers\": {\n    \"hemogoblin\": {\n      \"url\": $url\n    }\n  }\n}"
+        .VsCode => "{\"mcpServers\":{\"hemogoblin\":{\"type\":\"http\",\"url\":$url}}}"
+        .Antigravity => "{\n  \"mcpServers\": {\n    \"hemogoblin\": {\n      \"serverUrl\": $url\n    }\n  }\n}"
     }
 }

@@ -4,7 +4,7 @@ pub const VERSION: str = "0.1.0"
 pub const DEFAULT_CONFIG_PATH: str = "hemogoblin.toml"
 
 priv fn help_text() -> str {
-    r#"Hemogoblin — Hungry for context. Not RAM.
+    r#"Hemogoblin — One gateway for all your AI tools.
 An open-source, lightweight MCP gateway written in Blood.
 
 USAGE:
@@ -16,13 +16,15 @@ COMMANDS:
   stdio      Run the stdio MCP gateway bridge (logs to stderr only)
   import     Import MCP servers from OpenCode, Claude Desktop, Cursor, VS Code, or Antigravity
   auth       Manage OAuth 2.1 authentication (status | login <id> | logout <id>)
-  inspect    Print configured routes, context token footprint, and RSS
+  inspect    Show configured servers and RSS without starting them
   init       Write a starter hemogoblin.toml configuration file
 
 OPTIONS:
   --config PATH     Config file path (.toml or .json, default: hemogoblin.toml)
   --host HOST       Override bind host (e.g. 127.0.0.1 or 0.0.0.0)
   --port PORT       Override bind port (default: 7420)
+  --no-browser      With auth login, print a link to open in your preferred browser profile
+  --connect         With inspect, start enabled servers and report tools and estimated tokens
   --from SOURCE     Import source: auto | opencode | claude | cursor | vscode | antigravity
   --file PATH       Specific client config JSON file to import
   --out PATH        Output path for init or import (default: hemogoblin.toml)
@@ -35,24 +37,28 @@ OPTIONS:
 "#
 }
 
-priv fn flag_value(args: [str], flag: str) -> Option<str> {
+/// Option values can be literal paths like "--connect" or "--write".
+priv fn flag_index(args: [str], flag: str) -> Option<u64> {
     let i: u64 = 0
-    while i + 1 < args.len() {
-        if args[i] == flag {
-            return .Some(args[i + 1].clone())
+    while i < args.len() {
+        if args[i] == flag { return .Some(i) }
+        match args[i] {
+            "--config" | "--debug-log" | "--file" | "--from" | "--host" | "--out" | "--port" => i += 2
+            _ => i += 1
         }
-        i = i + 1
+    }
+    .None
+}
+
+priv fn flag_value(args: [str], flag: str) -> Option<str> {
+    if flag_index(args, flag) is .Some(i) && i + 1 < args.len() {
+        return .Some(args[i + 1].clone())
     }
     .None
 }
 
 priv fn has_flag(args: [str], flag: str) -> bool {
-    for a in args {
-        if a == flag {
-            return true
-        }
-    }
-    false
+    flag_index(args, flag).is_some()
 }
 
 priv fn parse_import_source_flag(s: str) -> Option<ImportSource> {
@@ -83,20 +89,29 @@ priv fn resolve_default_config_path() -> str needs { std.sys.Env, std.sys.Fs } {
             return xdg_path
         }
     }
-    DEFAULT_CONFIG_PATH
+    if home.is_empty() { return DEFAULT_CONFIG_PATH }
+    if std.os.target() is .MacOs {
+        "$home/Library/Application Support/Hemogoblin/hemogoblin.toml"
+    } else {
+        "$home/.config/hemogoblin/hemogoblin.toml"
+    }
 }
 
-priv fn load_or_default_config(path: str) -> (GatewayConfig, Option<str>) needs { std.sys.Fs, std.sys.Stdio } {
-    if std.sys.Fs.exists(path) ?? false {
-        match try load_config(path) {
-            .Ok(cfg) => (cfg, .Some(path.clone()))
-            .Err(e) => {
-                std.sys.Stdio.eprintln("hemogoblin: warning: ${e.message}; using defaults")
-                (GatewayConfig.default(), .Some(path.clone()))
-            }
+/// Missing and unreadable are distinct. Never offer to save defaults over a broken file.
+pub fn load_or_default_config(path: str) -> Option<GatewayConfig> needs { std.sys.Fs, std.sys.Stdio } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("hemogoblin: cannot check '$path' ($kind)")
+            return .None
         }
-    } else {
-        (GatewayConfig.default(), .None)
+    }
+    if !exists { return .Some(GatewayConfig.default()) }
+    match try load_config(path) {
+        .Ok(cfg) => .Some(cfg)
+        .Err(e) => {
+            std.sys.Stdio.eprintln("hemogoblin: cannot load '$path': ${e.message}")
+            .None
+        }
     }
 }
 
@@ -169,7 +184,7 @@ priv fn cmd_import(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
         return 0u8
     }
 
-    let (cfg, _) = load_or_default_config(out_path)
+    let .Some(cfg) = load_or_default_config(out_path) else { return 1u8 }
     let sum = merge_imported_servers(mut cfg, incoming, overwrite)
     match try save_config(out_path, cfg) {
         .Ok(()) => {
@@ -193,38 +208,48 @@ priv fn env_truthy(name: str) -> bool needs { std.sys.Env } {
     }
 }
 
-priv fn apply_overrides(mut cfg: GatewayConfig, args: [str]) needs { std.sys.Env } {
+priv fn port_option(args: [str]) -> Option<u16> {
+    let .Some(value) = flag_value(args, "--port") else { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(value)
+    if parsed is .Some(port) && port > 0 && port <= 65535 { .Some(port.to_u16()) } else { .None }
+}
+
+priv fn launch_options(args: [str]) -> LaunchOptions needs { std.sys.Env } {
+    let opts = LaunchOptions {}
     if flag_value(args, "--host") is .Some(h) {
-        cfg.gateway.host = h
+        opts.host = .Some(h)
     }
-    if flag_value(args, "--port") is .Some(p_str) {
-        let parsed: Option<u64> = try std.num.parse_u64(p_str)
-        if parsed is .Some(p) && p > 0 && p <= 65535 {
-            cfg.gateway.port = p.to_u16()
-        }
-    }
+    opts.port = port_option(args)
     if has_flag(args, "--debug") || env_truthy("HEMOGOBLIN_DEBUG") {
-        cfg.gateway.debug = true
+        opts.debug = true
     }
     if flag_value(args, "--debug-log") is .Some(dl) && !dl.trim().is_empty() {
-        cfg.gateway.debug_log = .Some(dl)
-        cfg.gateway.debug = true
+        opts.debug_log = .Some(dl)
+        opts.debug = true
     } else if std.sys.Env.var("HEMOGOBLIN_DEBUG_LOG") is .Some(dl) && !dl.trim().is_empty() {
-        cfg.gateway.debug_log = .Some(dl)
+        opts.debug_log = .Some(dl)
     }
+    opts
 }
 
 priv fn cmd_auth(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
     let cfg_path = flag_value(args, "--config") ?? resolve_default_config_path()
-    let (cfg, path_opt) = load_or_default_config(cfg_path)
-    apply_overrides(mut cfg, args)
+    let .Some(cfg) = load_or_default_config(cfg_path) else { return 1u8 }
+    let path_opt = Option.Some(cfg_path.clone())
+    launch_options(args).apply(mut cfg.gateway)
     let action = if args.len() > 1 && !args[1].starts_with("-") {
         args[1].clone()
     } else {
         "status"
     }
     let store_path = default_oauth_store_path()
-    let records = load_oauth_store(store_path)
+    let records = match try read_oauth_store(store_path) {
+        .Ok(saved) => saved
+        .Err(err) => {
+            std.sys.Stdio.eprintln(err.message)
+            return 1u8
+        }
+    }
     let env_snap = snapshot_env()
     let now_s = now_unix_secs()
 
@@ -238,7 +263,7 @@ priv fn cmd_auth(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net
                 }
                 let info = compute_static_auth_info(s, env_snap, rec_opt, now_s)
                 let acc = s.account ?? "default"
-                out.push("${s.id} ($acc)  ${info.status.label()}  [${info.kind.label()}]  $url\n")
+                out.push("${s.id} ($acc)  ${info.status.label()}  [${info.kind.label()}]  ${display_server_origin(url)}\n")
             }
         }
         if out.is_empty() {
@@ -305,60 +330,30 @@ priv fn cmd_auth(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net
     let auth_gens = std.sync.Shared.new_mutex(move gens)
     defer std.sync.Shared.release_mutex(move auth_gens)
 
-    let flow_res = if is_loopback_http_endpoint(url) {
-        provide {
-            tls.awslc.Live,
-            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-        } {
-            try {
-                run_interactive_oauth_flow(
-                    target_id,
-                    srv.name,
-                    url,
-                    .None,
-                    oauth_client_id,
-                    pre_secret,
-                    oauth_scopes.view_of(),
-                    auth_gens,
-                    0u64,
-                    stop_flag,
-                    { auth_url =>
-                        std.sys.Stdio.eprintln("Opening browser for $target_id sign-in:\n  $auth_url")
-                    }
-                )?
+    let auto_open = !has_flag(args, "--no-browser")
+    let flow_res = run_oauth_flow_scoped(
+        target_id, srv.name, url, .None, oauth_client_id, pre_secret,
+        oauth_scopes.view_of(), auth_gens, 0u64, stop_flag,
+        { auth_url =>
+            if auto_open {
+                std.sys.Stdio.eprintln("Opening browser for $target_id. If it doesn't open, retry with --no-browser.")
+            } else {
+                std.sys.Stdio.eprintln("Open this private link on this computer in your preferred browser profile:\n  $auth_url")
             }
-        }
-    } else {
-        // Enforce HTTPS and reject DNS-resolved private/loopback/link-local IPs at dial time.
-        provide {
-            tls.awslc.Live,
-            http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }),
-        } {
-            try {
-                run_interactive_oauth_flow(
-                    target_id,
-                    srv.name,
-                    url,
-                    .None,
-                    oauth_client_id,
-                    pre_secret,
-                    oauth_scopes.view_of(),
-                    auth_gens,
-                    0u64,
-                    stop_flag,
-                    { auth_url =>
-                        std.sys.Stdio.eprintln("Opening browser for $target_id sign-in:\n  $auth_url")
-                    }
-                )?
-            }
-        }
-    }
+        },
+        auto_open
+    )
     match move flow_res {
         .Ok(rec) => {
             match try upsert_oauth_record(store_path, target_id, rec) {
                 .Ok(()) => {
                     std.sys.Stdio.eprintln("authenticated '$target_id' (saved to $store_path)")
-                    // Verify connection and print discovered tool count.
+                    if !srv.enabled || srv.lazy_start {
+                        std.sys.Stdio.eprintln("Connection check skipped for disabled or on-demand server '$target_id'.")
+                        return 0u8
+                    }
+                    let verified = false
+                    let denied = false
                     let eng_res = try GatewayEngine.new(move cfg, path_opt)
                     if move eng_res is .Ok(eng) {
                         eng.load_oauth_tokens()
@@ -371,9 +366,21 @@ priv fn cmd_auth(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net
                                 break
                             }
                         }
-                        std.sys.Stdio.eprintln("verified '$target_id': $tool_cnt tool(s) discovered")
+                        denied = snap.auth.get_view(target_id) is .Some(a) && a.permission_denied
+                        verified = snap.statuses.lookup(target_id) == .Some(.Connected)
+                        if verified {
+                            std.sys.Stdio.eprintln("verified '$target_id': $tool_cnt tool(s) discovered")
+                        }
                         eng.shutdown_stdio_all()
                         eng.release()
+                    }
+                    if denied {
+                        std.sys.Stdio.eprintln("Sign-in saved, but '$target_id' denied access. Check the account’s permissions (HTTP 403).")
+                        return 1u8
+                    }
+                    if !verified {
+                        std.sys.Stdio.eprintln("Sign-in saved, but '$target_id' did not connect. Check the server in Hemogoblin and retry.")
+                        return 1u8
                     }
                     0u8
                 }
@@ -390,12 +397,13 @@ priv fn cmd_auth(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net
     }
 }
 
-priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ProcessMetricsSys } {
+priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Stdio, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
     let cfg_path = flag_value(args, "--config") ?? resolve_default_config_path()
     let load_sp = DebugSpan.begin(has_flag(args, "--debug") || env_truthy("HEMOGOBLIN_DEBUG"))
-    let (cfg, path_opt) = load_or_default_config(cfg_path)
+    let .Some(cfg) = load_or_default_config(cfg_path) else { return 1u8 }
+    let path_opt = Option.Some(cfg_path.clone())
     let load_smp = load_sp.finish()
-    apply_overrides(mut cfg, args)
+    launch_options(args).apply(mut cfg.gateway)
     let init_sp = DebugSpan.begin(cfg.gateway.debug)
     let eng_res = try GatewayEngine.new(move cfg, path_opt)
     let .Ok(eng) = move eng_res else {
@@ -403,20 +411,50 @@ priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         return 1u8
     }
     defer eng.release()
-    eng.load_oauth_tokens()
+    let live = has_flag(args, "--connect")
     if eng.is_debug_enabled() {
         eng.record_debug("startup", "config.load", cfg_path, "ok", load_smp, "inspect")
         eng.record_debug("startup", "engine.init", "inspect", "ok", init_sp.finish(), "ok")
     }
+    if live {
+        eng.load_oauth_tokens()
+        eng.connect_all()
+    }
     let snap = eng.snapshot()
+    let failed = false
     let out = "Hemogoblin v$VERSION\n"
-    out.push("Endpoint: http://${snap.config.gateway.host}:${snap.bound_port}${snap.config.gateway.endpoint}\n")
+    out.push("Endpoint: ${snap.client_url()}\n")
     out.push("Gateway RSS: ${format_rss_kb(snap.gateway_rss_kb)}\n")
     out.push("Servers: ${snap.config.servers.len()}\n")
-    out.push("Active context: ${snap.routes.context.total_active_tokens} est. tokens (${snap.routes.context.total_saved_tokens} saved)\n")
+    if live {
+        let ctx = snap.routes.context
+        out.push("Tools: ${ctx.active_tools} active, ${ctx.suppressed_tools} filtered\n")
+        out.push("Active context: ${ctx.total_active_tokens} est. tokens (${ctx.total_saved_tokens} saved)\n")
+    } else {
+        out.push("Tools and context: not measured. Use inspect --connect to start enabled servers.\n")
+    }
     for s in snap.config.servers {
         let kind = match s.transport { .Stdio { .. } => "stdio", .Http { .. } => "http" }
-        out.push("  - ${s.id} ($kind, enabled=${s.enabled}, prefix=${s.effective_prefix()})\n")
+        out.push("  - ${s.id} ($kind, enabled=${s.enabled}, prefix=${s.effective_prefix()})")
+        if live {
+            let status = snap.statuses.lookup(s.id) ?? ServerStatus.Stopped
+            if !s.enabled {
+                out.push(" Disabled")
+            } else if s.lazy_start && status == .Stopped {
+                out.push(" Deferred")
+            } else {
+                out.push(" ${status.label()}")
+                if status is .Error { missing_command: true, .. } {
+                    out.push(" · $COMMAND_UNAVAILABLE")
+                }
+                if status != .Connected { failed = true }
+            }
+        }
+        out.push("\n")
+    }
+    if live {
+        eng.request_stop()
+        eng.shutdown_stdio_all()
     }
     let _ = try std.sys.Stdio.write_out(out)
     if eng.is_debug_enabled() {
@@ -424,17 +462,20 @@ priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         eng.flush_debug_sink()
         std.sys.Stdio.eprintln("[hemo:debug:profile] ${build_debug_profile_json(eng.debug_snapshot())}")
     }
-    0u8
+    if failed { 1u8 } else { 0u8 }
 }
 
 priv fn cmd_serve(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.tasks.Tasks, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
     let cfg_path = flag_value(args, "--config") ?? resolve_default_config_path()
     let load_sp = DebugSpan.begin(has_flag(args, "--debug") || env_truthy("HEMOGOBLIN_DEBUG"))
-    let (cfg, path_opt) = load_or_default_config(cfg_path)
+    let .Some(cfg) = load_or_default_config(cfg_path) else { return 1u8 }
+    let path_opt = Option.Some(cfg_path.clone())
     let load_smp = load_sp.finish()
-    apply_overrides(mut cfg, args)
+    let opts = launch_options(args)
+    let original = cfg.gateway.clone()
+    opts.apply(mut cfg.gateway)
     let ep_url = "http://${cfg.gateway.host}:${cfg.gateway.port}${cfg.gateway.endpoint}"
-    let hot_reload = cfg.gateway.hot_reload
+    let needs_worker = cfg.needs_worker()
     let dbg_on = cfg.gateway.debug
 
     let init_sp = DebugSpan.begin(dbg_on)
@@ -442,6 +483,10 @@ priv fn cmd_serve(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Ne
     let .Ok(eng) = move eng_res else {
         std.sys.Stdio.eprintln("hemogoblin serve: failed to initialize engine")
         return 1u8
+    }
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.launch = opts
+        st.saved_settings = .Some(original)
     }
     defer eng.release()
     eng.load_oauth_tokens()
@@ -457,7 +502,7 @@ priv fn cmd_serve(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Ne
     }
 
     let watch_thread: Option<std.sys.Thread<()>> = match path_opt {
-        .Some(p) if hot_reload => {
+        .Some(p) if needs_worker => {
             let we = eng.share()
             let wp = p.clone()
             let env_snap = snapshot_env()
@@ -478,7 +523,7 @@ priv fn cmd_serve(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Ne
         _ => .None
     }
 
-    std.sys.Stdio.eprintln("hemogoblin v$VERSION listening on $ep_url (RSS: ${format_rss_kb(read_process_rss_kb(.None))})")
+    std.sys.Stdio.eprintln("hemogoblin v$VERSION starting on $ep_url (RSS: ${format_rss_kb(read_process_rss_kb(.None))})")
     let rc: u8 = try {
         serve_gateway_http(eng, .None)?
         0u8
@@ -516,12 +561,16 @@ priv fn cmd_serve(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Ne
     rc
 }
 
-priv fn cmd_stdio(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Stdio, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+priv fn cmd_stdio(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Stdio, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
     let cfg_path = flag_value(args, "--config") ?? resolve_default_config_path()
     let load_sp = DebugSpan.begin(has_flag(args, "--debug") || env_truthy("HEMOGOBLIN_DEBUG"))
-    let (cfg, path_opt) = load_or_default_config(cfg_path)
+    let .Some(cfg) = load_or_default_config(cfg_path) else { return 1u8 }
+    let path_opt = Option.Some(cfg_path.clone())
     let load_smp = load_sp.finish()
-    apply_overrides(mut cfg, args)
+    let opts = launch_options(args)
+    let original = cfg.gateway.clone()
+    opts.apply(mut cfg.gateway)
+    let watch = cfg.needs_worker() && (std.sys.Fs.exists(cfg_path) ?? false)
     let dbg_on = cfg.gateway.debug
     let init_sp = DebugSpan.begin(dbg_on)
     let eng_res = try GatewayEngine.new(move cfg, path_opt)
@@ -530,6 +579,10 @@ priv fn cmd_stdio(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Ne
         return 1u8
     }
     defer eng.release()
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.launch = opts
+        st.saved_settings = .Some(original)
+    }
     eng.load_oauth_tokens()
     if dbg_on {
         eng.record_debug("startup", "config.load", cfg_path, "ok", load_smp, "stdio")
@@ -539,7 +592,7 @@ priv fn cmd_stdio(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Ne
     if dbg_on {
         eng.flush_debug_sink()
     }
-    let rc = serve_gateway_stdio(eng)
+    let rc = if watch { serve_watched_stdio(eng, cfg_path) } else { serve_gateway_stdio(eng) }
     eng.request_stop()
     eng.shutdown_stdio_all()
     if dbg_on {
@@ -548,12 +601,17 @@ priv fn cmd_stdio(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Ne
     rc
 }
 
-priv fn cmd_ui(args: [str]) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.tasks.Tasks, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+priv fn cmd_ui(args: [str]) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
     let cfg_path = flag_value(args, "--config") ?? resolve_default_config_path()
     let load_sp = DebugSpan.begin(has_flag(args, "--debug") || env_truthy("HEMOGOBLIN_DEBUG"))
-    let (cfg, path_opt) = load_or_default_config(cfg_path)
+    let loaded = load_or_default_config(cfg_path)
+    let blocked = loaded.is_none()
+    let cfg = loaded ?? GatewayConfig.default()
+    let path_opt = Option.Some(cfg_path.clone())
     let load_smp = load_sp.finish()
-    apply_overrides(mut cfg, args)
+    let opts = launch_options(args)
+    let original = cfg.gateway.clone()
+    opts.apply(mut cfg.gateway)
     let dbg_on = cfg.gateway.debug
     let init_sp = DebugSpan.begin(dbg_on)
     let eng_res = try GatewayEngine.new(move cfg, path_opt.clone())
@@ -561,17 +619,20 @@ priv fn cmd_ui(args: [str]) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs
         std.sys.Stdio.eprintln("hemogoblin ui: failed to initialize engine")
         return 1u8
     }
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.launch = opts
+        st.saved_settings = .Some(original)
+    }
     defer eng.release()
+    if blocked {
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.last_reload_error = .Some("Check $cfg_path and reload before saving changes.")
+        }
+    }
     eng.load_oauth_tokens()
     if dbg_on {
-        eng.record_debug("startup", "config.load", cfg_path, "ok", load_smp, "ui")
+        eng.record_debug("startup", "config.load", cfg_path, if blocked { "error" } else { "ok" }, load_smp, "ui")
         eng.record_debug("startup", "engine.init", "ui", "ok", init_sp.finish(), "ok")
-    }
-    let start_sp = DebugSpan.begin(dbg_on)
-    eng.connect_all()
-    if dbg_on {
-        eng.record_debug("startup", "gateway.start", "ui", "ok", start_sp.finish(), "mode=ui")
-        eng.flush_debug_sink()
     }
     let rc = run_desktop_ui(eng, path_opt)
     eng.request_stop()
@@ -605,6 +666,14 @@ pub fn main() -> u8 {
         if has_flag(args.view_of(), "--version") || has_flag(args.view_of(), "-v") {
             let _ = try std.sys.Stdio.write_out("hemogoblin $VERSION\n")
             return 0u8
+        }
+        if has_flag(args.view_of(), "--host") && parse_bind_ipv4(flag_value(args.view_of(), "--host") ?? "").is_none() {
+            std.sys.Stdio.eprintln("hemogoblin: --host needs localhost or an IPv4 address")
+            return 2u8
+        }
+        if has_flag(args.view_of(), "--port") && port_option(args.view_of()).is_none() {
+            std.sys.Stdio.eprintln("hemogoblin: --port needs a number between 1 and 65535")
+            return 2u8
         }
         let sub = if args.len() > 0 && !args[0].starts_with("-") {
             args[0].clone()

@@ -181,3 +181,13 @@ test "starter_toml parses as valid default config" {
     assert cfg.gateway.endpoint == "/mcp"
     assert cfg.servers.is_empty()
 }
+
+test "Listener configuration rejects unsupported addresses and unrouteable paths" {
+    assert (try parse_toml("[gateway]\nhost = \"unknown.invalid\"")).is_err()
+    assert (try parse_toml("[gateway]\nhost = \"127.0.0.1 \"")).is_err()
+    assert (try parse_toml("[gateway]\nendpoint = \"/tools#preview\"")).is_err()
+    assert (try parse_toml("[gateway]\nendpoint = \"/tools?query=1\"")).is_err()
+    assert (try parse_toml("[gateway]\nendpoint = \"/tools list\"")).is_err()
+    let valid = parse_toml("[gateway]\nhost = \"localhost\"\nendpoint = \"/team/tools\"")?
+    assert valid.gateway.endpoint == "/team/tools"
+}

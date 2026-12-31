@@ -2,7 +2,7 @@ PATH := $(HOME)/.blood/bin:$(PATH)
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
-.PHONY: help check lint test build dev app run serve inspect debug debug-serve debug-profile debug-events bench profile clean
+.PHONY: help check lint test build dev app run serve inspect debug debug-serve debug-profile debug-events bench profile smoke smoke-accessibility smoke-opencode test-login dmg candidate submission-archive release-archive verify-dmg distribution-check clean
 
 help:
 	@echo "Hemogoblin targets (primary: Apple Silicon macOS arm64):"
@@ -14,13 +14,22 @@ help:
 	@echo "  make app            Build release binary + target/Hemogoblin.app (macOS)"
 	@echo "  make run            Build and launch desktop UI + HTTP gateway"
 	@echo "  make serve          Build and run headless Streamable HTTP gateway"
-	@echo "  make inspect        Build and inspect routes, tokens, and RSS"
+	@echo "  make inspect        Show configured servers and RSS offline"
 	@echo "  make debug          Build and launch desktop UI with --debug + NDJSON trace"
 	@echo "  make debug-serve    Build and run headless gateway with --debug + NDJSON trace"
 	@echo "  make debug-profile  Pretty-print GET /api/debug/profile"
 	@echo "  make debug-events   Pretty-print GET /api/debug/events"
 	@echo "  make bench          Run Blood hot-path microbenchmarks"
 	@echo "  make profile        Run Blood allocation/line profiler on --help"
+	@echo "  make smoke-opencode       Verify clipboard setup in OpenCode v2 on macOS"
+	@echo "  make smoke-accessibility  Check the menu bar, dialogs and background gateway on macOS"
+	@echo "  make smoke          Test local stdio, HTTP, and OAuth account flows"
+	@echo "  make dmg            Build and test target/local/Hemogoblin.dmg"
+	@echo "  make verify-dmg     Verify a signed, stapled disk image and write its checksum"
+	@echo "  make candidate      Package the existing app as a local disk image"
+	@echo "  make submission-archive  Check and package a Developer ID app without uploading"
+	@echo "  make release-archive     Package and check the stapled app for distribution"
+	@echo "  make distribution-check  Check the existing macOS bundle for public distribution"
 	@echo "  make clean          Remove target/ build artifacts"
 
 check:
@@ -82,6 +91,42 @@ bench:
 
 profile:
 	blood profile hemogoblin.main --alloc --lines -- --help
+
+smoke: build
+	python3 scripts/smoke.py target/hemogoblin
+	python3 scripts/smoke_oauth.py target/hemogoblin
+	python3 scripts/smoke_reconnect.py target/hemogoblin
+
+test-login:
+	mkdir -p target
+	clang -fobjc-arc -std=c23 scripts/test_macos_login.m -framework AppKit -framework ServiceManagement -o target/test-login
+	./target/test-login
+
+smoke-opencode: test-login
+	python3 -B scripts/smoke_accessibility.py --opencode
+
+smoke-accessibility: test-login
+	python3 -B scripts/smoke_accessibility.py
+
+dmg: app
+	$(MAKE) candidate
+
+# These commands consume the existing app. A build would replace a signed bundle.
+candidate:
+	uv run --script scripts/archive-macos.py local
+
+submission-archive:
+	uv run --script scripts/archive-macos.py submission
+
+release-archive:
+	uv run --script scripts/archive-macos.py distribution
+
+verify-dmg:
+	uv run --script scripts/archive-macos.py verify
+
+distribution-check:
+	codesign --verify --strict --deep target/Hemogoblin.app
+	syspolicy_check distribution target/Hemogoblin.app
 
 clean:
 	rm -rf target

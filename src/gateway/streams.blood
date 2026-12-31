@@ -1,0 +1,183 @@
+namespace hemogoblin
+
+// Keep discovery below a five-second client timeout, including a reactor tick.
+// Never delay a tool call. Only small catalog queries are retained.
+priv const DISCOVERY_WAIT_MS: u64 = 4000
+priv const MAX_DISCOVERY_QUERY: u64 = 16384
+
+// The buffered adapter ends every response, including the GET stream used
+// for catalog changes. Keep only live listeners and cold-start reads here.
+pub enum GatewayStream {
+    Listen { sid: u64 }
+    Discovery { request: mcp.http.Request, deadline: u64 }
+    Flushing
+}
+
+priv fn discovery_request(req: http.Request, response: http.Response) -> Option<mcp.http.Request> {
+    if response.status != 200 || req.body_bytes().len() > MAX_DISCOVERY_QUERY { return .None }
+    let .Some(accept) = req.header("accept") else { return .None }
+    if !std.text.ascii_lower_str(accept).contains("text/event-stream") { return .None }
+    let text = std.text.from_utf8_slice(req.body_bytes()) ?? return .None
+    let doc = std.json.Doc.parse(text) ?? return .None
+    let method = doc.root().get("method") ?? return .None
+    let name = method.as_str() ?? ""
+    if name != "tools/list" && name != "resources/list" && name != "prompts/list" { return .None }
+    let result = std.text.from_utf8_slice(response.body.as_bytes()) ?? return .None
+    let reply = std.json.Doc.parse(result) ?? return .None
+    if reply.root().get("result").is_none() { return .None }
+    try mcp.http.from_http_request(req, MAX_DISCOVERY_QUERY)
+}
+
+pub layer GatewayStreams(
+    state: std.sync.Shared<std.sync.Mutex<GatewayState>>,
+    bridge: std.sync.Shared<std.sync.Mutex<HttpBridgeState>>,
+): http.StreamApp needs { http.App, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn check_head(req: http.Request) -> http.HeadVerdict { http.HeadVerdict.for_head(req.head) }
+    fn on_upgrade_detach(move detached: http.DetachedConn) { detached.close() }
+    fn on_stream_close(id: http.ConnId, reason: http.StreamCloseReason) {
+        std.sync.Shared.with_mutex(bridge) { mut br =>
+            if br.streams.remove(id) is .Some(.Listen { sid }) {
+                let _ = br.mcp_server.disconnect(sid)
+            }
+        }
+    }
+    fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        if req.route_id == 2u32 && req.method() is .Get {
+            let response: Option<http.Response> = std.sync.Shared.with_mutex(bridge) { mut br =>
+                let outcome = br.mcp_server.handle_http(req) ?? return .Some(http.Response.status(500u16))
+                if !outcome.closed_streams.is_empty() { br.notify_streams = true }
+                if outcome.response.body is .Sse { stream_id, .. } {
+                    br.streams.insert(id, .Listen { sid: stream_id })
+                    return .None
+                }
+                .Some(br.mcp_server.finish_http_response(move outcome.response))
+            }
+            if move response is .Some(resp) {
+                http.write_response(mut tx, move resp, date, close, .Full)
+                return .Respond
+            }
+            return .StartSse { config: http.SseConfig { heartbeat_ms: 15000 } }
+        }
+        // Observe startup before reading the catalog so a transition during
+        // handle() cannot let an old, empty result slip through.
+        let starting = req.route_id == 1u32 && req.method() is .Post
+            && std.sync.Shared.with_mutex(state) { mut st => st.connecting }
+        let response = http.App.handle(mut req)
+        // Only a successful, read-only list may wait for initial discovery.
+        // Handshakes, calls, validation errors and health checks never wait.
+        if starting && discovery_request(req, response) is .Some(request) {
+            let deadline = std.sys.Clock.now() / 1000000 + DISCOVERY_WAIT_MS
+            std.sync.Shared.with_mutex(bridge) { mut br =>
+                br.streams.insert(id, .Discovery { request: move request, deadline })
+            }
+            return .StartSse { config: http.SseConfig { max_queue_bytes: 16777216 } }
+        }
+        let mode: http.BodyMode = if req.method() is .Head { .HeadOnly } else { .Full }
+        http.write_response(mut tx, move response, date, close, mode)
+        .Respond
+    }
+}
+
+priv fn HttpBridgeState.next_frames(mut br: HttpBridgeState, id: http.ConnId, now: u64) -> (Vec<u8>, bool) {
+    let .Some(stream) = br.streams.get_view(id) else { return ([], true) }
+    match stream {
+        .Listen { sid } => {
+            let frames = br.mcp_server.take_stream_frames(sid)
+            (move frames.bytes, frames.finished)
+        }
+        .Discovery { request, .. } => {
+            let outcome = br.mcp_server.handle(request, now * 1000000) ?? return ([], true)
+            let .Json { bytes } = move outcome.response.body else { return ([], true) }
+            (mcp.http.format_sse_message(bytes.view_of()) ?? [], true)
+        }
+        .Flushing => ([], true)
+    }
+}
+
+priv fn pump_gateway_streams(
+    eng: GatewayEngine,
+    bridge: std.sync.Shared<std.sync.Mutex<HttpBridgeState>>,
+    mut reactor: http.Reactor,
+    transport: http.SocketTransport,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let debug = eng.is_debug_enabled()
+    let starting = eng.sync_http_catalog(bridge, debug)
+    let waits: Vec<u64> = []
+    std.sync.Shared.with_mutex(bridge) { mut br =>
+        let ids: Vec<http.ConnId> = []
+        for (id, stream) in br.streams.entries() {
+            if !br.notify_streams && stream is .Listen { .. } { continue }
+            if starting && stream is .Discovery { deadline, .. } && now < deadline { continue }
+            if debug && stream is .Discovery { deadline, .. } {
+                waits.push(now.saturating_sub(deadline.saturating_sub(DISCOVERY_WAIT_MS)))
+            }
+            ids.push(id)
+        }
+        br.notify_streams = false
+        for id in ids {
+            let (bytes, finished) = br.next_frames(id, now)
+            if !bytes.is_empty() {
+                let _ = reactor.push_sse_raw_sockets(transport, id, bytes.view_of(), now)
+            }
+            if finished {
+                if reactor.stream_queued(id) is .Some(0u64) {
+                    let _ = reactor.close_stream_sockets(transport, id)
+                } else {
+                    br.streams.insert(id, .Flushing)
+                }
+            }
+        }
+    }
+    // A span across reactor turns would charge other clients' allocations
+    // to the waiting request. Measure just the time spent waiting.
+    for ms in waits {
+        let reason = if starting { "deadline" } else { "ready" }
+        eng.record_debug("http", "http.discovery_wait", "catalog", "ok", DebugSample { dur_us: ms * 1000 }, reason)
+    }
+}
+
+pub fn serve_gateway_streams(
+    eng: GatewayEngine,
+    bridge: std.sync.Shared<std.sync.Mutex<HttpBridgeState>>,
+    listener: std.os.Fd,
+    opts: http.ServeOptions,
+) needs { http.StreamApp, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, ProcessMetricsSys } fails { std.sys.IoError, http.RouteConflict } {
+    let router = http.compile_stream_app()?
+    std.sys.Net.set_nonblocking(listener, true)?
+    let raw = listener.borrow().raw_fd()
+    let reactor = http.Reactor.open(opts.config, raw, opts.max_conns)?
+    let transport = http.SocketTransport { listener: raw }
+    defer reactor.close_sockets(transport)
+    let dates = http.DateCache.new()
+    let last_sample = std.sys.Clock.now() / 1000000
+    while !reactor.is_drained() {
+        // Incoming sockets wake the poller directly. Only open streams need
+        // to check for catalog changes while no client is sending requests.
+        let cap = if reactor.stream_count() > 0 { 100u64 } else { opts.tick_ms ?? 1000u64 }
+        let clock = std.sys.Clock.now() / 1000000
+        let sample_in = 1000u64.saturating_sub(clock.saturating_sub(last_sample))
+        reactor.wait_capped(clock, std.num.min(cap, std.num.max(1u64, sample_in)))?
+        let now = dates.now()
+        reactor.dispatch_stream_service_sockets(transport, router, now)?
+        if reactor.is_draining() { continue }
+        if eng.should_stop() {
+            reactor.begin_drain_sockets(transport, now.ms, opts.drain_ms)
+            continue
+        }
+        if reactor.stream_count() > 0 {
+            pump_gateway_streams(eng, bridge, mut reactor, transport, now.ms)
+        }
+        if now.ms.saturating_sub(last_sample) >= 1000 {
+            if reactor.stream_count() > 0 {
+                std.sync.Shared.with_mutex(bridge) { mut br =>
+                    let closed = br.mcp_server.evict_expired(now.ms * 1000000)
+                    if !closed.is_empty() { br.notify_streams = true }
+                }
+            }
+            eng.refresh_rss()
+            last_sample = now.ms
+        }
+    }
+}

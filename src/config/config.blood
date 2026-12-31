@@ -1,9 +1,20 @@
 namespace hemogoblin
 
+/// Field associated with a configuration error, when it can be corrected in the setup form.
+@derive(Copy, Eq, Show)
+pub enum ConfigField {
+    ServerId
+    Target
+    Arguments
+    AccountLabel
+    Prefix
+}
+
 /// Error returned when parsing, validating, loading, or saving Hemogoblin configuration.
 @derive(Eq, Show)
 pub struct ConfigError {
     pub message: str
+    pub field: Option<ConfigField> = .None
 }
 
 /// Visual theme preference for the native Hex-inspired desktop UI.
@@ -223,16 +234,29 @@ priv fn cfg_err(message: str) -> ConfigError {
     ConfigError { message: message.clone() }
 }
 
+pub fn parse_bind_ipv4(host: str) -> Option<u32> {
+    if host == "localhost" { return .Some(http.LOOPBACK) }
+    if host.trim() != host { return .None }
+    match try std.sys.Ipv4Addr.parse(host) {
+        .Ok(ip) => .Some(ip.bits())
+        .Err(_) => .None
+    }
+}
+
 /// Validates a `GatewayConfig`, failing with `ConfigError` on invalid values.
 pub fn validate_config(cfg: GatewayConfig) fails { ConfigError } {
-    if cfg.gateway.host.trim().is_empty() {
-        fail cfg_err("gateway.host must not be empty")
+    if parse_bind_ipv4(cfg.gateway.host).is_none() {
+        fail cfg_err("gateway.host must be localhost or an IPv4 address")
     }
     if cfg.gateway.port == 0u16 {
         fail cfg_err("gateway.port must be between 1 and 65535")
     }
     if cfg.gateway.endpoint.is_empty() || !cfg.gateway.endpoint.starts_with("/") {
         fail cfg_err("gateway.endpoint must start with '/'")
+    }
+    let path = cfg.gateway.endpoint
+    if path.contains("?") || path.contains("#") || path.contains(" ") || path.contains("\n") || path.contains("\r") || path.contains("\t") {
+        fail cfg_err("gateway.endpoint must be a URL path without whitespace, a query or a fragment")
     }
     if cfg.gateway.max_message_bytes == 0u64 {
         fail cfg_err("gateway.max_message_bytes must be greater than 0")
@@ -383,11 +407,24 @@ pub fn make_account_server_id(base_id: str, account_label: str, existing_ids: [s
 
 /// Normalizes an HTTP endpoint URL so multi-account servers sharing an endpoint group together.
 pub fn normalize_endpoint_key(url: str) -> str {
-    let trimmed = std.text.ascii_lower_str(url.trim())
+    // Path and query values can identify different tenants and are case-sensitive.
+    let parsed = std.url.parse(url.trim()) ?? return url.trim()
+    if parsed.query.is_some() || parsed.fragment.is_some() { return parsed.text.clone() }
+    let trimmed = parsed.text.clone()
     while trimmed.ends_with("/") {
         trimmed = trimmed[0..trimmed.len() - 1].clone()
     }
     trimmed
+}
+
+/// Show the origin only. Connector URLs may include private paths or query parameters.
+pub fn display_server_origin(url: str) -> str {
+    let parsed = std.url.parse(url.trim()) ?? return "Unavailable"
+    if parsed.host.is_empty() || (parsed.scheme != "https" && parsed.scheme != "http") {
+        return "Unavailable"
+    }
+    let port = match parsed.port { .Some(p) => ":$p", .None => "" }
+    "${parsed.scheme}://${parsed.host}$port"
 }
 
 /// Returns true if header name represents a secret whose value must be masked in UI/logs.
@@ -1151,13 +1188,11 @@ pub fn save_config(path: str, cfg: GatewayConfig) needs { std.sys.Fs } fails { C
     } else {
         encode_toml(cfg)
     }
-    let tmp = "$path.tmp"
     try {
         if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
             std.sys.Fs.make_dir_all(parent)?
         }
-        std.sys.write_text(tmp, encoded)?
-        std.sys.Fs.rename(tmp, path)?
+        std.sys.Fs.write_atomic(path, encoded)?
     } catch {
         e => fail cfg_err("failed to write config '$path': ${e.kind}")
     }
@@ -1165,7 +1200,7 @@ pub fn save_config(path: str, cfg: GatewayConfig) needs { std.sys.Fs } fails { C
 
 /// Returns a commented starter `hemogoblin.toml` configuration.
 pub fn starter_toml() -> str {
-    r#"# Hemogoblin — Hungry for context. Not RAM.
+    r#"# Hemogoblin — One gateway for all your AI tools.
 # Edit this file while Hemogoblin is running; changes hot-reload automatically.
 
 [gateway]
