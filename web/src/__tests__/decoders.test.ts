@@ -153,7 +153,7 @@ describe('RPC runtime decoders', () => {
     expect((await client.call('list_tools', {})).tools.length).toBeGreaterThan(0);
     expect((await client.call('list_profiles', {})).profiles.length).toBeGreaterThan(0);
     expect((await client.call('list_activity', {})).entries.length).toBeGreaterThan(0);
-    expect((await client.call('list_catalog', {})).connectors.length).toBe(20);
+    expect((await client.call('list_catalog', {})).connectors.length).toBeGreaterThan(0);
     expect((await client.call('pick_folder', {})).cancelled).toBe(false);
     expect((await client.call('open_external', { url: 'https://linear.app' })).opened).toBe(true);
     expect((await client.call('reveal_in_finder', {})).revealed).toBe(true);

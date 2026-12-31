@@ -741,8 +741,15 @@ export interface CatalogConnector {
   readonly default_args: readonly string[];
   readonly auth_hint: AuthHint;
   readonly auth_env_hint: string | null;
+  readonly setup_hint: string | null;
+  readonly credential_label: string | null;
+  readonly credential_required: boolean;
+  readonly auth_header: string | null;
+  readonly endpoints: readonly { readonly label: string; readonly url: string }[];
   readonly needs_folder_picker: boolean;
+  readonly file_arg_placeholder: string | null;
   readonly folder_arg_placeholder: string | null;
+  readonly folder_env: string | null;
   readonly docs_url: string;
   readonly already_configured: boolean;
 }
@@ -1055,6 +1062,7 @@ export interface RpcMethodMap {
     readonly params: {
       readonly title?: string | null;
       readonly default_path?: string | null;
+      readonly choose_file?: boolean;
     };
     readonly result: PickFolderResult;
   };

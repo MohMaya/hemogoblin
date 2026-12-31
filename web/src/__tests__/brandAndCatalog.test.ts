@@ -78,7 +78,7 @@ describe('brand icons and catalog grouping', () => {
     const src = readSrc('components/AddConnectionModal.tsx');
     expect(src).toContain('availableConnectors');
     expect(src).toContain('connectedConnectors');
-    expect(src).toContain('Already connected');
+    expect(src).toContain('Already configured');
     const availIdx = src.indexOf('availableConnectors.map');
     const connIdx = src.indexOf('connectedConnectors.map');
     expect(availIdx).toBeGreaterThan(-1);

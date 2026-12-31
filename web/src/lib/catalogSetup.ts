@@ -1,0 +1,101 @@
+import { deriveAccountToolPrefix, formatAuthHint } from './format';
+import type { CatalogConnector, RpcMethodMap } from '../types/protocol';
+
+export function searchCatalog(connectors: readonly CatalogConnector[], search: string) {
+  const query = search.trim().toLowerCase();
+  if (!query) return connectors;
+  // Enter should open GitHub even when it is configured and DeepWiki mentions GitHub.
+  const exact = connectors.find((c) => c.slug === query || c.name.toLowerCase() === query);
+  if (exact) return [exact];
+  return connectors.filter((c) =>
+    [c.slug, c.name, c.description, c.category].some((field) => field.toLowerCase().includes(query)),
+  );
+}
+
+export function catalogCredentialLabel(connector: CatalogConnector): string {
+  return connector.credential_label ?? connector.auth_env_hint ?? 'API key';
+}
+
+export function catalogAuthSummary(connector: CatalogConnector): string {
+  const local = connector.transport_kind === 'stdio';
+  if (connector.auth_hint === 'api_key') {
+    const label = catalogCredentialLabel(connector);
+    const optional = connector.credential_required ? '' : ' (optional)';
+    return `${local ? 'Local · ' : ''}${label}${optional}`;
+  }
+  return local ? 'Local' : formatAuthHint(connector.auth_hint);
+}
+
+export function buildCatalogSetup(
+  connector: CatalogConnector,
+  path: string,
+  credentialInput: string,
+  accountInput: string,
+  selectedUrl = '',
+): RpcMethodMap['add_server']['params'] | null {
+  const credential = connector.auth_hint === 'api_key' ? credentialInput.trim() : '';
+  if (connector.credential_required && !credential) return null;
+
+  const account = accountInput.trim();
+  const params = {
+    name: connector.name,
+    account: account || null,
+    prefix: account ? deriveAccountToolPrefix(connector.name, account, connector.slug) : null,
+    start_oauth: connector.auth_hint === 'oauth',
+  };
+
+  if (connector.transport_kind === 'http') {
+    const endpoints = connector.endpoints ?? [];
+    const url = endpoints.length > 0
+      ? selectedUrl
+        ? endpoints.find((endpoint) => endpoint.url === selectedUrl)?.url
+        : endpoints[0]?.url
+      : connector.default_url ?? connector.verified_url;
+    const header = connector.auth_header;
+    if (!url || (credential && !header)) return null;
+    return {
+      ...params,
+      transport: {
+        kind: 'http',
+        url,
+        headers: credential && header
+          ? [{ key: header, value: header.toLowerCase() === 'authorization' ? `Bearer ${credential}` : credential }]
+          : undefined,
+      },
+    };
+  }
+
+  const command = connector.default_command;
+  const envKey = connector.auth_env_hint;
+  const placeholder = connector.folder_arg_placeholder;
+  const filePlaceholder = connector.file_arg_placeholder;
+  const folderEnv = connector.folder_env;
+  if (!command || (credential && !envKey)) return null;
+  if ((connector.needs_folder_picker || filePlaceholder) && !path.startsWith('/')) return null;
+
+  const env = [];
+  if (credential && envKey) env.push({ key: envKey, value: credential });
+  let args = connector.default_args;
+  if (filePlaceholder) {
+    if (!args.includes(filePlaceholder)) return null;
+    args = args.map((arg) => arg === filePlaceholder ? path : arg);
+  } else if (connector.needs_folder_picker) {
+    if (folderEnv) {
+      env.push({ key: folderEnv, value: `${path.replace(/\/+$/, '')}/memory.jsonl` });
+    } else {
+      if (!placeholder || !args.includes(placeholder)) return null;
+      args = args.map((arg) => arg === placeholder ? path : arg);
+    }
+  }
+
+  return {
+    ...params,
+    transport: {
+      kind: 'stdio',
+      command,
+      args,
+      cwd: null,
+      env: env.length > 0 ? env : undefined,
+    },
+  };
+}

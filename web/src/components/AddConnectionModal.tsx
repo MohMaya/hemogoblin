@@ -11,12 +11,12 @@ import {
   Terminal,
 } from 'lucide-react';
 import { LayoutGroup, motion } from 'motion/react';
-import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { buildCatalogSetup, catalogAuthSummary, catalogCredentialLabel, searchCatalog } from '../lib/catalogSetup';
 import {
   CATALOG_FILTER_GROUPS,
   catalogCategoryToGroup,
   deriveAccountToolPrefix,
-  formatAuthHint,
   formatLatencyUs,
   pluralize,
   shortenHomePath,
@@ -50,7 +50,6 @@ export function AddConnectionModal() {
     rpc,
     catalog,
     clients,
-    connectionGroups,
     addModalOpen,
     addModalTab,
     closeAddModal,
@@ -64,7 +63,7 @@ export function AddConnectionModal() {
   const catSearchRef = useRef<HTMLInputElement | null>(null);
   const customInputRef = useRef<HTMLInputElement | null>(null);
   const catalogAccountRef = useRef<HTMLInputElement | null>(null);
-  const catalogFolderRef = useRef<HTMLInputElement | null>(null);
+  const catalogPathRef = useRef<HTMLInputElement | null>(null);
   const catalogApiKeyRef = useRef<HTMLInputElement | null>(null);
   const catalogItemRefs = useRef<Map<string, HTMLElement>>(new Map());
   const catalogNavSourceRef = useRef<'keyboard' | 'pointer'>('keyboard');
@@ -77,9 +76,16 @@ export function AddConnectionModal() {
   const [activeCatalogIndex, setActiveCatalogIndex] = useState(0);
   const [selectedCatalog, setSelectedCatalog] = useState<CatalogConnector | null>(null);
   const [catalogAccountLabel, setCatalogAccountLabel] = useState('');
-  const [catalogFolder, setCatalogFolder] = useState('');
+  const [catalogPath, setCatalogPath] = useState('');
+  const [catalogEndpoint, setCatalogEndpoint] = useState('');
   const [catalogApiKey, setCatalogApiKey] = useState('');
-  const [catalogBusy, setCatalogBusy] = useState<string | null>(null);
+  const [catalogBusy, setCatalogBusy] = useState(false);
+  const catalogRequestRef = useRef(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const catalogChoosesFile = Boolean(selectedCatalog?.file_arg_placeholder);
+  const catalogSetup = selectedCatalog
+    ? buildCatalogSetup(selectedCatalog, catalogPath, catalogApiKey, catalogAccountLabel, catalogEndpoint)
+    : null;
 
   // Import tab state
   const [importingSlug, setImportingSlug] = useState<string | null>(null);
@@ -114,8 +120,10 @@ export function AddConnectionModal() {
       setActiveImportIndex(0);
       setSelectedCatalog(null);
       setCatalogAccountLabel('');
-      setCatalogFolder('');
+      setCatalogPath('');
+      setCatalogEndpoint('');
       setCatalogApiKey('');
+      setCatalogError(null);
       setCustomError(null);
       setTestResult(null);
     }
@@ -131,8 +139,8 @@ export function AddConnectionModal() {
       const raf = requestAnimationFrame(() => {
         if (selectedCatalog.already_configured) {
           catalogAccountRef.current?.focus();
-        } else if (selectedCatalog.needs_folder_picker) {
-          catalogFolderRef.current?.focus();
+        } else if (catalogChoosesFile || selectedCatalog.needs_folder_picker) {
+          catalogPathRef.current?.focus();
         } else if (selectedCatalog.auth_hint === 'api_key') {
           catalogApiKeyRef.current?.focus();
         } else {
@@ -146,7 +154,7 @@ export function AddConnectionModal() {
       return () => cancelAnimationFrame(raf);
     }
     return undefined;
-  }, [addModalOpen, tab, selectedCatalog]);
+  }, [addModalOpen, tab, selectedCatalog, catalogChoosesFile]);
 
   useEffect(() => {
     setActiveCatalogIndex(0);
@@ -204,16 +212,8 @@ export function AddConnectionModal() {
   }, [addModalOpen, tab, transportKind, urlValue, nameEdited, serverId, toolPrefix, rpc]);
 
   const filteredCatalog = useMemo(() => {
-    const q = catSearch.trim().toLowerCase();
-    return catalog.filter((c) => {
-      if (catGroup !== 'all' && catalogCategoryToGroup(c.category) !== catGroup) return false;
-      if (!q) return true;
-      return (
-        c.name.toLowerCase().includes(q) ||
-        c.description.toLowerCase().includes(q) ||
-        c.category.toLowerCase().includes(q)
-      );
-    });
+    const group = catalog.filter((c) => catGroup === 'all' || catalogCategoryToGroup(c.category) === catGroup);
+    return searchCatalog(group, catSearch);
   }, [catalog, catSearch, catGroup]);
 
   const availableConnectors = useMemo(
@@ -243,13 +243,6 @@ export function AddConnectionModal() {
     if (!item) return;
     catalogItemRefs.current.get(item.slug)?.scrollIntoView({ block: 'nearest' });
   }, [addModalOpen, tab, selectedCatalog, safeCatalogIndex, allCatalogItems]);
-
-  const accountCountFor = (connector: CatalogConnector): number => {
-    const matched = connectionGroups.find(
-      (g) => g.icon_slug === connector.icon_slug || g.group_key === connector.slug,
-    );
-    return matched ? matched.accounts.length : connector.already_configured ? 1 : 0;
-  };
 
   const clientsWithImportable = useMemo(
     () => clients.filter((c) => c.found || c.importable_servers.length > 0),
@@ -324,86 +317,60 @@ export function AddConnectionModal() {
     };
   };
 
-  const handlePickFolderFor = async (target: 'catalog' | 'custom') => {
+  const handlePickPathFor = async (target: 'catalog' | 'custom') => {
+    const chooseFile = target === 'catalog' && catalogChoosesFile;
+    const title = target === 'custom' ? 'Choose working directory'
+      : chooseFile ? 'Choose database file' : 'Choose allowed folder';
     try {
-      const res = await rpc.call('pick_folder', {
-        title: target === 'catalog' ? 'Choose allowed folder' : 'Choose working directory',
-      });
+      const res = await rpc.call('pick_folder', chooseFile ? { title, choose_file: true } : { title });
       if (!res.cancelled && res.path) {
-        if (target === 'catalog') setCatalogFolder(res.path);
+        if (target === 'catalog') setCatalogPath(res.path);
         else setCwdValue(res.path);
       }
     } catch (err) {
-      reportError(err, 'Could not open folder picker.');
+      if (target === 'catalog') {
+        const item = chooseFile ? 'file' : 'folder';
+        setCatalogError(`Could not open the ${item} picker. Enter the full ${item} path or try again.`);
+      } else {
+        reportError(err, 'Could not open folder picker.');
+      }
     }
   };
 
-  const handleCatalogAdd = async (
-    connector: CatalogConnector,
-    chosenFolder?: string,
-    apiKey?: string,
-    acctLabel?: string,
-  ) => {
-    setCatalogBusy(connector.slug);
+  const handleCatalogSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!catalogSetup || catalogRequestRef.current) return;
+    catalogRequestRef.current = true;
+    setCatalogBusy(true);
+    setCatalogError(null);
+
     try {
-      const cleanLabel = acctLabel?.trim() || '';
-      const derivedPrefix = cleanLabel
-        ? deriveAccountToolPrefix(connector.name, cleanLabel, connector.slug)
-        : null;
-      let transport: ServerTransportInput;
-      if (connector.transport_kind === 'http') {
-        transport = {
-          kind: 'http',
-          url: connector.default_url ?? connector.verified_url ?? '',
-          headers:
-            connector.auth_hint === 'api_key' && apiKey && apiKey.trim()
-              ? [{ key: 'Authorization', value: `Bearer ${apiKey.trim()}` }]
-              : undefined,
-        };
-      } else {
-        const args = connector.default_args.map((arg) => {
-          if (
-            connector.folder_arg_placeholder &&
-            arg === connector.folder_arg_placeholder &&
-            chosenFolder
-          ) {
-            return chosenFolder;
-          }
-          return arg;
-        });
-        transport = {
-          kind: 'stdio',
-          command: connector.default_command ?? 'npx',
-          args,
-          cwd: chosenFolder || null,
-          env:
-            connector.auth_env_hint && apiKey && apiKey.trim()
-              ? [{ key: connector.auth_env_hint, value: apiKey.trim() }]
-              : undefined,
-        };
-      }
-      const res = await rpc.call('add_server', {
-        name: connector.name,
-        account: cleanLabel || null,
-        prefix: derivedPrefix,
-        transport,
-        start_oauth: connector.auth_hint === 'oauth',
-      });
+      const res = await rpc.call('add_server', catalogSetup);
       await refreshAll();
-      const addedTitle = cleanLabel ? `${connector.name} · ${cleanLabel}` : connector.name;
-      showToast(
-        connector.auth_hint === 'oauth'
-          ? `Added ${addedTitle} — finish sign-in in your browser`
-          : `Added ${addedTitle}`,
-        { tone: 'ok', undoAvailable: true },
-      );
+      const title = catalogSetup.account
+        ? `${catalogSetup.name} · ${catalogSetup.account}`
+        : catalogSetup.name;
+      showToast(`Added ${title}`, { tone: 'ok', undoAvailable: Boolean(res.undo_label) });
+      setCatalogApiKey('');
       closeAddModal();
       openConnection(res.server_id, 'accounts');
-    } catch (err) {
-      reportError(err, `Could not add ${connector.name}.`);
+    } catch {
+      setCatalogError(`Could not add ${catalogSetup.name}. Try again or check the setup guide.`);
     } finally {
-      setCatalogBusy(null);
+      catalogRequestRef.current = false;
+      setCatalogBusy(false);
     }
+  };
+
+  const openCatalogDocs = async (connector: CatalogConnector) => {
+    setCatalogError(null);
+    try {
+      const result = await rpc.call('open_external', { url: connector.docs_url });
+      if (result.opened) return;
+    } catch {
+      // The guide URL is available in the error so it can be copied.
+    }
+    setCatalogError(`Could not open the setup guide. Open ${connector.docs_url} in your browser.`);
   };
 
   const handleImportClient = async (slug: (typeof clients)[number]['slug'], serverIds?: readonly string[]) => {
@@ -459,23 +426,28 @@ export function AddConnectionModal() {
   };
 
   const activateCatalogConnector = (connector: CatalogConnector) => {
-    if (catalogBusy !== null) return;
-    const needsSetup =
-      connector.already_configured ||
-      connector.needs_folder_picker ||
-      connector.auth_hint === 'api_key';
-    if (needsSetup) {
-      setSelectedCatalog(connector);
-      setCatalogAccountLabel('');
-      setCatalogFolder('');
-      setCatalogApiKey('');
-    } else {
-      void handleCatalogAdd(connector);
-    }
+    if (catalogRequestRef.current) return;
+    setSelectedCatalog(connector);
+    setCatalogAccountLabel('');
+    setCatalogPath('');
+    setCatalogEndpoint('');
+    setCatalogApiKey('');
+    setCatalogError(null);
   };
 
-  const handleCatalogKeyDown = (ev: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (tab !== 'catalog' || selectedCatalog !== null) return;
+  const leaveCatalogSetup = () => {
+    if (catalogRequestRef.current) return;
+    setSelectedCatalog(null);
+    setCatalogApiKey('');
+    setCatalogError(null);
+  };
+
+  const handleCatalogKeyDown = (ev: KeyboardEvent<HTMLDivElement>) => {
+    if (tab !== 'catalog' || ev.nativeEvent.isComposing) return;
+    if (selectedCatalog !== null) {
+      if (ev.key === 'Enter' && ev.repeat) ev.preventDefault();
+      return;
+    }
     const inSearchInput = ev.target === catSearchRef.current;
 
     if (
@@ -511,7 +483,7 @@ export function AddConnectionModal() {
       return;
     }
 
-    if (ev.key === 'Enter' && safeCatalogIndex >= 0) {
+    if (ev.key === 'Enter' && !ev.repeat && safeCatalogIndex >= 0) {
       if (inSearchInput || !isInteractiveEventTarget(ev.target)) {
         ev.preventDefault();
         const target = allCatalogItems[safeCatalogIndex];
@@ -520,25 +492,9 @@ export function AddConnectionModal() {
     }
   };
 
-  const handleSetupFieldEnter = (ev: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (!selectedCatalog || ev.key !== 'Enter') return;
-    if (
-      catalogBusy === null &&
-      (!selectedCatalog.needs_folder_picker || catalogFolder.trim().length > 0)
-    ) {
-      ev.preventDefault();
-      void handleCatalogAdd(
-        selectedCatalog,
-        catalogFolder.trim(),
-        catalogApiKey,
-        catalogAccountLabel,
-      );
-    }
-  };
-
   useEffect(() => {
     if (!addModalOpen || tab !== 'import') return;
-    const onKeyDown = (ev: KeyboardEvent) => {
+    const onKeyDown = (ev: globalThis.KeyboardEvent) => {
       if (isEditableEventTarget(ev.target)) return;
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       if (pendingImportRows.length === 0) return;
@@ -642,11 +598,11 @@ export function AddConnectionModal() {
     <DialogShell
       open={addModalOpen}
       onOpenChange={(open) => {
-        if (!open) closeAddModal();
+        if (!open && !catalogRequestRef.current) closeAddModal();
       }}
       onEscapeKey={() => {
         if (tab === 'catalog' && selectedCatalog !== null) {
-          setSelectedCatalog(null);
+          leaveCatalogSetup();
           return true;
         }
         if (tab === 'catalog' && catSearch.length > 0) {
@@ -662,7 +618,7 @@ export function AddConnectionModal() {
         return false;
       }}
       title="Add connection"
-      description="Connect an official service, import from an AI app, or configure a custom server."
+      description="Browse connectors, import from an AI app, or configure a custom server."
       widthClass="max-w-[720px]"
       heightClass="h-[min(640px,84vh)]"
       initialFocus={tab === 'catalog' ? catSearchRef : tab === 'custom' ? customInputRef : undefined}
@@ -671,12 +627,14 @@ export function AddConnectionModal() {
       footer={
         tab === 'catalog' && selectedCatalog ? (
           <>
-            <span className="inline-flex items-center gap-1.5">
-              <KbdShortcut shortcut="↵" variant="compact" />
-              <span>
-                {selectedCatalog.auth_hint === 'oauth' ? 'Add & sign in' : `Add ${selectedCatalog.name}`}
+            {catalogSetup && !catalogBusy && (
+              <span className="inline-flex items-center gap-1.5">
+                <KbdShortcut shortcut="↵" variant="compact" />
+                <span>
+                  {selectedCatalog.auth_hint === 'oauth' ? 'Add & sign in' : `Add ${selectedCatalog.name}`}
+                </span>
               </span>
-            </span>
+            )}
             <span className="inline-flex items-center gap-1.5">
               <KbdShortcut shortcut="Esc" variant="compact" />
               <span>Back</span>
@@ -766,6 +724,7 @@ export function AddConnectionModal() {
                       type="button"
                       role="tab"
                       aria-selected={selected}
+                      disabled={catalogBusy}
                       onClick={() => setTab(item.id)}
                       className={`relative rounded-[6px] px-3 py-1.5 type-meta font-medium transition-colors ${
                         selected ? 'text-ink' : 'text-ink-muted hover:text-ink'
@@ -788,7 +747,7 @@ export function AddConnectionModal() {
           })()}
 
           <div className="flex min-h-0 flex-1 flex-col">
-            {/* TAB 1: OFFICIAL CATALOG */}
+            {/* TAB 1: CONNECTOR CATALOG */}
             {tab === 'catalog' && (
               <div
                 onKeyDown={handleCatalogKeyDown}
@@ -802,153 +761,214 @@ export function AddConnectionModal() {
                     transition={EASE_CONTENT}
                     className="min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable] pr-1"
                   >
-                    <div className="space-y-3 rounded-[9px] border border-line bg-surface p-4">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-center gap-2.5">
-                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border border-line bg-elevated">
-                      <IntegrationIcon
-                        slug={selectedCatalog.icon_slug}
-                        transportKind={selectedCatalog.transport_kind}
-                        size={18}
-                      />
-                    </div>
-                    <div>
-                      <div className="type-body font-semibold text-ink">
-                        {selectedCatalog.already_configured
-                          ? `Add another ${selectedCatalog.name} account`
-                          : `Set up ${selectedCatalog.name}`}
+                    <form onSubmit={(event) => void handleCatalogSubmit(event)} className="space-y-3 rounded-[9px] border border-line bg-surface p-4">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-2.5">
+                          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border border-line bg-elevated">
+                            <IntegrationIcon
+                              slug={selectedCatalog.icon_slug}
+                              transportKind={selectedCatalog.transport_kind}
+                              size={18}
+                            />
+                          </div>
+                          <div>
+                            <div className="type-body font-semibold text-ink">
+                              {selectedCatalog.already_configured
+                                ? `Add another ${selectedCatalog.name} account`
+                                : `Set up ${selectedCatalog.name}`}
+                            </div>
+                            <div className="type-meta text-ink-muted">{selectedCatalog.description}</div>
+                          </div>
+                        </div>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          disabled={catalogBusy}
+                          onClick={leaveCatalogSetup}
+                        >
+                          Back
+                        </Button>
                       </div>
-                      <div className="type-meta text-ink-muted">{selectedCatalog.description}</div>
-                    </div>
-                  </div>
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    onClick={() => setSelectedCatalog(null)}
-                  >
-                    Back
-                  </Button>
-                </div>
 
-                <div>
-                  <label
-                    htmlFor="catalog-account-input"
-                    className="mb-1 block type-meta font-medium text-ink-secondary"
-                  >
-                    Account label {selectedCatalog.already_configured ? '(recommended)' : '(optional)'}
-                  </label>
-                  <TextField
-                    ref={catalogAccountRef}
-                    id="catalog-account-input"
-                    size="md"
-                    autoFocus={selectedCatalog.already_configured}
-                    value={catalogAccountLabel}
-                    onChange={(ev) => setCatalogAccountLabel(ev.target.value)}
-                    onKeyDown={handleSetupFieldEnter}
-                    placeholder="Personal, Work (SmartAC), etc."
-                  />
-                  {catalogAccountLabel.trim().length > 0 && (
-                    <div className="mt-1 type-caption text-ink-muted">
-                      Tools will appear as{' '}
-                      <span className="font-mono text-ink-secondary">
-                        {deriveAccountToolPrefix(
-                          selectedCatalog.name,
-                          catalogAccountLabel,
-                          selectedCatalog.slug,
+                      <div id="catalog-setup-guidance" className="space-y-1 type-meta text-ink-secondary">
+                        {!selectedCatalog.official && <p>Third-party server.</p>}
+                        {selectedCatalog.setup_hint && <p>{selectedCatalog.setup_hint}</p>}
+                        {selectedCatalog.transport_kind === 'stdio' && (
+                          <p>
+                            Adding this connector can run{' '}
+                            <code className="break-words font-mono">
+                              {[selectedCatalog.default_command, ...selectedCatalog.default_args].join(' ')}
+                            </code>{' '}
+                            on your computer.
+                          </p>
                         )}
-                        __*
-                      </span>
-                    </div>
-                  )}
-                </div>
+                        {selectedCatalog.auth_hint === 'oauth' && (
+                          <p>
+                            {rpc.transportKind === 'native'
+                              ? 'Finish sign-in in your browser. To try again, choose Sign in on the Overview tab.'
+                              : 'After adding, choose Copy sign-in link on the Overview tab and open the link in your browser.'}
+                          </p>
+                        )}
+                        {/^https?:\/\//i.test(selectedCatalog.docs_url) && (
+                          rpc.transportKind === 'native' ? (
+                            <Button variant="ghost" size="xs" onClick={() => void openCatalogDocs(selectedCatalog)}>
+                              Open setup guide
+                            </Button>
+                          ) : (
+                            <a
+                              href={selectedCatalog.docs_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-medium underline"
+                            >
+                              Open setup guide
+                            </a>
+                          )
+                        )}
+                      </div>
 
-                {selectedCatalog.needs_folder_picker && (
-                  <div>
-                    <label
-                      htmlFor="catalog-folder-input"
-                      className="mb-1 block type-meta font-medium text-ink-secondary"
-                    >
-                      Allowed folder
-                    </label>
-                    <div className="flex gap-2">
-                      <TextField
-                        ref={catalogFolderRef}
-                        id="catalog-folder-input"
-                        size="md"
-                        mono
-                        containerClassName="flex-1"
-                        value={catalogFolder}
-                        onChange={(ev) => setCatalogFolder(ev.target.value)}
-                        onKeyDown={handleSetupFieldEnter}
-                        placeholder="/Users/you/Projects"
-                      />
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => void handlePickFolderFor('catalog')}
-                      >
-                        <FolderOpen size={13} aria-hidden="true" />
-                        <span>Choose folder…</span>
-                      </Button>
-                    </div>
-                  </div>
-                )}
+                      <div>
+                        <label
+                          htmlFor="catalog-account-input"
+                          className="mb-1 block type-meta font-medium text-ink-secondary"
+                        >
+                          Account label {selectedCatalog.already_configured ? '(recommended)' : '(optional)'}
+                        </label>
+                        <TextField
+                          ref={catalogAccountRef}
+                          id="catalog-account-input"
+                          aria-describedby="catalog-setup-guidance"
+                          size="md"
+                          autoFocus={selectedCatalog.already_configured}
+                          value={catalogAccountLabel}
+                          onChange={(ev) => setCatalogAccountLabel(ev.target.value)}
+                          placeholder="Personal or Work"
+                        />
+                        {catalogAccountLabel.trim().length > 0 && (
+                          <div className="mt-1 type-caption text-ink-muted">
+                            Tools will appear as{' '}
+                            <span className="font-mono text-ink-secondary">
+                              {deriveAccountToolPrefix(
+                                selectedCatalog.name,
+                                catalogAccountLabel,
+                                selectedCatalog.slug,
+                              )}
+                              __*
+                            </span>
+                          </div>
+                        )}
+                      </div>
 
-                {selectedCatalog.auth_hint === 'api_key' && (
-                  <div>
-                    <label
-                      htmlFor="catalog-apikey-input"
-                      className="mb-1 block type-meta font-medium text-ink-secondary"
-                    >
-                      {selectedCatalog.auth_env_hint ?? 'API key'} (optional now)
-                    </label>
-                    <TextField
-                      ref={catalogApiKeyRef}
-                      id="catalog-apikey-input"
-                      type="password"
-                      size="md"
-                      mono
-                      value={catalogApiKey}
-                      onChange={(ev) => setCatalogApiKey(ev.target.value)}
-                      onKeyDown={handleSetupFieldEnter}
-                      placeholder="Paste credential or add later in Settings"
-                    />
-                  </div>
-                )}
+                      {(selectedCatalog.endpoints?.length ?? 0) > 0 && (
+                        <div>
+                          <label htmlFor="catalog-endpoint" className="mb-1 block type-meta font-medium text-ink-secondary">
+                            {selectedCatalog.slug === 'paypal' ? 'Environment' : 'Region'}
+                          </label>
+                          <select
+                            id="catalog-endpoint"
+                            value={catalogEndpoint || selectedCatalog.endpoints[0]?.url}
+                            onChange={(event) => setCatalogEndpoint(event.target.value)}
+                            className="h-8 w-full rounded-[7px] border border-line bg-elevated px-2 type-meta text-ink"
+                          >
+                            {selectedCatalog.endpoints.map((endpoint) => (
+                              <option key={endpoint.url} value={endpoint.url}>{endpoint.label}</option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
 
-                <div className="flex items-center justify-end gap-2 pt-1">
-                  <Button variant="secondary" size="sm" onClick={() => setSelectedCatalog(null)}>
-                    Cancel
-                  </Button>
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={
-                      catalogBusy !== null ||
-                      (selectedCatalog.needs_folder_picker && catalogFolder.trim().length === 0)
-                    }
-                    onClick={() =>
-                      void handleCatalogAdd(
-                        selectedCatalog,
-                        catalogFolder.trim(),
-                        catalogApiKey,
-                        catalogAccountLabel,
-                      )
-                    }
-                  >
-                    <span>
-                      {catalogBusy === selectedCatalog.slug
-                        ? 'Adding…'
-                        : selectedCatalog.auth_hint === 'oauth'
-                          ? 'Add & sign in'
-                          : `Add ${selectedCatalog.name}`}
-                    </span>
-                    {catalogBusy !== selectedCatalog.slug && (
-                      <KbdShortcut shortcut="↵" variant="ghost" className="text-btn-primary-ink" />
-                    )}
-                  </Button>
-                </div>
-                    </div>
+                      {(catalogChoosesFile || selectedCatalog.needs_folder_picker) && (
+                        <div>
+                          <label
+                            htmlFor="catalog-path-input"
+                            className="mb-1 block type-meta font-medium text-ink-secondary"
+                          >
+                            {catalogChoosesFile ? 'Database file' : selectedCatalog.folder_env ? 'Storage folder' : 'Folder'} (required)
+                          </label>
+                          <div className="flex gap-2">
+                            <TextField
+                              ref={catalogPathRef}
+                              id="catalog-path-input"
+                              aria-describedby="catalog-setup-guidance"
+                              size="md"
+                              mono
+                              containerClassName="flex-1"
+                              value={catalogPath}
+                              onChange={(ev) => setCatalogPath(ev.target.value)}
+                              placeholder={catalogChoosesFile ? '/Users/you/data.sqlite' : '/Users/you/Projects'}
+                            />
+                            {rpc.transportKind !== 'http' && (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => void handlePickPathFor('catalog')}
+                              >
+                                <FolderOpen size={13} aria-hidden="true" />
+                                <span>{catalogChoosesFile ? 'Choose file…' : 'Choose folder…'}</span>
+                              </Button>
+                            )}
+                          </div>
+                          {catalogPath.length > 0 && !catalogPath.startsWith('/') && (
+                            <p className="mt-1 type-caption text-err">Enter an absolute path starting with /.</p>
+                          )}
+                        </div>
+                      )}
+
+                      {selectedCatalog.auth_hint === 'api_key' && (
+                        <div>
+                          <label
+                            htmlFor="catalog-apikey-input"
+                            className="mb-1 block type-meta font-medium text-ink-secondary"
+                          >
+                            {catalogCredentialLabel(selectedCatalog)}
+                            {selectedCatalog.credential_required ? ' (required)' : ' (optional)'}
+                          </label>
+                          <TextField
+                            ref={catalogApiKeyRef}
+                            id="catalog-apikey-input"
+                            aria-describedby="catalog-credential-storage"
+                            type="password"
+                            size="md"
+                            mono
+                            value={catalogApiKey}
+                            onChange={(ev) => setCatalogApiKey(ev.target.value)}
+                            autoComplete="off"
+                          />
+                          <p id="catalog-credential-storage" className="mt-1 type-caption text-ink-muted">
+                            Stored in plain text in your private local config file.
+                          </p>
+                        </div>
+                      )}
+
+                      {catalogError && (
+                        <p role="alert" className="break-words rounded-[7px] bg-err-bg px-3 py-2 type-meta text-err">
+                          {catalogError}
+                        </p>
+                      )}
+
+                      <div className="flex items-center justify-end gap-2 pt-1">
+                        <Button variant="secondary" size="sm" disabled={catalogBusy} onClick={leaveCatalogSetup}>
+                          Cancel
+                        </Button>
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          type="submit"
+                          disabled={catalogBusy || !catalogSetup}
+                        >
+                          <span>
+                            {catalogBusy
+                              ? 'Adding…'
+                              : selectedCatalog.auth_hint === 'oauth'
+                                ? 'Add & sign in'
+                                : `Add ${selectedCatalog.name}`}
+                          </span>
+                          {!catalogBusy && catalogSetup && (
+                            <KbdShortcut shortcut="↵" variant="ghost" className="text-btn-primary-ink" />
+                          )}
+                        </Button>
+                      </div>
+                    </form>
                   </motion.div>
             ) : (
               <>
@@ -961,7 +981,7 @@ export function AddConnectionModal() {
                   value={catSearch}
                   onChange={(ev) => setCatSearch(ev.target.value)}
                   onClear={() => setCatSearch('')}
-                  placeholder="Search 20 official connectors…"
+                  placeholder="Search connectors…"
                   aria-label="Search connector catalog"
                 />
 
@@ -997,7 +1017,7 @@ export function AddConnectionModal() {
                   <div className="space-y-5">
                   {filteredCatalog.length === 0 && (
                     <div className="rounded-[9px] border border-line-subtle bg-surface px-4 py-8 text-center type-meta text-ink-muted">
-                      No official connectors match this filter.
+                      No connectors match this filter.
                     </div>
                   )}
 
@@ -1005,23 +1025,6 @@ export function AddConnectionModal() {
                     <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                       {availableConnectors.map((connector, idx) => {
                         const isActive = safeCatalogIndex === idx;
-                        const needsSetup =
-                          connector.needs_folder_picker || connector.auth_hint === 'api_key';
-                        const authSummary =
-                          connector.transport_kind === 'stdio'
-                            ? connector.auth_hint === 'api_key'
-                              ? 'Local · API key'
-                              : 'Local'
-                            : formatAuthHint(connector.auth_hint);
-                        const actionLabel =
-                          catalogBusy === connector.slug
-                            ? 'Adding…'
-                            : connector.auth_hint === 'oauth'
-                              ? 'Connect'
-                              : needsSetup
-                                ? 'Set up…'
-                                : 'Add';
-
                         return (
                           <div
                             key={connector.slug}
@@ -1058,15 +1061,15 @@ export function AddConnectionModal() {
                               </div>
                             </div>
                             <div className="flex items-center justify-between gap-2 pt-0.5">
-                              <span className="type-caption text-ink-muted">{authSummary}</span>
+                              <span className="type-caption text-ink-muted">{catalogAuthSummary(connector)}</span>
                               <Button
                                 variant="primary"
                                 size="xs"
-                                disabled={catalogBusy === connector.slug}
+                                disabled={catalogBusy}
                                 onClick={() => activateCatalogConnector(connector)}
                               >
-                                <span>{actionLabel}</span>
-                                {isActive && catalogBusy !== connector.slug && (
+                                <span>Set up</span>
+                                {isActive && !catalogBusy && (
                                   <KbdShortcut
                                     shortcut="↵"
                                     variant="ghost"
@@ -1082,20 +1085,16 @@ export function AddConnectionModal() {
                   )}
 
                   {connectedConnectors.length > 0 && (
-                    <section aria-label="Already connected" className="space-y-2">
+                    <section aria-label="Already configured" className="space-y-2">
                       <div className="flex items-baseline gap-2">
                         <h3 className="type-meta font-medium text-ink-secondary">
-                          Already connected
+                          Already configured
                         </h3>
-                        <span className="type-caption text-ink-muted tabular-nums">
-                          {connectedConnectors.length}
-                        </span>
                       </div>
                       <div className="space-y-1.5">
                         {connectedConnectors.map((connector, idx) => {
                           const globalIdx = availableConnectors.length + idx;
                           const isActive = safeCatalogIndex === globalIdx;
-                          const acctCount = accountCountFor(connector);
                           return (
                             <div
                               key={connector.slug}
@@ -1125,24 +1124,17 @@ export function AddConnectionModal() {
                                 <span className="truncate type-label font-medium text-ink">
                                   {connector.name}
                                 </span>
-                                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-ok-bg px-2 py-0.5 type-caption font-medium text-ok tabular-nums">
-                                  <span
-                                    aria-hidden="true"
-                                    className="h-[5px] w-[5px] rounded-full bg-ok-dot"
-                                  />
-                                  {acctCount > 1 ? pluralize(acctCount, 'account') : 'Connected'}
-                                </span>
                               </div>
                               <Button
                                 variant={isActive ? 'secondary' : 'ghost'}
                                 size="xs"
-                                disabled={catalogBusy === connector.slug}
+                                disabled={catalogBusy}
                                 onClick={() => activateCatalogConnector(connector)}
                                 className="shrink-0 text-ink-secondary hover:text-ink"
                               >
                                 <Plus size={12} aria-hidden="true" />
                                 <span>Add account</span>
-                                {isActive && catalogBusy !== connector.slug && (
+                                {isActive && !catalogBusy && (
                                   <KbdShortcut shortcut="↵" variant="compact" className="ml-0.5" />
                                 )}
                               </Button>
@@ -1478,7 +1470,7 @@ export function AddConnectionModal() {
                         <Button
                           variant="secondary"
                           size="sm"
-                          onClick={() => void handlePickFolderFor('custom')}
+                          onClick={() => void handlePickPathFor('custom')}
                         >
                           <FolderOpen size={13} aria-hidden="true" />
                           <span>Browse…</span>

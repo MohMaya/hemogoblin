@@ -1,36 +1,45 @@
 namespace hemogoblin
 
-/// Curated official MCP connector entry exposed by the `list_catalog` control RPC.
+@derive(Eq, Show, std.Json)
+pub struct CatalogEndpoint {
+    pub label: str
+    pub url: str
+}
+
+/// Curated MCP connector entry exposed by the `list_catalog` control RPC.
 @derive(Eq, Show)
 pub struct CatalogConnector {
     pub slug: str
     pub name: str
     pub category: str
     pub description: str
-    pub icon_slug: str
     pub official: bool = true
-    pub verified_url: Option<str> = .None
     pub transport_kind: str
     pub default_url: Option<str> = .None
     pub default_command: Option<str> = .None
     pub default_args: Vec<str> = []
     pub auth_hint: str
     pub auth_env_hint: Option<str> = .None
+    pub auth_header: Option<str> = .None
+    pub credential_label: Option<str> = .None
+    pub credential_required: bool = false
+    pub setup_hint: Option<str> = .None
+    pub endpoints: Vec<CatalogEndpoint> = []
+    pub file_arg_placeholder: Option<str> = .None
+    pub folder_env: Option<str> = .None
     pub needs_folder_picker: bool = false
     pub folder_arg_placeholder: Option<str> = .None
     pub docs_url: str
 }
 
-/// Returns the curated Top 20 verified official MCP connectors (HTTP OAuth/API-key + local stdio templates).
+/// Only offer routes that work without a pre-registered Hemogoblin app.
 pub fn official_connector_catalog() -> Vec<CatalogConnector> {
-    [
+    let items = [
         CatalogConnector {
             slug: "linear"
             name: "Linear"
             category: "issue-tracking"
-            description: "Search, create, and update Linear issues, cycles, projects, and comments."
-            icon_slug: "linear"
-            verified_url: .Some("https://mcp.linear.app/mcp")
+            description: "Find and update issues, projects and comments."
             transport_kind: "http"
             default_url: .Some("https://mcp.linear.app/mcp")
             auth_hint: "oauth"
@@ -40,270 +49,199 @@ pub fn official_connector_catalog() -> Vec<CatalogConnector> {
             slug: "github"
             name: "GitHub"
             category: "developer"
-            description: "Inspect repositories, pull requests, issues, code search, and CI runs."
-            icon_slug: "github"
-            verified_url: .Some("https://api.githubcopilot.com/mcp/")
+            description: "Search code, review pull requests and manage issues."
             transport_kind: "http"
             default_url: .Some("https://api.githubcopilot.com/mcp/")
-            auth_hint: "oauth"
-            docs_url: "https://github.com/github/github-mcp-server"
+            auth_hint: "api_key"
+            auth_header: .Some("Authorization")
+            credential_label: .Some("GitHub personal access token")
+            credential_required: true
+            setup_hint: .Some("Create a fine-grained token for the repositories and permissions you need. Your organization may require approval.")
+            docs_url: "https://github.com/github/github-mcp-server/blob/main/docs/host-integration.md"
         },
         CatalogConnector {
             slug: "notion"
             name: "Notion"
             category: "docs"
-            description: "Read, search, and edit Notion pages, databases, and team wikis."
-            icon_slug: "notion"
-            verified_url: .Some("https://mcp.notion.com/mcp")
+            description: "Search and edit pages and databases in your workspace."
             transport_kind: "http"
             default_url: .Some("https://mcp.notion.com/mcp")
             auth_hint: "oauth"
-            docs_url: "https://developers.notion.com/docs/mcp"
+            docs_url: "https://developers.notion.com/guides/mcp/get-started-with-mcp"
         },
         CatalogConnector {
-            slug: "slack"
-            name: "Slack"
-            category: "communication"
-            description: "Search channels and threads, read messages, and post workspace updates."
-            icon_slug: "slack"
-            verified_url: .Some("https://mcp.slack.com/mcp")
+            slug: "atlassian"
+            name: "Atlassian"
+            category: "issue-tracking"
+            description: "Search and update Jira issues and Confluence pages."
             transport_kind: "http"
-            default_url: .Some("https://mcp.slack.com/mcp")
+            default_url: .Some("https://mcp.atlassian.com/v2/mcp")
             auth_hint: "oauth"
-            docs_url: "https://docs.slack.dev/ai/mcp-server"
-        },
-        CatalogConnector {
-            slug: "figma"
-            name: "Figma"
-            category: "design"
-            description: "Inspect Figma frames, design tokens, components, and Dev Mode specs."
-            icon_slug: "figma"
-            verified_url: .Some("https://mcp.figma.com/mcp")
-            transport_kind: "http"
-            default_url: .Some("https://mcp.figma.com/mcp")
-            auth_hint: "oauth"
-            docs_url: "https://help.figma.com/hc/en-us/articles/32132100833559"
+            setup_hint: .Some("Choose your Atlassian Cloud site when you sign in. Your organization must allow local desktop clients.")
+            docs_url: "https://support.atlassian.com/atlassian-ai-gateway/docs/get-started-with-the-atlassian-remote-mcp-server/"
         },
         CatalogConnector {
             slug: "sentry"
             name: "Sentry"
             category: "observability"
-            description: "Inspect production exceptions, stack traces, releases, and Seer root causes."
-            icon_slug: "sentry"
-            verified_url: .Some("https://mcp.sentry.dev/mcp")
+            description: "Investigate errors, stack traces and releases in Sentry Cloud."
             transport_kind: "http"
             default_url: .Some("https://mcp.sentry.dev/mcp")
             auth_hint: "oauth"
-            docs_url: "https://docs.sentry.io/product/sentry-mcp/"
+            docs_url: "https://mcp.sentry.dev/"
         },
         CatalogConnector {
             slug: "stripe"
             name: "Stripe"
             category: "payments"
-            description: "Look up customers, subscriptions, invoices, payment intents, and docs."
-            icon_slug: "stripe"
-            verified_url: .Some("https://mcp.stripe.com")
+            description: "Look up customers, payments, subscriptions and invoices."
             transport_kind: "http"
             default_url: .Some("https://mcp.stripe.com")
             auth_hint: "oauth"
+            setup_hint: .Some("Choose a sandbox or a live account and review the permissions Stripe requests.")
             docs_url: "https://docs.stripe.com/mcp"
         },
         CatalogConnector {
             slug: "supabase"
             name: "Supabase"
             category: "database"
-            description: "Manage Supabase projects, run SQL, inspect schemas, branches, and logs."
-            icon_slug: "supabase"
-            verified_url: .Some("https://mcp.supabase.com/mcp")
+            description: "Explore projects, inspect schemas and run SQL."
             transport_kind: "http"
             default_url: .Some("https://mcp.supabase.com/mcp")
             auth_hint: "oauth"
-            docs_url: "https://supabase.com/docs/guides/getting-started/mcp"
+            setup_hint: .Some("Use a development organization. Access can include writes across its projects.")
+            docs_url: "https://supabase.com/docs/guides/ai-tools/mcp"
         },
         CatalogConnector {
             slug: "cloudflare"
             name: "Cloudflare"
             category: "cloud"
-            description: "Query Cloudflare documentation, Workers, KV, D1, R2, and observability logs."
-            icon_slug: "cloudflare"
-            verified_url: .Some("https://mcp.cloudflare.com/mcp")
+            description: "Search API docs and manage Workers, DNS, D1 and R2."
             transport_kind: "http"
             default_url: .Some("https://mcp.cloudflare.com/mcp")
             auth_hint: "oauth"
-            docs_url: "https://developers.cloudflare.com/agents/model-context-protocol/mcp-servers-for-cloudflare/"
+            docs_url: "https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/"
         },
         CatalogConnector {
             slug: "context7"
             name: "Context7"
             category: "docs"
-            description: "Fetch up-to-date, version-accurate library docs and code examples."
-            icon_slug: "context7"
-            verified_url: .Some("https://mcp.context7.com/mcp")
+            description: "Find current library documentation and code examples."
             transport_kind: "http"
             default_url: .Some("https://mcp.context7.com/mcp")
             auth_hint: "api_key"
-            auth_env_hint: .Some("CONTEXT7_API_KEY")
-            docs_url: "https://context7.com/docs"
-        },
-        CatalogConnector {
-            slug: "filesystem"
-            name: "Filesystem"
-            category: "local"
-            description: "Read, search, and edit files inside explicit local folders you choose."
-            icon_slug: "filesystem"
-            transport_kind: "stdio"
-            default_command: .Some("npx")
-            default_args: ["-y", "@modelcontextprotocol/server-filesystem", "<folder>"]
-            auth_hint: "none"
-            needs_folder_picker: true
-            folder_arg_placeholder: .Some("<folder>")
-            docs_url: "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem"
-        },
-        CatalogConnector {
-            slug: "postgres"
-            name: "Postgres"
-            category: "database"
-            description: "Inspect PostgreSQL schemas and run read-only SQL queries locally."
-            icon_slug: "postgres"
-            transport_kind: "stdio"
-            default_command: .Some("npx")
-            default_args: ["-y", "@modelcontextprotocol/server-postgres", r"${DATABASE_URL}"]
-            auth_hint: "api_key"
-            auth_env_hint: .Some("DATABASE_URL")
-            docs_url: "https://github.com/modelcontextprotocol/servers-archived/tree/main/src/postgres"
-        },
-        CatalogConnector {
-            slug: "sqlite"
-            name: "SQLite"
-            category: "database"
-            description: "Inspect and query a local SQLite database file directly on disk."
-            icon_slug: "sqlite"
-            transport_kind: "stdio"
-            default_command: .Some("uvx")
-            default_args: ["mcp-server-sqlite", "--db-path", "<folder>"]
-            auth_hint: "none"
-            needs_folder_picker: true
-            folder_arg_placeholder: .Some("<folder>")
-            docs_url: "https://github.com/modelcontextprotocol/servers-archived/tree/main/src/sqlite"
-        },
-        CatalogConnector {
-            slug: "playwright"
-            name: "Playwright"
-            category: "browser"
-            description: "Automate headless or visible browsers using fast accessibility snapshots."
-            icon_slug: "playwright"
-            transport_kind: "stdio"
-            default_command: .Some("npx")
-            default_args: ["-y", "@playwright/mcp@latest"]
-            auth_hint: "none"
-            docs_url: "https://github.com/microsoft/playwright-mcp"
-        },
-        CatalogConnector {
-            slug: "fetch"
-            name: "Fetch"
-            category: "search"
-            description: "Fetch web pages and convert HTML documentation into clean Markdown."
-            icon_slug: "fetch"
-            transport_kind: "stdio"
-            default_command: .Some("uvx")
-            default_args: ["mcp-server-fetch"]
-            auth_hint: "none"
-            docs_url: "https://github.com/modelcontextprotocol/servers/tree/main/src/fetch"
-        },
-        CatalogConnector {
-            slug: "memory"
-            name: "Memory"
-            category: "local"
-            description: "Persistent local knowledge graph for facts, entities, and project notes."
-            icon_slug: "memory"
-            transport_kind: "stdio"
-            default_command: .Some("npx")
-            default_args: ["-y", "@modelcontextprotocol/server-memory"]
-            auth_hint: "none"
-            docs_url: "https://github.com/modelcontextprotocol/servers/tree/main/src/memory"
-        },
-        CatalogConnector {
-            slug: "brave-search"
-            name: "Brave Search"
-            category: "search"
-            description: "Run private web and local search queries through the Brave Search API."
-            icon_slug: "brave-search"
-            transport_kind: "stdio"
-            default_command: .Some("npx")
-            default_args: ["-y", "@modelcontextprotocol/server-brave-search"]
-            auth_hint: "api_key"
-            auth_env_hint: .Some("BRAVE_API_KEY")
-            docs_url: "https://github.com/brave/brave-search-mcp-server"
-        },
-        CatalogConnector {
-            slug: "atlassian"
-            name: "Atlassian / Jira"
-            category: "issue-tracking"
-            description: "Search and manage Jira issues, sprints, and Confluence pages."
-            icon_slug: "atlassian"
-            verified_url: .Some("https://mcp.atlassian.com/v1/sse")
-            transport_kind: "http"
-            default_url: .Some("https://mcp.atlassian.com/v1/sse")
-            auth_hint: "oauth"
-            docs_url: "https://support.atlassian.com/rovo/docs/getting-started-with-the-atlassian-remote-mcp-server/"
-        },
-        CatalogConnector {
-            slug: "google-drive"
-            name: "Google Drive"
-            category: "docs"
-            description: "Search files and read Google Docs, Sheets, and Drive folders."
-            icon_slug: "google-drive"
-            transport_kind: "stdio"
-            default_command: .Some("npx")
-            default_args: ["-y", "@modelcontextprotocol/server-gdrive"]
-            auth_hint: "oauth"
-            docs_url: "https://github.com/modelcontextprotocol/servers-archived/tree/main/src/gdrive"
+            auth_header: .Some("Authorization")
+            credential_label: .Some("Context7 API key")
+            credential_required: false
+            setup_hint: .Some("Leave the key blank for limited access or use a key from your Context7 dashboard.")
+            docs_url: "https://context7.com/docs/resources/all-clients"
         },
         CatalogConnector {
             slug: "datadog"
             name: "Datadog"
             category: "observability"
-            description: "Query Datadog monitors, logs, APM traces, metrics, and incidents."
-            icon_slug: "datadog"
-            verified_url: .Some("https://mcp.datadoghq.com/api/unstable/mcp-server/mcp")
+            description: "Investigate logs, metrics, monitors and traces."
             transport_kind: "http"
-            default_url: .Some("https://mcp.datadoghq.com/api/unstable/mcp-server/mcp")
+            default_url: .Some("https://mcp.datadoghq.com/v1/mcp")
+            endpoints: [
+                CatalogEndpoint { label: "US1", url: "https://mcp.datadoghq.com/v1/mcp" },
+                CatalogEndpoint { label: "US3", url: "https://mcp.us3.datadoghq.com/v1/mcp" },
+                CatalogEndpoint { label: "US5", url: "https://mcp.us5.datadoghq.com/v1/mcp" },
+                CatalogEndpoint { label: "EU1", url: "https://mcp.datadoghq.eu/v1/mcp" },
+                CatalogEndpoint { label: "AP1", url: "https://mcp.ap1.datadoghq.com/v1/mcp" },
+                CatalogEndpoint { label: "AP2", url: "https://mcp.ap2.datadoghq.com/v1/mcp" },
+                CatalogEndpoint { label: "UK1", url: "https://mcp.uk1.datadoghq.com/v1/mcp" },
+            ]
+            auth_hint: "api_key"
+            auth_header: .Some("Authorization")
+            credential_label: .Some("Datadog access token")
+            credential_required: true
+            setup_hint: .Some("Match the site to your Datadog account. Use a personal or service access token with MCP read access.")
+            docs_url: "https://docs.datadoghq.com/mcp_server/setup/"
+        },
+        CatalogConnector {
+            slug: "todoist"
+            name: "Todoist"
+            category: "issue-tracking"
+            description: "Find, schedule and complete tasks across projects."
+            transport_kind: "http"
+            default_url: .Some("https://ai.todoist.net/mcp")
             auth_hint: "oauth"
-            docs_url: "https://docs.datadoghq.com/bits_ai/mcp_server/"
+            docs_url: "https://developer.todoist.com/api/v1/todoist-mcp.md"
+        },
+        CatalogConnector {
+            slug: "monday"
+            name: "monday.com"
+            category: "issue-tracking"
+            description: "Find boards, update items and track work."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.monday.com/mcp")
+            auth_hint: "api_key"
+            auth_header: .Some("Authorization")
+            credential_label: .Some("monday.com personal API token")
+            credential_required: true
+            setup_hint: .Some("For personal use, copy your API token from the Developer Center. It carries your account permissions.")
+            docs_url: "https://developer.monday.com/api-reference/docs/mcp-api-token"
+        },
+        CatalogConnector {
+            slug: "intercom"
+            name: "Intercom"
+            category: "communication"
+            description: "Search customer conversations, contacts and help articles."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.intercom.com/mcp")
+            endpoints: [
+                CatalogEndpoint { label: "US", url: "https://mcp.intercom.com/mcp" },
+                CatalogEndpoint { label: "EU", url: "https://mcp.eu.intercom.com/mcp" },
+            ]
+            auth_hint: "oauth"
+            setup_hint: .Some("Choose the region where your Intercom workspace is hosted.")
+            docs_url: "https://developers.intercom.com/docs/guides/mcp"
+        },
+        CatalogConnector {
+            slug: "posthog"
+            name: "PostHog"
+            category: "observability"
+            description: "Explore product analytics, errors and feature flags."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.posthog.com/mcp")
+            auth_hint: "oauth"
+            docs_url: "https://posthog.com/docs/model-context-protocol"
+        },
+        CatalogConnector {
+            slug: "neon"
+            name: "Neon"
+            category: "database"
+            description: "Query Postgres databases and manage projects and branches."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.neon.tech/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Choose one project and read-only access at sign-in if you only need to inspect data.")
+            docs_url: "https://neon.com/docs/ai/neon-mcp-server"
         },
     ]
+    items.append_move(work_connectors())
+    items.append_move(business_connectors())
+    items.append_move(developer_connectors())
+    items.append_move(public_docs_connectors())
+    items.append_move(local_connectors())
+    items
 }
 
-/// Finds a catalog connector matching an HTTP endpoint URL by normalized endpoint or host.
+priv fn catalog_endpoint_matches(c: CatalogConnector, key: str) -> bool {
+    if c.default_url is .Some(url) && normalize_endpoint_key(url) == key { return true }
+    for option in c.endpoints {
+        if normalize_endpoint_key(option.url) == key { return true }
+    }
+    false
+}
+
+/// Match the advertised endpoint, including regional variants. A shared host or partial name
+/// does not identify a service or its authentication requirements.
 pub fn catalog_match_url(url: str) -> Option<CatalogConnector> {
-    let norm = normalize_endpoint_key(url)
-    let low_url = std.text.ascii_lower_str(norm)
-    let host = match try std.url.parse(url.trim()) {
-        .Ok(u) => std.text.ascii_lower_str(u.host)
-        .Err(_) => ""
-    }
-    let items = official_connector_catalog()
-    for c in items {
-        if c.default_url is .Some(du) {
-            if std.text.ascii_lower_str(normalize_endpoint_key(du)) == low_url {
-                return .Some(c.clone())
-            }
-        }
-    }
-    if !host.is_empty() {
-        for c in items {
-            if c.default_url is .Some(du) {
-                if (try std.url.parse(du)) is .Ok(cu) {
-                    let ch = std.text.ascii_lower_str(cu.host)
-                    if !ch.is_empty() && (host == ch || host.ends_with(".$ch")) {
-                        return .Some(c.clone())
-                    }
-                }
-            }
-            if host.contains(c.slug) {
-                return .Some(c.clone())
-            }
-        }
+    let key = normalize_endpoint_key(url)
+    for c in official_connector_catalog() {
+        if catalog_endpoint_matches(c, key) { return .Some(c.clone()) }
     }
     .None
 }
@@ -313,11 +251,14 @@ pub fn catalog_icon_for_server(srv: ServerConfig) -> str {
     match srv.transport {
         .Http { url, .. } => {
             if catalog_match_url(url) is .Some(c) {
-                return c.icon_slug
+                return c.slug
             }
         }
         .Stdio { command, args, .. } => {
             let joined = std.text.ascii_lower_str("$command ${std.text.join(args, " ")}")
+            if joined.contains("chrome-devtools-mcp") { return "chrome-devtools" }
+            if joined.contains("mcp-server-git") { return "git" }
+            if joined.contains("mcp-server-time") { return "time" }
             if joined.contains("filesystem") { return "filesystem" }
             if joined.contains("postgres") { return "postgres" }
             if joined.contains("sqlite") { return "sqlite" }
@@ -334,7 +275,7 @@ pub fn catalog_icon_for_server(srv: ServerConfig) -> str {
         if low_id == c.slug || low_id.starts_with("${c.slug}_") || low_id.starts_with("${c.slug}-")
             || low_name == std.text.ascii_lower_str(c.name)
         {
-            return c.icon_slug.clone()
+            return c.slug.clone()
         }
     }
     match srv.transport {
@@ -343,19 +284,22 @@ pub fn catalog_icon_for_server(srv: ServerConfig) -> str {
     }
 }
 
-/// Returns true if `c` already matches at least one server in `cfg`.
+/// A configured remote must point at the listed service, even if a custom server shares its name.
 pub fn catalog_is_configured(c: CatalogConnector, cfg: GatewayConfig) -> bool {
     for srv in cfg.servers {
-        if srv.id == c.slug || srv.id.starts_with("${c.slug}_") || srv.id.starts_with("${c.slug}-") {
-            return true
-        }
-        match (c.default_url, srv.transport) {
-            (.Some(cu), .Http { url, .. }) => {
-                if normalize_endpoint_key(cu) == normalize_endpoint_key(url) {
-                    return true
+        match srv.transport {
+            .Http { url, .. } => {
+                if c.transport_kind == "http" && catalog_endpoint_matches(c, normalize_endpoint_key(url)) { return true }
+            }
+            .Stdio { command, args, .. } => {
+                if (c.default_command ?? "") != command { continue }
+                // Identify the package, independent of the user's label and chosen path.
+                for arg in c.default_args {
+                    if arg.starts_with("-") || arg.contains("=") || arg == "npx" { continue }
+                    if args.contains(arg) { return true }
+                    break
                 }
             }
-            _ => ()
         }
     }
     false

@@ -1,4 +1,18 @@
 import {
+  AudioLines,
+  BookOpen,
+  Clock,
+  Cloud,
+  ContactRound,
+  Flame,
+  GraduationCap,
+  ListChecks,
+  Mail,
+  NotebookText,
+  Phone,
+  Search,
+  Users,
+  Workflow,
   Activity,
   Brain,
   FolderOpen,
@@ -7,6 +21,28 @@ import {
   Terminal,
 } from 'lucide-react';
 import {
+  siAirtable,
+  siCaldotcom,
+  siCalendly,
+  siClickup,
+  siDigitalocean,
+  siGit,
+  siGitbook,
+  siGooglechrome,
+  siGrafana,
+  siIntercom,
+  siLucid,
+  siMiro,
+  siMongodb,
+  siNeon,
+  siNetlify,
+  siPaypal,
+  siPerplexity,
+  siPosthog,
+  siPostman,
+  siRailway,
+  siTodoist,
+  siZapier,
   siAnthropic,
   siAtlassian,
   siBrave,
@@ -143,6 +179,50 @@ export function BrandMark(props: { readonly size?: number; readonly className?: 
   );
 }
 
+const connectorBrands = new Map([
+  ['airtable', siAirtable],
+  ['calcom', siCaldotcom],
+  ['calendly', siCalendly],
+  ['chrome-devtools', siGooglechrome],
+  ['clickup', siClickup],
+  ['digitalocean', siDigitalocean],
+  ['git', siGit],
+  ['gitbook', siGitbook],
+  ['grafana', siGrafana],
+  ['intercom', siIntercom],
+  ['lucid', siLucid],
+  ['miro', siMiro],
+  ['mongodb', siMongodb],
+  ['neon', siNeon],
+  ['netlify', siNetlify],
+  ['paypal', siPaypal],
+  ['perplexity', siPerplexity],
+  ['posthog', siPosthog],
+  ['postman', siPostman],
+  ['railway', siRailway],
+  ['todoist', siTodoist],
+  ['zapier', siZapier],
+]);
+
+const connectorSymbols = new Map([
+  ['apify', Workflow],
+  ['apollo', Users],
+  ['attio', ContactRound],
+  ['aws-knowledge', BookOpen],
+  ['azure', Cloud],
+  ['close', Phone],
+  ['deepwiki', BookOpen],
+  ['exa', Search],
+  ['firecrawl', Flame],
+  ['fireflies', AudioLines],
+  ['granola', NotebookText],
+  ['klaviyo', Mail],
+  ['microsoft-learn', GraduationCap],
+  ['monday', ListChecks],
+  ['tavily', Search],
+  ['time', Clock],
+]);
+
 export function IntegrationIcon(props: {
   readonly slug: string;
   readonly transportKind?: 'http' | 'stdio';
@@ -151,6 +231,15 @@ export function IntegrationIcon(props: {
   const size = props.size ?? 15;
   const s = props.slug.toLowerCase();
   const cls = 'shrink-0 text-ink-secondary';
+
+  const brand = connectorBrands.get(s);
+  if (brand) {
+    const color = brand.hex === '000000' || brand.hex === 'FFFFFF' ? undefined : `#${brand.hex}`;
+    return <SimpleIconSvg path={brand.path} size={size} color={color} />;
+  }
+  if (s === 'openai-docs') return <SimpleIconSvg path={OPENAI_PATH} size={size} />;
+  const SymbolIcon = connectorSymbols.get(s);
+  if (SymbolIcon) return <SymbolIcon size={size} className={cls} aria-hidden="true" />;
 
   if (s.includes('linear')) return <SimpleIconSvg path={siLinear.path} size={size} color="#5E6AD2" />;
   if (s.includes('github')) return <SimpleIconSvg path={siGithub.path} size={size} />;

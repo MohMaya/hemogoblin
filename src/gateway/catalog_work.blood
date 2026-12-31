@@ -1,0 +1,93 @@
+namespace hemogoblin
+
+pub fn work_connectors() -> Vec<CatalogConnector> {
+    [
+        CatalogConnector {
+            slug: "clickup"
+            name: "ClickUp"
+            category: "issue-tracking"
+            description: "Search and update tasks, comments and docs."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.clickup.com/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Choose which ClickUp workspaces to authorize when you sign in.")
+            docs_url: "https://developer.clickup.com/docs/connect-an-ai-assistant-to-clickups-mcp-server"
+        },
+        CatalogConnector {
+            slug: "airtable"
+            name: "Airtable"
+            category: "database"
+            description: "Query and update records, tables and bases."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.airtable.com/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Choose the bases and workspaces you want to share when Airtable asks for access.")
+            docs_url: "https://airtable.com/developers/agents/mcp/other"
+        },
+        CatalogConnector {
+            slug: "miro"
+            name: "Miro"
+            category: "design"
+            description: "Read Miro boards and create diagrams, sticky notes and comments."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.miro.com")
+            auth_hint: "oauth"
+            setup_hint: .Some("Choose a team when signing in and use a full board URL to get started. Enterprise admins must enable MCP.")
+            docs_url: "https://developers.miro.com/docs/miro-mcp"
+        },
+        CatalogConnector {
+            slug: "lucid"
+            name: "Lucid"
+            category: "docs"
+            description: "Find, create and edit Lucidchart and Lucidspark documents."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.lucid.app/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Your account settings must allow MCP and local authentication. FedRAMP accounts are unsupported.")
+            docs_url: "https://github.com/lucidsoftware/lucid-mcp-server"
+        },
+        CatalogConnector {
+            slug: "granola"
+            name: "Granola"
+            category: "communication"
+            description: "Search meeting notes and transcripts for decisions and action items."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.granola.ai/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Search uses your active workspace. Basic covers 30 days of notes. Transcripts and note editing require a paid plan.")
+            docs_url: "https://docs.granola.ai/help-center/sharing/integrations/mcp"
+        },
+        CatalogConnector {
+            slug: "fireflies"
+            name: "Fireflies.ai"
+            category: "communication"
+            description: "Find meeting transcripts, summaries and action items."
+            transport_kind: "http"
+            default_url: .Some("https://api.fireflies.ai/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Sign in with your Fireflies account. Available tools depend on your plan.")
+            docs_url: "https://docs.fireflies.ai/getting-started/mcp-configuration"
+        },
+        CatalogConnector {
+            slug: "calendly"
+            name: "Calendly"
+            category: "communication"
+            description: "Find availability, manage meetings and look up contacts."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.calendly.com")
+            auth_hint: "oauth"
+            docs_url: "https://developer.calendly.com/docs/mcp/calendly-mcp-server"
+        },
+        CatalogConnector {
+            slug: "calcom"
+            name: "Cal.com"
+            category: "communication"
+            description: "Check availability and manage bookings, schedules and event types."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.cal.com/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Review the requested access to bookings, team settings and personal contacts when you sign in.")
+            docs_url: "https://cal.com/docs/mcp-server"
+        },
+    ]
+}

@@ -39,7 +39,7 @@ pub shareable extern service WebViewSys {
     @target(os: "macos")
     fn emit_event(json: [u8]) -> i32 = "hemo_webview_emit_event"
     @target(os: "macos")
-    fn pick_folder(title: [u8], default_path: [u8], mut out: [u8]) -> i64 = "hemo_macos_pick_folder"
+    fn pick_folder(title: [u8], default_path: [u8], choose_file: i32, mut out: [u8]) -> i64 = "hemo_macos_pick_folder"
     @target(os: "macos")
     fn reveal_in_finder(path: [u8]) -> i32 = "hemo_macos_reveal_in_finder"
     @target(os: "macos")
@@ -371,7 +371,7 @@ priv fn ctrl_platform_str() -> str {
 priv fn ctrl_is_secret_env_name(name: str) -> bool {
     if is_secret_header_name(name) { return true }
     let up = std.text.ascii_lower_str(name)
-    up.contains("database_url") || up.contains("connection_string") || up.contains("dsn")
+    up.contains("database_url") || up.contains("database_uri") || up.contains("connection_string") || up.contains("dsn")
         || up.contains("private") || up.contains("apikey") || up.contains("api_key")
         || up.contains("access_key") || up.contains("client_secret") || up.contains("pat")
 }
@@ -2125,13 +2125,14 @@ priv fn rpc_probe_url(
                         .Some(w) => std.text.ascii_lower_str(w).contains("bearer") || std.text.ascii_lower_str(w).contains("resource_metadata")
                         .None => true
                     }
-                    if is_bearer {
+                    if is_bearer && auth_hint != "api_key" {
                         requires_oauth = true
                         auth_hint = "oauth"
                         msg = .Some("OAuth 2.1 sign-in detected (HTTP 401).")
                     } else {
+                        requires_oauth = false
                         auth_hint = "api_key"
-                        msg = .Some("Authentication required (HTTP 401).")
+                        msg = .Some("A credential is required (HTTP 401).")
                     }
                 } else if resp.status >= 200u16 && resp.status < 300u16 {
                     msg = .Some("Endpoint reachable (HTTP ${resp.status}).")
@@ -2219,7 +2220,12 @@ priv fn rpc_test_server_connection(
                 }
                 .Err(df) => {
                     www_auth = df.challenge.clone()
-                    if df.code == .Some(401u16) {
+                    if df.code == .Some(401u16) && (bearer_env.is_some() || find_auth_header_name(headers).is_some()
+                        || (catalog_match_url(url) is .Some(entry) && entry.auth_hint == "api_key")) {
+                        diag_cause = "auth_expired"
+                        message = "The server requires a valid credential (HTTP 401)."
+                        suggested_fix = .Some("Check the access token or API key and try again.")
+                    } else if df.code == .Some(401u16) {
                         status = "needs_auth"
                         diag_cause = "auth_expired"
                         message = "Server requires sign-in (HTTP 401)."
@@ -3560,11 +3566,11 @@ priv fn rpc_list_catalog(eng: GatewayEngine) -> str {
         buf.push_str(",\"description\":")
         std.json.push_str(mut buf, c.description)
         buf.push_str(",\"icon_slug\":")
-        std.json.push_str(mut buf, c.icon_slug)
+        std.json.push_str(mut buf, c.slug)
         buf.push_str(",\"official\":")
         buf.push_str(if c.official { "true" } else { "false" })
         buf.push_str(",\"verified_url\":")
-        ctrl_push_opt_str(mut buf, c.verified_url)
+        ctrl_push_opt_str(mut buf, c.default_url)
         buf.push_str(",\"transport_kind\":")
         std.json.push_str(mut buf, c.transport_kind)
         buf.push_str(",\"default_url\":")
@@ -3577,6 +3583,20 @@ priv fn rpc_list_catalog(eng: GatewayEngine) -> str {
         std.json.push_str(mut buf, c.auth_hint)
         buf.push_str(",\"auth_env_hint\":")
         ctrl_push_opt_str(mut buf, c.auth_env_hint)
+        buf.push_str(",\"auth_header\":")
+        ctrl_push_opt_str(mut buf, c.auth_header)
+        buf.push_str(",\"credential_label\":")
+        ctrl_push_opt_str(mut buf, c.credential_label)
+        buf.push_str(",\"credential_required\":")
+        buf.push_str(if c.credential_required { "true" } else { "false" })
+        buf.push_str(",\"setup_hint\":")
+        ctrl_push_opt_str(mut buf, c.setup_hint)
+        buf.push_str(",\"endpoints\":")
+        buf.push_str(std.json.encode(c.endpoints))
+        buf.push_str(",\"file_arg_placeholder\":")
+        ctrl_push_opt_str(mut buf, c.file_arg_placeholder)
+        buf.push_str(",\"folder_env\":")
+        ctrl_push_opt_str(mut buf, c.folder_env)
         buf.push_str(",\"needs_folder_picker\":")
         buf.push_str(if c.needs_folder_picker { "true" } else { "false" })
         buf.push_str(",\"folder_arg_placeholder\":")
@@ -3604,7 +3624,9 @@ priv fn rpc_pick_folder(
     let db: [u8] = def_path
     let raw = std.buf.filled<u8>(4096u64, 0u8)
     let out = std.buf.slice_u8_mut(mut raw, 0u64, 4096u64)
-    let n = WebViewSys.pick_folder(tb, db, mut out)
+    let choose_file = ctrl_param_bool(params, "choose_file") ?? false
+    let n = WebViewSys.pick_folder(tb, db, if choose_file { 1i32 } else { 0i32 }, mut out)
+    if n < -1i64 { return ctrl_err("internal_error", "The selected path could not be read.") }
     if n < 0i64 {
         return ctrl_ok_raw("{\"cancelled\":true,\"path\":null}")
     }

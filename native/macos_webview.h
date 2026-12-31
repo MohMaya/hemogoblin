@@ -193,13 +193,14 @@ int32_t hemo_webview_verify_menus(uint32_t *out_menu_mask, uint32_t *out_target_
 // Dispatches a synthetic key equivalent through NSApp.mainMenu / key window (for automated tests).
 int32_t hemo_webview_send_key_equivalent(const char *chars, uint32_t modifiers);
 
-// Native macOS folder picker (NSOpenPanel). Thread-safe.
+// Native macOS path picker (NSOpenPanel). Nonzero choose_file selects a file. Thread-safe.
 // Returns >= 0 byte length written into out_buf on selection, -1 on cancel, -2 on error.
 int64_t hemo_macos_pick_folder(
     const uint8_t *title,
     size_t title_len,
     const uint8_t *default_path,
     size_t default_len,
+    int32_t choose_file,
     uint8_t *out_buf,
     size_t out_cap
 );

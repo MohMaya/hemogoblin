@@ -1,0 +1,101 @@
+namespace hemogoblin
+
+pub fn business_connectors() -> Vec<CatalogConnector> {
+    [
+        CatalogConnector {
+            slug: "apollo"
+            name: "Apollo"
+            category: "communication"
+            description: "Find and enrich sales prospects and manage contacts."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.apollo.io/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Turn off model training in your AI client before connecting. Enrichment and research can use Apollo credits.")
+            docs_url: "https://docs.apollo.io/docs/apollo-mcp"
+        },
+        CatalogConnector {
+            slug: "attio"
+            name: "Attio"
+            category: "communication"
+            description: "Search and update CRM records, lists, tasks and notes."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.attio.com/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Use an Attio workspace member account. Tools use your workspace permissions. SQL queries require the Ultra plan.")
+            docs_url: "https://docs.attio.com/mcp/overview"
+        },
+        CatalogConnector {
+            slug: "close"
+            name: "Close"
+            category: "communication"
+            description: "Work with leads, contacts and opportunities in Close."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.close.com/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Sign in to your Close organization and review the requested access. Your organization's permissions and plan limits apply.")
+            docs_url: "https://developer.close.com/mcp/"
+        },
+        CatalogConnector {
+            slug: "zapier"
+            name: "Zapier"
+            category: "developer"
+            description: "Run the app actions enabled on a Zapier MCP server."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.zapier.com/api/v1/connect")
+            auth_hint: "api_key"
+            auth_header: .Some("Authorization")
+            credential_label: .Some("Zapier MCP connection token")
+            credential_required: true
+            setup_hint: .Some("Create a Zapier MCP server, authorize its apps and generate a connection token. Workspace policies may restrict access. Actions can use plan tasks or incur usage charges.")
+            docs_url: "https://docs.zapier.com/mcp/get-started/connect/other"
+        },
+        CatalogConnector {
+            slug: "klaviyo"
+            name: "Klaviyo"
+            category: "communication"
+            description: "Work with Klaviyo profiles, segments and campaigns."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.klaviyo.com/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("A Klaviyo admin must approve the first connection in Integrations. Your role needs Integrations access. Campaign sends use your plan allowances.")
+            docs_url: "https://developers.klaviyo.com/en/docs/connect_to_the_klaviyo_mcp_server"
+        },
+        CatalogConnector {
+            slug: "paypal"
+            name: "PayPal"
+            category: "payments"
+            description: "Work with PayPal invoices, orders and transactions."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.sandbox.paypal.com/mcp")
+            endpoints: [
+                CatalogEndpoint { label: "Sandbox", url: "https://mcp.sandbox.paypal.com/mcp" },
+                CatalogEndpoint { label: "Live", url: "https://mcp.paypal.com/mcp" },
+            ]
+            auth_hint: "oauth"
+            setup_hint: .Some("Start in Sandbox with a test account. Live requires a PayPal Business account and can move real money.")
+            docs_url: "https://developer.paypal.com/ai-tools/mcp-server"
+        },
+        CatalogConnector {
+            slug: "netlify"
+            name: "Netlify"
+            category: "cloud"
+            description: "Manage Netlify sites, deployments and projects."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.netlify.com/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Choose the teams you want to connect. Deployments and site activity count toward your plan.")
+            docs_url: "https://docs.netlify.com/build/build-with-ai/netlify-mcp-server/"
+        },
+        CatalogConnector {
+            slug: "grafana"
+            name: "Grafana Cloud"
+            category: "observability"
+            description: "Inspect dashboards, metrics, logs and alerts in Grafana Cloud."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.grafana.com/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Your stack needs Cloud MCP enabled, Grafana Assistant terms accepted and the appropriate Assistant role. Connecting can add a billable Assistant user for the month.")
+            docs_url: "https://grafana.com/docs/grafana-cloud/ai-tools/mcp-servers/cloud-mcp/"
+        },
+    ]
+}

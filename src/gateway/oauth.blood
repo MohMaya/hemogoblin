@@ -2800,6 +2800,15 @@ pub fn wait_oauth_callback(
     }
 }
 
+/// Calendly can reject literal IP addresses during dynamic registration. Keep the
+/// listener bound to loopback, preserving the callback for preconfigured clients.
+pub fn oauth_callback_uri(endpoint_url: str, port: u16, dynamic: bool) -> str {
+    if dynamic && normalize_endpoint_key(endpoint_url) == "https://mcp.calendly.com" {
+        return "http://localhost:$port/callback"
+    }
+    "http://127.0.0.1:$port/callback"
+}
+
 /// Runs the complete interactive MCP OAuth 2.1 flow (discovery -> CIMD/DCR/reuse -> PKCE -> browser ->
 /// loopback callback -> token exchange). Calls `on_auth_url` right before opening the browser.
 pub fn run_interactive_oauth_flow(
@@ -2833,7 +2842,7 @@ pub fn run_interactive_oauth_flow(
     if cb_port == 0u16 {
         fail oauth_err("failed to read loopback OAuth callback port")
     }
-    let redirect_uri = "http://127.0.0.1:$cb_port/callback"
+    let redirect_uri = oauth_callback_uri(endpoint_url, cb_port, pre_client_id.is_none() && cimd_url.is_none())
 
     let reg = register_oauth_client_full(
         as_meta,

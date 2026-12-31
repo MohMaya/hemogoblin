@@ -1089,8 +1089,21 @@ function decodeCatalogConnector(value: unknown, path: string): CatalogConnector 
     default_args: decodeStringArray(obj.default_args, `${path}.default_args`),
     auth_hint: decodeAuthHint(obj.auth_hint, `${path}.auth_hint`),
     auth_env_hint: decodeNullableString(obj.auth_env_hint, `${path}.auth_env_hint`),
+    setup_hint: decodeNullableString(obj.setup_hint, `${path}.setup_hint`),
+    credential_label: decodeNullableString(obj.credential_label, `${path}.credential_label`),
+    credential_required: decodeBoolean(obj.credential_required, `${path}.credential_required`),
+    auth_header: decodeNullableString(obj.auth_header, `${path}.auth_header`),
+    endpoints: decodeArray((value, endpointPath) => {
+      const endpoint = decodeObject(value, endpointPath);
+      return {
+        label: decodeString(endpoint.label, `${endpointPath}.label`),
+        url: decodeString(endpoint.url, `${endpointPath}.url`),
+      };
+    })(obj.endpoints, `${path}.endpoints`),
     needs_folder_picker: decodeBoolean(obj.needs_folder_picker, `${path}.needs_folder_picker`),
+    file_arg_placeholder: decodeNullableString(obj.file_arg_placeholder, `${path}.file_arg_placeholder`),
     folder_arg_placeholder: decodeNullableString(obj.folder_arg_placeholder, `${path}.folder_arg_placeholder`),
+    folder_env: decodeNullableString(obj.folder_env, `${path}.folder_env`),
     docs_url: decodeString(obj.docs_url, `${path}.docs_url`),
     already_configured: decodeBoolean(obj.already_configured, `${path}.already_configured`),
   };

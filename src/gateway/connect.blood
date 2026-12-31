@@ -578,12 +578,15 @@ pub fn GatewayEngine.connect_server_with_env(
                                     false
                                 } else if is_auth {
                                     let code = code_opt ?? 401u16
+                                    let static_auth = info.kind == .HeaderKey || info.kind == .BearerEnv
                                     let reason = if denied {
                                         if mcp.oauth.classify_auth_response(code, www_opt.clone()).is_some() {
                                             "Additional permission required. Review access."
                                         } else {
                                             "Access denied. Check your server permissions."
                                         }
+                                    } else if static_auth {
+                                        "The server rejected the configured credential (HTTP 401)."
                                     } else if stored_opt.is_some() {
                                         "Sign in again to reconnect (HTTP 401)"
                                     } else {
@@ -593,7 +596,8 @@ pub fn GatewayEngine.connect_server_with_env(
                                     info.www_authenticate = www_opt
                                     info.permission_denied = denied
                                     info.last_error = .Some(reason.clone())
-                                    if denied {
+                                    if denied || static_auth {
+                                        if !denied { info.status = .Expired { reason: reason.clone() } }
                                         st.statuses.insert(server_id.clone(), .Error { message: reason.clone() })
                                     } else {
                                         st.statuses.insert(server_id.clone(), .NeedsAuth { message: reason.clone() })

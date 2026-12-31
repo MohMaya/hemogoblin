@@ -1,0 +1,93 @@
+namespace hemogoblin
+
+pub fn developer_connectors() -> Vec<CatalogConnector> {
+    [
+        CatalogConnector {
+            slug: "gitlab"
+            name: "GitLab.com"
+            category: "developer"
+            description: "Find and work with projects, issues and merge requests."
+            transport_kind: "http"
+            default_url: .Some("https://gitlab.com/api/v4/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("An owner of at least one top-level group you belong to must enable MCP client access in Permissions and group features.")
+            docs_url: "https://docs.gitlab.com/user/model_context_protocol/mcp_server/"
+        },
+        CatalogConnector {
+            slug: "postman"
+            name: "Postman"
+            category: "developer"
+            description: "Work with Postman collections and workspaces using the minimal tool set."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.postman.com/minimal")
+            endpoints: [
+                CatalogEndpoint { label: "US", url: "https://mcp.postman.com/minimal" },
+                CatalogEndpoint { label: "EU", url: "https://mcp.eu.postman.com/minimal" },
+            ]
+            auth_hint: "api_key"
+            auth_header: .Some("Authorization")
+            credential_label: .Some("Postman personal API key")
+            credential_required: true
+            setup_hint: .Some("Choose your Postman account region and create an API key in your Postman account settings.")
+            docs_url: "https://learning.postman.com/docs/reference/postman-api/postman-mcp-server/postman-mcp-remote-server/"
+        },
+        CatalogConnector {
+            slug: "mongodb"
+            name: "MongoDB"
+            category: "database"
+            description: "Inspect collections, query documents and run read-only aggregations."
+            transport_kind: "stdio"
+            default_command: .Some("npx")
+            default_args: ["-y", "mongodb-mcp-server", "--readOnly", "--telemetry", "disabled", "--disabledTools", "atlas"]
+            auth_hint: "api_key"
+            auth_env_hint: .Some("MDB_MCP_CONNECTION_STRING")
+            credential_label: .Some("MongoDB connection string")
+            credential_required: true
+            setup_hint: .Some("Requires Node.js 22.13 or later on an LTS release, npm and npx on PATH, and network access to npm and your database. Use a connection string for a read-only database user.")
+            docs_url: "https://github.com/mongodb-js/mongodb-mcp-server"
+        },
+        CatalogConnector {
+            slug: "digitalocean"
+            name: "DigitalOcean"
+            category: "cloud"
+            description: "Manage Droplets, apps, databases and other DigitalOcean resources."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.digitalocean.com/mcp")
+            auth_hint: "oauth"
+            docs_url: "https://docs.digitalocean.com/reference/mcp/configure-mcp/"
+        },
+        CatalogConnector {
+            slug: "railway"
+            name: "Railway"
+            category: "cloud"
+            description: "Manage services and deployments and inspect deployment logs."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.railway.com")
+            auth_hint: "oauth"
+            setup_hint: .Some("Choose the Railway workspaces and projects to grant access to at sign-in.")
+            docs_url: "https://docs.railway.com/ai/mcp-server"
+        },
+        CatalogConnector {
+            slug: "gitbook"
+            name: "GitBook"
+            category: "docs"
+            description: "Edit documentation, manage sites and open change requests."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.gitbook.com/mcp")
+            auth_hint: "oauth"
+            docs_url: "https://gitbook.com/docs/docs-as-code/gitbook-mcp"
+        },
+        CatalogConnector {
+            slug: "azure"
+            name: "Azure"
+            category: "cloud"
+            description: "Inspect Azure subscriptions and resources in read-only mode."
+            transport_kind: "stdio"
+            default_command: .Some("env")
+            default_args: ["AZURE_TOKEN_CREDENTIALS=AzureCliCredential", "npx", "-y", "@azure/mcp@latest", "server", "start", "--read-only"]
+            auth_hint: "none"
+            setup_hint: .Some("Requires Node.js LTS, npm, npx and Azure CLI on PATH, plus network access to npm and Azure. Run az login with this computer account and choose a subscription you can read.")
+            docs_url: "https://learn.microsoft.com/en-us/azure/developer/azure-mcp-server/get-started"
+        },
+    ]
+}

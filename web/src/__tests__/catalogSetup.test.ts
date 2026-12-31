@@ -1,0 +1,160 @@
+import { describe, expect, test } from 'bun:test';
+import catalog from '../lib/catalog.json';
+import { buildCatalogSetup, catalogAuthSummary, searchCatalog } from '../lib/catalogSetup';
+import { decodeListCatalogResult } from '../lib/decoders';
+
+const { connectors } = decodeListCatalogResult(catalog);
+
+function connector(slug: string) {
+  const item = connectors.find((c) => c.slug === slug);
+  if (!item) throw new Error(`Missing connector ${slug}`);
+  return item;
+}
+
+const remote = connector('context7');
+const context7Url = 'https://mcp.context7.com/mcp';
+
+describe('catalog setup', () => {
+  test('every advertised choice produces a complete request with the correct sign-in flow', () => {
+    for (const c of connectors) {
+      const path = '/tmp/Database folder/sample.db';
+      const request = buildCatalogSetup(c, path, 'example', '');
+      if (!request) throw new Error(`Cannot configure ${c.name}`);
+      expect(request.start_oauth).toBe(c.auth_hint === 'oauth');
+      expect(buildCatalogSetup(c, path, '', '') === null).toBe(c.credential_required);
+      if (request.transport.kind === 'http') {
+        expect(request.transport.url).toBe(c.default_url ?? '');
+        expect(request.transport.headers !== undefined).toBe(c.auth_hint === 'api_key');
+        for (const { url } of c.endpoints) {
+          expect(buildCatalogSetup(c, path, 'example', '', url)?.transport).toMatchObject({ url });
+        }
+      } else {
+        expect(request.transport.args).not.toContain('<file>');
+        expect(request.transport.args).not.toContain('<folder>');
+        expect(request.transport.args).not.toContain('example');
+      }
+    }
+  });
+
+  test('an exact name wins over description matches, even for an existing account', () => {
+    const github = { ...connector('github'), already_configured: true };
+    expect(searchCatalog([connector('deepwiki'), github], ' GitHub ')).toEqual([github]);
+    expect(searchCatalog(connectors, 'Jira')).toContain(connector('atlassian'));
+  });
+
+  test('omits empty optional headers and formats Context7 and Exa credentials', () => {
+    expect(buildCatalogSetup(remote, '', ' ', '')?.transport).toEqual({
+      kind: 'http',
+      url: context7Url,
+    });
+    expect(buildCatalogSetup(remote, '', 'example', '')?.transport).toMatchObject({
+      headers: [{ key: 'Authorization', value: 'Bearer example' }],
+    });
+    const exa = connector('exa');
+    expect(buildCatalogSetup(exa, '', '  example  ', '')?.transport).toMatchObject({
+      headers: [{ key: 'x-api-key', value: 'example' }],
+    });
+  });
+
+  test('defaults to the first region, uses the chosen one, and rejects unknown URLs', () => {
+    const regional = connector('intercom');
+    expect(buildCatalogSetup(regional, '', '', '')?.transport).toMatchObject({
+      url: 'https://mcp.intercom.com/mcp',
+    });
+    expect(buildCatalogSetup(regional, '', '', '', 'https://mcp.eu.intercom.com/mcp')).toMatchObject({
+      start_oauth: true,
+      transport: { url: 'https://mcp.eu.intercom.com/mcp' },
+    });
+    expect(buildCatalogSetup(regional, '', '', '', 'https://unknown.example.com')).toBeNull();
+  });
+
+  test('requires a GitHub token, adds Bearer, and preserves the account label', () => {
+    const github = connector('github');
+    expect(buildCatalogSetup(github, '', ' ', ' Work ')).toBeNull();
+    expect(buildCatalogSetup(github, '', 'example', ' Work ')).toMatchObject({
+      account: 'Work',
+      prefix: 'github_work',
+      transport: { headers: [{ key: 'Authorization', value: 'Bearer example' }] },
+    });
+  });
+
+  test('passes the Postgres URI only through the environment', () => {
+    const local = connector('postgres');
+    expect(buildCatalogSetup(local, '', '', '')).toBeNull();
+    expect(buildCatalogSetup(local, '', 'postgresql://example.invalid/db', '')?.transport).toEqual({
+      kind: 'stdio',
+      command: 'uvx',
+      args: ['postgres-mcp', '--access-mode=restricted'],
+      cwd: null,
+      env: [{ key: 'DATABASE_URI', value: 'postgresql://example.invalid/db' }],
+    });
+  });
+
+  test('replaces the folder placeholder with one argument', () => {
+    const local = connector('filesystem');
+    expect(buildCatalogSetup(local, '', '', '')).toBeNull();
+    expect(buildCatalogSetup(local, '/Users/Example/My Projects', '', '')?.transport).toEqual({
+      kind: 'stdio',
+      command: 'npx',
+      args: ['-y', '@modelcontextprotocol/server-filesystem', '--read-only', '--confine-roots', '/Users/Example/My Projects'],
+      cwd: null,
+    });
+  });
+
+  test('preserves the SQLite file in one argument without setting a working directory', () => {
+    const sqlite = connector('sqlite');
+    expect(buildCatalogSetup(sqlite, '', '', '')).toBeNull();
+    expect(buildCatalogSetup(sqlite, 'data.sqlite', '', '')).toBeNull();
+    const file = '/Users/Example/My Data/test.sqlite';
+    expect(buildCatalogSetup(sqlite, file, '', '')?.transport).toEqual({
+      kind: 'stdio',
+      command: 'uvx',
+      args: ['mcp-sqlite-fm@0.2.1', '--read-only', '--db', file],
+      cwd: null,
+    });
+    expect(buildCatalogSetup({ ...sqlite, default_args: [] }, file, '', '')).toBeNull();
+  });
+
+  test('summarizes optional keys, database URIs, and tokens using their credential labels', () => {
+    expect(catalogAuthSummary(remote)).toBe('Context7 API key (optional)');
+    expect(catalogAuthSummary(connector('postgres'))).toBe('Local · PostgreSQL connection URI');
+    expect(catalogAuthSummary(connector('github'))).toBe('GitHub personal access token');
+  });
+
+  test('defaults to PayPal sandbox and uses the live endpoint when selected', () => {
+    const sandbox = 'https://mcp.sandbox.paypal.com/mcp';
+    const live = 'https://mcp.paypal.com/mcp';
+    const paypal = connector('paypal');
+    expect(buildCatalogSetup(paypal, '', '', '')?.transport).toMatchObject({ url: sandbox });
+    expect(buildCatalogSetup(paypal, '', '', '', live)?.transport).toMatchObject({ url: live });
+  });
+
+  test('persists Memory in the selected folder without changing its arguments', () => {
+    const memory = connector('memory');
+    expect(buildCatalogSetup(memory, '~/Memory', '', '')).toBeNull();
+    expect(buildCatalogSetup(memory, '/Users/Example/My Memory/', '', '')?.transport).toEqual({
+      kind: 'stdio',
+      command: 'npx',
+      args: memory.default_args,
+      cwd: null,
+      env: [{ key: 'MEMORY_FILE_PATH', value: '/Users/Example/My Memory/memory.jsonl' }],
+    });
+  });
+
+  test('uses the selected Datadog region with a required bearer token', () => {
+    const datadog = connector('datadog');
+    expect(buildCatalogSetup(datadog, '', '', '', 'https://mcp.datadoghq.eu/v1/mcp')).toBeNull();
+    expect(buildCatalogSetup(datadog, '', 'example', '', 'https://mcp.datadoghq.eu/v1/mcp')?.transport).toMatchObject({
+      url: 'https://mcp.datadoghq.eu/v1/mcp',
+      headers: [{ key: 'Authorization', value: 'Bearer example' }],
+    });
+  });
+
+  test('requests OAuth only for OAuth connectors and ignores stale input for anonymous HTTP', () => {
+    expect(buildCatalogSetup(connector('linear'), '', '', '')?.start_oauth).toBe(true);
+    expect(buildCatalogSetup(connector('deepwiki'), '', 'example', '')).toMatchObject({
+      start_oauth: false,
+      transport: { headers: undefined },
+    });
+  });
+});

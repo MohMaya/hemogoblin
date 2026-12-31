@@ -1169,3 +1169,11 @@ test "SafePooledHttpClient enforces SSRF, cleartext remote, and private-IP redir
         }
     }
 }
+
+test "Calendly dynamic registration alone uses a localhost callback" {
+    let ip = "http://127.0.0.1:3456/callback"
+    assert oauth_callback_uri("https://mcp.calendly.com/", 3456u16, true) == "http://localhost:3456/callback"
+    assert oauth_callback_uri("https://mcp.calendly.com", 3456u16, false) == ip
+    assert oauth_callback_uri("https://mcp.calendly.com.example.org", 3456u16, true) == ip
+    assert oauth_callback_uri("https://mcp.linear.app/mcp", 3456u16, true) == ip
+}
