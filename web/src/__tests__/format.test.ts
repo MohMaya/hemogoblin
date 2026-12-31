@@ -159,6 +159,15 @@ describe('Microcopy and formatting helpers', () => {
     );
     expect(shortenHomePath('C:\\Users\\alice\\.cursor\\mcp.json')).toBe('~/.cursor\\mcp.json');
     expect(shortenHomePath('/opt/custom/mcp.json')).toBe('/opt/custom/mcp.json');
+    expect(shortenHomePath('/tmp/demo-home/.config/opencode/opencode.json', '/tmp/demo-home')).toBe(
+      '~/.config/opencode/opencode.json',
+    );
+    expect(shortenHomePath('/tmp/demo-home/.codex/config.toml', '/tmp/demo-home/')).toBe(
+      '~/.codex/config.toml',
+    );
+    expect(shortenHomePath('/tmp/demo-home-other/.codex/config.toml', '/tmp/demo-home')).toBe(
+      '/tmp/demo-home-other/.codex/config.toml',
+    );
 
     expect(formatStandaloneSummary([])).toBe('');
     const makeSrv = (id: string, name: string) => ({

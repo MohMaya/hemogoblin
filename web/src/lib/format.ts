@@ -109,7 +109,13 @@ export function formatClientStatus(status: ClientStatus): string {
   }
 }
 
-export function shortenHomePath(path: string): string {
+export function shortenHomePath(path: string, homeDir?: string): string {
+  if (homeDir) {
+    const trimmed = homeDir.replace(/\/+$/, '');
+    if (trimmed.length > 0 && path.startsWith(`${trimmed}/`)) {
+      return `~/${path.slice(trimmed.length + 1)}`;
+    }
+  }
   return path
     .replace(/^\/Users\/[^/]+\//, '~/')
     .replace(/^\/home\/[^/]+\//, '~/')
