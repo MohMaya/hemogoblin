@@ -9,41 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The Mac app releases graphics resources when the window closes. Debug profiles include the process’s physical memory footprint on macOS.
-
-- Recover from a busy gateway port automatically or retry from the Mac menu bar or Overview.
-
-- Clients connecting at login can wait for the initial tool list and receive live catalog changes over HTTP.
-
-- The Mac menu bar keeps the gateway available after you close the window. Check tool count, copy the MCP URL, reopen Hemogoblin, or turn off automatic startup at login.
-
-- Finder launches can find local connectors in common macOS install folders. Repair a missing program in Servers without recreating the account.
-- A Mac disk image with an Applications shortcut and a Retina installation guide. The build verifies that the copied app works after the disk image is ejected.
-- **Apple Silicon macOS (`arm64`, macOS 15+) as primary target:** native Darwin RSS telemetry (`std.perf.rss_bytes()` / `std.perf.peak_rss_bytes()` + `proc_pid_rusage` for child PIDs), `scripts/build-macos.sh` (builds `target/hemogoblin`, packages & ad-hoc signs `target/Hemogoblin.app`, generates `AppIcon.icns`, supports `--dev`, `--skip-tests`, `--no-app`, `--install`, `--open`), `Makefile`, and primary `macos-15` CI job alongside secondary `linux-x86_64`.
-- **Debug & Profiling Mode:** `--debug`, `--debug-log PATH`, `HEMOGOBLIN_DEBUG=1`, `HEMOGOBLIN_DEBUG_LOG`, `[gateway]` `debug`/`debug_log`/`debug_capacity` settings, `src/gateway/debug.blood` (`DebugSpan` timing/heap alloc/byte/buffer-copy counters, redacted NDJSON trace ring, per-op `p50`/`p95`/`max` profiler), instrumentation across gateway/HTTP/stdio/watch/UI workflows, and `GET /api/debug/profile`, `GET /api/debug/events`, `POST /api/debug/reset` endpoints.
-- **Accounts and sign-in.** Add a second account with a separate tool prefix and filters. Open the sign-in link in a chosen browser profile from the app or with `hemogoblin auth login <id> --no-browser`. The CLI checks the connector after sign-in and reports unavailable servers separately from empty tool lists.
-- **MCP compatibility.** OAuth discovery, dynamic registration, PKCE, token refresh, private account storage, legacy protocol fallback and server-specific resource templates.
-- **macOS Dock/app icon & sidebar brand logo:** `native/macos_icon.m` CoreGraphics vector renderer matching the horned blood-droplet emblem from `docs/assets/cover.svg` (also updated in `docs/assets/logo.svg`) in Apple HIG rounded-tile proportions — powers multi-resolution `AppIcon.icns` in `target/Hemogoblin.app`, runtime `NSApplication.applicationIconImage` for bare CLI launches, and a pure-Blood vector canvas logo in the sidebar header. `make run` / `make debug` now launch through `target/Hemogoblin.app/Contents/MacOS/hemogoblin` on Apple Silicon macOS.
-- **Debug-mode performance & UX fixes:** eliminated `watch_config_loop` self-trigger feedback loop on debug trace JSONL logs (`classify_watch_batch` + ignore patterns), parallelized `GatewayEngine.connect_all` via `scope { fork { ... } }`, added OpenCode nested `mcp.servers.<id>` import support, and replaced `redact_preview` scanning with a zero-allocation `find_bearer_ascii` fast path (**32.5× speedup** in `blood bench`).
-- **Hot-path benchmarks & debug tests:** `tests/debug_tests.blood`, `tests/oauth_tests.blood`, and `tests/bench_hotpaths.blood` (`blood bench`: `glob_match`, `redact_preview`, `route_table_build`, `strip_jsonc`, `ui_draw_overview`).
-- **JSONC & Antigravity importer:** string-literal-aware `strip_jsonc` for OpenCode `opencode.jsonc`, `serverUrl` + `Antigravity` support (`~/.gemini/config/mcp_config.json`), macOS-first VS Code config discovery, 5-client Overview snippet switcher, and parent-directory creation in `save_config`.
-- **macOS default config fallback:** resolves `~/Library/Application Support/Hemogoblin/hemogoblin.toml` (then `~/.config/hemogoblin/hemogoblin.toml`) when `./hemogoblin.toml` is absent.
-- Custom cover banner, UI preview visuals, vector emblem, and OSS community templates (`CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, issue and PR templates).
-
-### Fixed
-- Tool switches now apply the selected state once, even if clicks arrive twice. Turning a tool back on removes duplicate exclusions for that account and preserves broader filter rules.
-- Copied client configurations keep using the running HTTP address until restart. Settings shows the saved address alongside it, and `/api/status` reports when a restart is needed.
-- Launching Hemogoblin through `PATH` now gives desktop clients the executable’s full path, even when they start in another folder.
-- The Servers list keeps long account names on separate rows. Keyboard focus returns to the opening button when you cancel setup, and validation errors appear beside their fields.
-- When a local stdio server disconnects during a request, the gateway withdraws its tools and honors `auto_restart` independently of file watching. The interrupted action is never replayed.
-- Replacing a connector while a request is running can no longer restore the previous connection when its reply arrives. Hemogoblin tells the client to check the original account before retrying.
-- Stdio clients now receive tool-list changes while idle when hot reload is enabled. The HTTP and stdio bridges reuse the validated catalog after each change.
-- A browser approval no longer claims the server is connected before sign-in finishes. The CLI checks that the server responds, including when it has zero tools.
-- Canceling a replacement sign-in keeps the current account connected. Saving and removing accounts now report file errors and preserve malformed account files.
-- Servers that deny permission no longer trigger an automatic token refresh. An expired session still gets one refresh attempt when available.
+- **Native macOS `WKWebView` + `NSPopover` shell & Linear-class Control UI:** Replaced the `pkg/ui` renderer with a native AppKit/WebKit shell (`native/macos_webview.{h,m}`) hosting a Strict TypeScript / React 19 / Vite 8 / Tailwind CSS v4 frontend (`web/`, ~223 KiB gzipped, zero `any` / zero `as ` casts, 25 Bun unit/contrast tests). Includes 5 views (**Clients**, **Connections**, **Tools**, **Activity**, **Settings**), `⌘K` Command Palette, System/Dark/Light appearance, optional `hide_dock_when_closed`, native folder picker (`NSOpenPanel`), Reveal in Finder, and a fast menu-bar `NSPopover`.
+- **1-click Connect & Migrate across 9 AI clients:** Expanded discovery, import, and bidirectional config patching (`src/config/client_sync.blood`, `src/config/importer.blood`) to **OpenCode**, **Claude Desktop**, **Claude Code**, **Cursor**, **VS Code**, **Codex**, **Windsurf**, **Zed**, and **Antigravity** with comment-preserving JSONC/TOML diffs, workspace-bound server detection, automatic `0600` `.bak` backups, and 1-click restore.
+- **Single-daemon `stdio` bridge & Unix IPC (`native/daemon_ipc.{h,c}`):** `hemogoblin stdio` now bridges over a private `0600` `AF_UNIX` socket (`daemon.sock`) to the single running daemon (auto-starting it when absent and enforcing a single-instance `daemon.lock` with second-instance `focus_window`), so stdio clients share pooled upstreams, OAuth sessions, hot reloads, and `--profile` routing with HTTP clients. Added `--standalone` for isolated in-process stdio execution.
+- **Profiles & Dynamic Tool Discovery (`src/gateway/profiles.blood`):** Added `schema_version = 1`, `default_profile`, and `[profiles.<name>]` supporting both `mode = "explicit"` (curated tool subsets via `/mcp/<profile>` or `--profile`) and `mode = "dynamic"` (exposing only `hemo_search_tools` and `hemo_call_tool` at ~357 prompt tokens).
+- **Top-20 Official Connector Catalog (`src/gateway/catalog.blood`):** Curated one-click templates for Linear, GitHub, Notion, Slack, Figma, Sentry, Stripe, Supabase, Cloudflare, Context7, Filesystem, Postgres, SQLite, Playwright, Fetch, Memory, Brave Search, Atlassian / Jira, Google Drive, and Datadog.
+- **Tool Rug-Pull Guard & usage-aware pruning (`src/gateway/router.blood`):** Persists SHA-256 fingerprints of `(name, description, input_schema)` in `tool-hashes.json` (`0600`) to detect silent upstream tool schema mutations (**Schema changed** alerts), validates LLM tool-name rules (`^[a-zA-Z0-9_-]{1,64}$`), and tracks per-tool usage for unused-tool pruning.
+- **Activity Inspector with client attribution & replay:** Records client attribution on inbound HTTP/stdio calls and supports one-click **Replay**, **Open connection**, and **Disable tool** from the Activity view.
+- **Opt-in `--web` browser Control UI:** Serves the bundled `web/dist/` SPA and token-gated `/api/control/rpc` + `/api/control/events` SSE over loopback HTTP (opt-in on macOS, automatic for `hemogoblin ui` on Linux).
+- **Expanded CLI:** Added `status`, `doctor`, `logs` (`--lines`), `restart`, `clients` (`list|connect|disconnect|backups|restore`), `install-cli` (`--out`, `--force`), `auth refresh <id>`, global `--profile`, `--standalone`, `--web`, `--require-auth`, and `--json` flags, plus login-shell `PATH` resolution (`native/executable.c`).
+- **OAuth 2.1 enhancements:** Added Client ID Metadata Document support (`oauth_client_metadata_url`), fixed callback port (`oauth_redirect_port`), singleflight token refresh (`OAuthRefreshGate`), and Developer-ID-gated macOS Keychain storage (`native/macos_keychain.m`) with `0600` file fallback on dev/unsigned builds.
+- **Distribution & packaging:** Added automated Developer ID signing/notarization/stapling script (`scripts/sign-and-notarize.sh`) and Homebrew Cask template (`packaging/homebrew/hemogoblin.rb`).
+- **Expanded test suite:** Grew Blood coverage to **133** automated tests (`client_sync_tests`, `control_api_tests`, `e2e_mcp_tests`, `security_cli_tests`, plus expanded config/importer/oauth/router/telemetry/gateway tests) alongside **25** Bun frontend tests and updated `bench_dynamic_search_tools` hot-path microbenchmark.
+- **Apple Silicon macOS (`arm64`, macOS 15+) & menu-bar lifecycle:** Native Darwin RSS & `physical_footprint_kb` telemetry (`proc_pid_rusage`), `scripts/build-macos.sh`, `Makefile`, CoreGraphics `AppIcon.icns` generator (`native/macos_icon.m`), macOS disk image builder (`scripts/archive-macos.py`), automatic busy-port recovery, Finder `PATH` resolution, and `--debug` profiling (`GET /api/debug/profile`, `/api/debug/events`, `POST /api/debug/reset`).
 
 ### Changed
-- Reorganized repository layout into `src/` (`config/`, `gateway/`, `ui/`, `main.blood`), `tests/`, and `examples/`.
+
+- **Modularized Blood gateway engine:** Split `src/gateway/gateway.blood` into focused modules (`engine`, `dispatch`, `router`, `profiles`, `catalog`, `control_api`, `http_server`, `streams`, `stdio_server`, `upstream`, `connect`, `mutations`, `oauth`, `oauth_worker`, `telemetry`, `debug`, `watcher`) and removed legacy `src/ui/` and `tests/ui_tests.blood`.
+- **Async HTTP dispatch & stream pool:** Offloaded inbound HTTP MCP tool/resource/prompt dispatches onto worker threads so slow upstreams do not block the event loop or health probes, while recording truthful end-to-end latencies and client attribution.
+- Reorganized repository layout into `src/` (`config/`, `gateway/`, `main.blood`), `native/`, `web/`, `packaging/`, `scripts/`, `tests/`, and `examples/`.
+
+### Fixed
+
+- Resolved implicit `default` profile handling when custom `[profiles.*]` exist without an explicit `[profiles.default]` block.
+- Fixed clean `SIGINT`/`SIGTERM` shutdown across native `WKWebView`, `--web`, and `serve` modes so daemon locks, sockets, and child processes drain promptly with exit code `0`.
+- Fixed `resolve_web_dist_dir` lookup when launching `--web` from outside the repository root (resolves `Contents/Resources/web` relative to the executable).
+- Drained `stdio` crash retries deterministically and enforced `auto_restart` independently of file watching without replaying interrupted calls.
+- Prevented late responses from a replaced upstream connection from restoring stale state or tool inventories.
+- Fixed double-click tool toggle races, preserved broader filter rules when re-enabling exact `disabled_tools`, and ensured live catalog notifications reach idle `stdio` and streaming HTTP clients.
+- Fixed `watch_config_loop` self-trigger feedback loops on config saves and debug trace logs, and ensured OAuth sign-in verifies live connectivity and distinguishes `403` permission denials from expired sessions.
+
+### Security
+
+- **In-process macOS control plane:** Desktop macOS UI communicates exclusively over `WKScriptMessageHandlerWithReply` with bundled `hemo://app/` assets — zero TCP control-plane mutation endpoints are exposed by default.
+- **Per-launch 256-bit `--web` control token:** Opt-in `--web` mode gates `/api/control/rpc` and `/api/control/events` with a fresh 256-bit constant-time-verified bearer token.
+- **HTTP DNS-rebinding & CSRF hardening:** Every HTTP route validates `Host` (rejecting missing, duplicate, non-loopback, or mismatched-port headers), `Origin`, and `Sec-Fetch-Site` (`cross-site`/`same-site` blocked), and adds `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **Fail-closed non-loopback & `--require-auth` enforcement:** Refuses binding non-loopback addresses (`0.0.0.0`, `::`, LAN IPs) without a configured bearer token; added `auth_token_required = true` / `--require-auth` for loopback bearer auth.
+- **OAuth SSRF & private storage hardening:** Enforced dial-time SSRF guards on OAuth discovery/token endpoints, strict `0600`/`0700` file/socket/backup permissions (`native/private_file.c`), and Developer-ID-signed macOS Keychain gating.
 
 ## [0.1.0] - 2026-12-30
 
