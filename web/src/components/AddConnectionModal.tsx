@@ -18,6 +18,7 @@ import {
   catalogCategoryToGroup,
   deriveAccountToolPrefix,
   formatLatencyUs,
+  joinShellArguments,
   pluralize,
   shortenHomePath,
   smartParseServerInput,
@@ -298,7 +299,7 @@ export function AddConnectionModal() {
       setUrlValue(parsed.url);
     } else {
       setCommandValue(parsed.command);
-      setArgsText(parsed.args.join(' '));
+      setArgsText(joinShellArguments(parsed.args));
     }
     if (!nameEdited) {
       setDisplayName(parsed.derivedName);

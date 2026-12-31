@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { catalogForUrl, catalogHeaders } from '../lib/catalogSetup';
 import { SPRING_PILL } from '../lib/motion';
 import {
   buildConnectionsSidebarItems,
@@ -31,6 +32,7 @@ import {
   displayConnectionTitle,
   formatAuthKind,
   formatLatencyUs,
+  joinShellArguments,
   formatServerStatus,
   formatTokens,
   pluralize,
@@ -143,6 +145,7 @@ export function ConnectionsView() {
   const {
     rpc,
     connectionGroups,
+    catalog,
     toolsData,
     connectionSelection,
     selectedConnectionSubtab,
@@ -280,7 +283,7 @@ export function ConnectionsView() {
     } else {
       setDraftUrl('');
       setDraftCommand(selectedAccount.transport.command);
-      setDraftArgs(selectedAccount.transport.args.join(' '));
+      setDraftArgs(joinShellArguments(selectedAccount.transport.args));
       setDraftCwd(selectedAccount.transport.cwd ?? '');
       setRepairCmd(selectedAccount.transport.command);
     }
@@ -641,13 +644,10 @@ export function ConnectionsView() {
     if (acct.transport.kind === 'http') {
       const nextUrl = draftUrl.trim();
       if (!nextUrl) return;
-      const headersInput: readonly SecretEntryInput[] =
-        overrideHeaders ??
-        acct.transport.headers.map((h) => ({
-          key: h.key,
-          value: h.value,
-          masked: h.masked,
-        }));
+      if (!overrideHeaders && nextUrl === acct.transport.url) return;
+      const headersInput = overrideHeaders
+        ? catalogHeaders(catalog, nextUrl, overrideHeaders)
+        : acct.transport.headers.map(({ key, value, masked }) => ({ key, value, masked }));
       void commitServerPatch(acct, {
         id: acct.id,
         transport: {
@@ -663,8 +663,10 @@ export function ConnectionsView() {
     } else {
       const nextCmd = draftCommand.trim();
       if (!nextCmd) return;
-      const nextArgs = splitShellArguments(draftArgs);
+      const unchangedArgs = draftArgs === joinShellArguments(acct.transport.args);
+      const nextArgs = unchangedArgs ? acct.transport.args : splitShellArguments(draftArgs);
       const nextCwd = (overrideCwd ?? draftCwd).trim() || null;
+      if (!overrideEnv && unchangedArgs && nextCmd === acct.transport.command && nextCwd === acct.transport.cwd) return;
       const envInput: readonly SecretEntryInput[] =
         overrideEnv ??
         acct.transport.env.map((e) => ({
@@ -1195,7 +1197,7 @@ export function ConnectionsView() {
                       ? selectedAccount.transport.url
                       : `${selectedAccount.transport.command}${
                           selectedAccount.transport.args.length > 0
-                            ? ` ${selectedAccount.transport.args.join(' ')}`
+                            ? ` ${joinShellArguments(selectedAccount.transport.args)}`
                             : ''
                         }`;
                   const endpointLabel =
@@ -1721,6 +1723,11 @@ export function ConnectionsView() {
                           <div className="mb-1.5 type-meta font-medium text-ink-secondary">
                             HTTP headers &amp; secrets
                           </div>
+                          {catalogForUrl(catalog, selectedAccount.transport.url)?.auth_header === 'Authorization' && (
+                            <p className="mb-2 type-meta text-ink-muted">
+                              To replace a token, paste the new value. Hemogoblin adds the Bearer prefix.
+                            </p>
+                          )}
                           <KeyValueEditor
                             entries={selectedAccount.transport.headers}
                             keyPlaceholder="Header name"

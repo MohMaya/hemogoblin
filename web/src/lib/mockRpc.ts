@@ -23,6 +23,7 @@ import type {
   ToolItem,
 } from '../types/protocol';
 import catalog from './catalog.json';
+import { catalogForUrl } from './catalogSetup';
 import { decodeListCatalogResult } from './decoders';
 import {
   formatLatencyUs,
@@ -85,14 +86,6 @@ interface UndoEntry {
 }
 
 const OFFICIAL_CATALOG = decodeListCatalogResult(catalog).connectors;
-
-function catalogForUrl(url: string) {
-  const endpoint = url.trim().replace(/\/+$/, '');
-  return OFFICIAL_CATALOG.find(
-    (connector) => connector.default_url?.replace(/\/+$/, '') === endpoint ||
-      connector.endpoints.some((option) => option.url.replace(/\/+$/, '') === endpoint),
-  );
-}
 
 function readSecretInputs(value: unknown): SecretEntryInput[] | undefined {
   if (!Array.isArray(value)) return undefined;
@@ -2183,7 +2176,7 @@ export function createMockRpcTransport(): MockRpcHandle {
         } catch {
           return err('validation_error', 'Enter a valid http:// or https:// URL.', 'url');
         }
-        const catalogMatch = catalogForUrl(url);
+        const catalogMatch = catalogForUrl(OFFICIAL_CATALOG, url);
         const requiresOauth = !catalogMatch || catalogMatch.auth_hint === 'oauth';
         const derivedId = catalogMatch ? catalogMatch.slug : slugifyIdentifier(hostLabel);
         return ok({
@@ -2226,7 +2219,7 @@ export function createMockRpcTransport(): MockRpcHandle {
           });
         }
         const url = isHttp && 'url' in tr && typeof tr.url === 'string' ? tr.url : '';
-        const connector = catalogForUrl(url);
+        const connector = catalogForUrl(OFFICIAL_CATALOG, url);
         const requiresOauth = isHttp && (!connector || connector.auth_hint === 'oauth');
         return ok({
           ok: true,
@@ -2282,7 +2275,7 @@ export function createMockRpcTransport(): MockRpcHandle {
         pushUndo(undoLabel);
         const transport = transportFromInput(input);
         const isHttp = transport.kind === 'http';
-        const connector = isHttp ? catalogForUrl(transport.url) : undefined;
+        const connector = isHttp ? catalogForUrl(OFFICIAL_CATALOG, transport.url) : undefined;
         const startOauth = isHttp && Boolean(paramsObj.start_oauth) && (!connector || connector.auth_hint === 'oauth');
         let authKind: ConnectionAccount['auth_kind'] = 'none';
         let authStatus: ConnectionAccount['auth_status'] = 'not_required';
@@ -2820,7 +2813,7 @@ export function createMockRpcTransport(): MockRpcHandle {
           connectors: OFFICIAL_CATALOG.map((connector) => ({
             ...connector,
             already_configured: servers.some(({ transport }) => {
-              if (transport.kind === 'http') return catalogForUrl(transport.url) === connector;
+              if (transport.kind === 'http') return catalogForUrl(OFFICIAL_CATALOG, transport.url) === connector;
               const pkg = connector.default_args.find(
                 (arg) => !arg.startsWith('-') && !arg.includes('=') && arg !== 'npx',
               );

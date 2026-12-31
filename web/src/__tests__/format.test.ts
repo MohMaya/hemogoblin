@@ -16,6 +16,8 @@ import {
   prettyJson,
   shortenHomePath,
   smartParseServerInput,
+  joinShellArguments,
+  splitShellArguments,
   stripToolPrefix,
   tokenizeJson,
   validateGatewayHost,
@@ -24,6 +26,11 @@ import {
 } from '../lib/format';
 
 describe('Microcopy and formatting helpers', () => {
+  test('local command edits preserve empty arguments and paths with quotes or spaces', () => {
+    const args = ['--db', "/tmp/My Data/O'Brien.db", '', 'a"b', 'path\\to', 'a\tb', '$HOME'];
+    expect(splitShellArguments(joinShellArguments(args))).toEqual(args);
+  });
+
   test('pluralize handles singular, zero, and plural cleanly', () => {
     expect(pluralize(1, 'tool')).toBe('1 tool');
     expect(pluralize(0, 'tool')).toBe('0 tools');

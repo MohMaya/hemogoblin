@@ -255,6 +255,12 @@ export function titleCaseWord(word: string): string {
   return lower.charAt(0).toUpperCase() + lower.slice(1);
 }
 
+export function joinShellArguments(args: readonly string[]): string {
+  return args.map((arg) =>
+    /^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`,
+  ).join(' ');
+}
+
 export function splitShellArguments(raw: string): string[] {
   const out: string[] = [];
   let current = '';

@@ -1,5 +1,5 @@
 import { deriveAccountToolPrefix, formatAuthHint } from './format';
-import type { CatalogConnector, RpcMethodMap } from '../types/protocol';
+import type { CatalogConnector, RpcMethodMap, SecretEntryInput } from '../types/protocol';
 
 export function searchCatalog(connectors: readonly CatalogConnector[], search: string) {
   const query = search.trim().toLowerCase();
@@ -25,6 +25,34 @@ export function catalogAuthSummary(connector: CatalogConnector): string {
   }
   if (connector.auth_hint === 'oauth' && !connector.sign_in_verified) return 'OAuth · Preview';
   return local ? 'Local' : formatAuthHint(connector.auth_hint);
+}
+
+export function catalogForUrl(catalog: readonly CatalogConnector[], url: string) {
+  const endpoint = url.trim().replace(/\/+$/, '');
+  return catalog.find(
+    (connector) => connector.default_url?.replace(/\/+$/, '') === endpoint ||
+      connector.endpoints.some((option) => option.url.replace(/\/+$/, '') === endpoint),
+  );
+}
+
+function catalogHeaderValue(header: string, input: string): string {
+  const value = input.trim();
+  if (header.toLowerCase() !== 'authorization' || !value || /\s/.test(value)) return value;
+  return `Bearer ${value}`;
+}
+
+export function catalogHeaders(
+  connectors: readonly CatalogConnector[],
+  url: string,
+  headers: readonly SecretEntryInput[],
+): readonly SecretEntryInput[] {
+  const key = catalogForUrl(connectors, url)?.auth_header?.toLowerCase();
+  if (!key) return headers;
+  return headers.map((entry) =>
+    entry.masked || entry.key.toLowerCase() !== key
+      ? entry
+      : { ...entry, value: catalogHeaderValue(key, entry.value) },
+  );
 }
 
 export function buildCatalogSetup(
@@ -60,7 +88,7 @@ export function buildCatalogSetup(
         kind: 'http',
         url,
         headers: credential && header
-          ? [{ key: header, value: header.toLowerCase() === 'authorization' ? `Bearer ${credential}` : credential }]
+          ? [{ key: header, value: catalogHeaderValue(header, credential) }]
           : undefined,
       },
     };

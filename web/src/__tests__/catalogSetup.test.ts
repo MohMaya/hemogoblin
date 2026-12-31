@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import catalog from '../lib/catalog.json';
-import { buildCatalogSetup, catalogAuthSummary, searchCatalog } from '../lib/catalogSetup';
+import { buildCatalogSetup, catalogAuthSummary, catalogHeaders, searchCatalog } from '../lib/catalogSetup';
 import { decodeListCatalogResult } from '../lib/decoders';
 
 const { connectors } = decodeListCatalogResult(catalog);
@@ -148,6 +148,21 @@ describe('catalog setup', () => {
       cwd: null,
       env: [{ key: 'MEMORY_FILE_PATH', value: '/Users/Example/My Memory/memory.jsonl' }],
     });
+  });
+
+  test('replacing a catalog token uses the same header format and preserves unrelated values', () => {
+    const region = 'https://mcp.datadoghq.eu/v1/mcp';
+    const raw = { key: 'Authorization', value: 'replacement' };
+    const formatted = { ...raw, value: 'Bearer replacement' };
+    const masked = { ...raw, value: '••••••••', masked: true };
+    expect(catalogHeaders(connectors, region, [raw])).toEqual([formatted]);
+    expect(catalogHeaders(connectors, region, [formatted])).toEqual([formatted]);
+    expect(catalogHeaders(connectors, region, [masked])).toEqual([masked]);
+    expect(catalogHeaders(connectors, region + '/custom', [raw])).toEqual([raw]);
+    expect(catalogHeaders(connectors, context7Url, [{ ...raw, value: 'Basic example' }]))
+      .toEqual([{ ...raw, value: 'Basic example' }]);
+    const apiKey = { key: 'x-api-key', value: 'replacement' };
+    expect(catalogHeaders(connectors, 'https://mcp.exa.ai/mcp', [apiKey])).toEqual([apiKey]);
   });
 
   test('uses the selected Datadog region with a required bearer token', () => {
