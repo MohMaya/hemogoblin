@@ -1,8 +1,56 @@
 namespace hemogoblin
 
+priv fn watch_path_basename(path: str) -> str {
+    let bytes: [u8] = path
+    let last_slash: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' || bytes[i] == '\\' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) if idx + 1u64 < path.len() => path[(idx + 1u64)..path.len()].clone()
+        _ => path.clone()
+    }
+}
+
+priv fn watch_is_ignored_internal_file(norm_path: str) -> bool {
+    let base = watch_path_basename(norm_path)
+    base == "oauth-tokens.json"
+        || base == "oauth-tokens.json.lock"
+        || base.starts_with("oauth-tokens.json.tmp.")
+        || base == "gateway-token"
+        || base.starts_with("gateway-token.tmp.")
+        || base == "daemon.sock"
+        || base == "daemon.lock"
+        || base == "tool-hashes.json"
+        || base.starts_with("tool-hashes.json.tmp.")
+        || base.ends_with(".lock")
+        || base.ends_with(".bak")
+        || base.contains(".tmp.")
+}
+
+priv fn watch_paths_match_exact(norm_event_path: str, norm_target: str) -> bool {
+    if norm_event_path == norm_target {
+        return true
+    }
+    // If target is a relative path (e.g. "hemogoblin.toml" or "sub/hemogoblin.toml")
+    // and the watcher emits an absolute path, require a path-separator boundary before it
+    // so "foo-hemogoblin.toml" NEVER false-matches "hemogoblin.toml".
+    if !norm_target.starts_with("/") && norm_event_path.len() > norm_target.len() {
+        let prefix_len = norm_event_path.len() - norm_target.len()
+        if norm_event_path.ends_with(norm_target) && norm_event_path.byte(prefix_len - 1u64) == '/' {
+            return true
+        }
+    }
+    false
+}
+
 /// Classifies a batch of watched file paths against `config_path`, ignoring `debug_log_path`
-/// so writing debug traces inside the watched directory never causes a feedback loop.
-/// Returns `(config_matched, non_debug_event_count)`.
+/// and Hemogoblin's own internal runtime files (`oauth-tokens.json`, `gateway-token`,
+/// `daemon.sock`, `daemon.lock`, `.lock`, `.bak`, `.tmp.*`) so internal writes never trigger
+/// feedback loops or redundant reloads.
+/// Returns `(config_matched, non_ignored_event_count)`.
 pub fn classify_watch_batch(
     paths: [str],
     config_path: str,
@@ -17,32 +65,42 @@ pub fn classify_watch_batch(
     let relevant: u64 = 0u64
     for p in paths {
         let norm_p = std.path.normalize(p)
-        let is_dbg = match (norm_dbg, debug_log_path) {
-            (.Some(nd), .Some(raw_d)) => norm_p == nd || p.ends_with(raw_d) || p.ends_with(nd)
-            _ => false
+        let is_dbg = match norm_dbg {
+            .Some(nd) => watch_paths_match_exact(norm_p, nd)
+            .None => false
         }
-        if is_dbg {
+        if is_dbg || watch_is_ignored_internal_file(norm_p) {
             continue
         }
         relevant = relevant + 1u64
-        if norm_p == norm_target || p.ends_with(config_path) {
+        if watch_paths_match_exact(norm_p, norm_target) {
             matched = true
         }
     }
     (matched, relevant)
 }
 
-priv fn path_basename(path: str) -> str {
-    let bytes: [u8] = path
-    let last_slash: Option<u64> = .None
-    for i in 0..bytes.len() {
-        if bytes[i] == '/' {
-            last_slash = .Some(i)
-        }
+/// Returns true when the disk config at `config_path` is already semantically identical to the
+/// engine's active persisted config and there is no pending reload error to clear.
+/// Suppresses redundant reloads and `list_changed` broadcasts after UI / internal saves.
+pub fn is_noop_config_self_write(eng: GatewayEngine, config_path: str) -> bool needs { std.sys.Fs } {
+    let loaded = match try load_config(config_path) {
+        .Ok(c) => c
+        .Err(_) => return false
     }
-    match last_slash {
-        .Some(idx) if idx + 1u64 < path.len() => path[(idx + 1u64)..path.len()].clone()
-        _ => path.clone()
+    let loaded_json = encode_json(loaded)
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if st.last_reload_error.is_some() {
+            return false
+        }
+        let disk = st.config.clone_val()
+        if st.saved_settings is .Some(original) {
+            if st.launch.host.is_some() { disk.gateway.host = original.host.clone() }
+            if st.launch.port.is_some() { disk.gateway.port = original.port }
+            if st.launch.debug { disk.gateway.debug = original.debug }
+            if st.launch.debug_log.is_some() { disk.gateway.debug_log = original.debug_log.clone() }
+        }
+        encode_json(disk) == loaded_json
     }
 }
 
@@ -80,9 +138,13 @@ pub fn watch_config_loop(
     let initial_dbg_log: Option<str> = std.sync.Shared.with_mutex(eng.state) { mut st =>
         st.debug.log_path.clone()
     }
-    let ignore_rules: Vec<str> = [".git", "target", ".blood", "node_modules", "*.jsonl"]
+    let ignore_rules: Vec<str> = [
+        ".git", "target", ".blood", "node_modules", "*.jsonl",
+        "oauth-tokens.json", "oauth-tokens.json.lock", "gateway-token",
+        "daemon.sock", "daemon.lock", "tool-hashes.json", "*.lock", "*.bak",
+    ]
     if initial_dbg_log is .Some(dp) {
-        let base = path_basename(dp.trim())
+        let base = watch_path_basename(dp.trim())
         if !base.is_empty() && !ignore_rules.contains(base) {
             ignore_rules.push(base)
         }
@@ -120,8 +182,14 @@ pub fn watch_config_loop(
                 classify_watch_batch(batch_paths.view_of(), config_path, initial_dbg_log)
             }
             if hit && (std.sync.Shared.with_mutex(eng.state) { mut st => st.config.gateway.hot_reload }) {
-                if eng.reload_from_disk_with_env(config_path, parent_env) && wake is .Some(waker) {
-                    waker.wake()
+                if is_noop_config_self_write(eng, config_path) {
+                    if dbg_on {
+                        eng.record_debug("watch", "watch.self_write_suppressed", config_path, "ok", sp.finish(), "unchanged")
+                    }
+                } else {
+                    if eng.reload_from_disk_with_env(config_path, parent_env) && wake is .Some(waker) {
+                        waker.wake()
+                    }
                 }
             }
             if dbg_on && (hit || relevant > 0u64) {
@@ -135,7 +203,7 @@ pub fn watch_config_loop(
     w.close()
 }
 
-/// Thread entry helper for the config hot-reload watcher; provides stateful TLS and HTTP client layers inside the worker frame.
+/// Thread entry helper for the config hot-reload watcher; provides stateful TLS and per-target SSRF-safe HTTP client layers inside the worker frame.
 pub fn run_watch_worker(
     eng: GatewayEngine,
     config_path: str,
@@ -145,7 +213,7 @@ pub fn run_watch_worker(
     defer { if move wake is .Some(waker) { waker.release() } }
     provide {
         tls.awslc.Live,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        SafeHttpClientFetch,
     } {
         watch_config_loop(eng, config_path, parent_env, wake)
     }

@@ -3,65 +3,197 @@ namespace hemogoblin
 pub const VERSION: str = "0.1.0"
 pub const DEFAULT_CONFIG_PATH: str = "hemogoblin.toml"
 
-priv fn help_text() -> str {
+/// Parsed CLI command, positional arguments, and global/command options.
+@derive(Eq, Show)
+pub struct CliParsedArgs {
+    pub subcommand: str = "ui"
+    pub positionals: Vec<str> = []
+    pub config: Option<str> = .None
+    pub host: Option<str> = .None
+    pub port_raw: Option<str> = .None
+    pub debug: bool = false
+    pub debug_log: Option<str> = .None
+    pub json: bool = false
+    pub standalone: bool = false
+    pub profile: Option<str> = .None
+    pub require_auth: bool = false
+    pub no_browser: bool = false
+    pub connect: bool = false
+    pub from: Option<str> = .None
+    pub file: Option<str> = .None
+    pub out: Option<str> = .None
+    pub write: bool = false
+    pub overwrite: bool = false
+    pub force: bool = false
+    pub lines_raw: Option<str> = .None
+    pub client: Option<str> = .None
+    pub auto_daemon: bool = false
+    pub help: bool = false
+    pub version: bool = false
+}
+
+priv fn cli_help_text() -> str {
     r#"Hemogoblin — One gateway for all your AI tools.
 An open-source, lightweight MCP gateway written in Blood.
 
 USAGE:
-  hemogoblin [COMMAND] [OPTIONS]
+  hemogoblin [OPTIONS] [COMMAND] [ARGS...]
 
 COMMANDS:
-  ui         Launch the native Hex-inspired desktop UI + HTTP gateway (default)
-  serve      Run the headless Streamable HTTP MCP gateway
-  stdio      Run the stdio MCP gateway bridge (logs to stderr only)
-  import     Import MCP servers from OpenCode, Claude Desktop, Cursor, VS Code, or Antigravity
-  auth       Manage OAuth 2.1 authentication (status | login <id> | logout <id>)
-  inspect    Show configured servers and RSS without starting them
-  init       Write a starter hemogoblin.toml configuration file
+  ui           Launch the native desktop UI + HTTP gateway (default)
+  serve        Run the headless Streamable HTTP MCP gateway + Unix IPC daemon
+  stdio        Bridge stdin/stdout MCP JSON-RPC to the running daemon (auto-starts daemon)
+  status       Show live daemon status, RSS, endpoint, and server health
+  doctor       Diagnose config, permissions, OAuth store, PATH, CLI symlink, and AI clients
+  logs         Show recent structured daemon/debug log lines
+  restart      Restart the running daemon cleanly for this config directory
+  clients      Inspect, connect/migrate, disconnect, or restore AI client configs (9 clients)
+  import       Import MCP servers from OpenCode, Claude, Cursor, VS Code, Codex, Windsurf, Zed, Antigravity
+  auth         Manage OAuth 2.1 authentication (status | login <id> | logout <id>)
+  inspect      Show configured servers and RSS without starting them (add --connect to probe)
+  init         Write a starter hemogoblin.toml configuration file
+  install-cli  Install ~/.local/bin/hemogoblin symlink pointing to this executable
 
-OPTIONS:
-  --config PATH     Config file path (.toml or .json, default: hemogoblin.toml)
-  --host HOST       Override bind host (e.g. 127.0.0.1 or 0.0.0.0)
+GLOBAL OPTIONS (accepted before or after subcommand; --flag=value supported):
+  --config PATH     Config file path (.toml or .json)
+  --host HOST       Override bind host (e.g. 127.0.0.1, ::1, or 0.0.0.0 with bearer token)
   --port PORT       Override bind port (default: 7420)
-  --no-browser      With auth login, print a link to open in your preferred browser profile
-  --connect         With inspect, start enabled servers and report tools and estimated tokens
-  --from SOURCE     Import source: auto | opencode | claude | cursor | vscode | antigravity
-  --file PATH       Specific client config JSON file to import
-  --out PATH        Output path for init or import (default: hemogoblin.toml)
-  --write           Write imported servers to --out config file
-  --overwrite       Overwrite existing server IDs when importing
+  --profile NAME    Select a named client profile for stdio / clients connect
+  --require-auth    Require Authorization: Bearer <token> even on loopback HTTP
+  --standalone      Run `stdio` as an isolated in-process gateway instead of bridging to the daemon
+  --json            Emit machine-readable JSON output
   --debug           Enable detailed structured logging & profiling (or HEMOGOBLIN_DEBUG=1)
   --debug-log PATH  Append NDJSON debug events to PATH (or HEMOGOBLIN_DEBUG_LOG=PATH)
+  --no-browser      With auth login, print a link to open in your preferred browser profile
+  --connect         With inspect, start enabled servers and report tools, tokens, and errors
+  --from SOURCE     Import source: auto | opencode | claude | cursor | vscode | codex | windsurf | zed | antigravity
+  --file PATH       Specific client config JSON/TOML file to import
+  --out PATH        Output path for init or import
+  --write           Apply changes in import or clients connect/disconnect
+  --overwrite       Overwrite existing file/server IDs in init or import
+  --lines N         Number of log lines to display in `logs` (default: 50)
+  --force           Replace existing regular file in `install-cli`
   -v, --version     Print version and exit
   -h, --help        Print this help text and exit
 "#
 }
 
-/// Option values can be literal paths like "--connect" or "--write".
-priv fn flag_index(args: [str], flag: str) -> Option<u64> {
-    let i: u64 = 0
-    while i < args.len() {
-        if args[i] == flag { return .Some(i) }
-        match args[i] {
-            "--config" | "--debug-log" | "--file" | "--from" | "--host" | "--out" | "--port" => i += 2
-            _ => i += 1
+priv fn cli_split_flag_eq(arg: str) -> (str, Option<str>) {
+    if arg.starts_with("--") {
+        if (try arg.find_from("=", 2u64)) is .Ok(eq_idx) {
+            return (arg[0..eq_idx].clone(), .Some(arg[(eq_idx + 1u64)..arg.len()].clone()))
         }
     }
-    .None
+    (arg.clone(), .None)
 }
 
-priv fn flag_value(args: [str], flag: str) -> Option<str> {
-    if flag_index(args, flag) is .Some(i) && i + 1 < args.len() {
-        return .Some(args[i + 1].clone())
+/// Parses CLI arguments supporting global flags before or after subcommands, `--flag=value`,
+/// literal option values (such as `--config --connect`), and strict rejection of unknown flags.
+pub fn parse_cli_args(args: [str]) -> Result<CliParsedArgs, str> {
+    let out = CliParsedArgs {}
+    let i: u64 = 0u64
+    let literal_only = false
+    while i < args.len() {
+        let raw = args[i]
+        if literal_only {
+            out.positionals.push(raw.clone())
+            i = i + 1u64
+            continue
+        }
+        if raw == "--" {
+            literal_only = true
+            i = i + 1u64
+            continue
+        }
+        if raw == "-h" || raw == "--help" {
+            out.help = true
+            i = i + 1u64
+            continue
+        }
+        if raw == "-v" || raw == "--version" {
+            out.version = true
+            i = i + 1u64
+            continue
+        }
+        if !raw.starts_with("-") || raw == "-" {
+            out.positionals.push(raw.clone())
+            i = i + 1u64
+            continue
+        }
+        let (flag, eq_val) = cli_split_flag_eq(raw)
+        match flag {
+            "--debug" | "--json" | "--standalone" | "--require-auth" | "--no-browser"
+            | "--connect" | "--write" | "--overwrite" | "--force" | "--auto-daemon" => {
+                if eq_val.is_some() {
+                    return .Err("option '$flag' does not take a value")
+                }
+                match flag {
+                    "--debug" => out.debug = true
+                    "--json" => out.json = true
+                    "--standalone" => out.standalone = true
+                    "--require-auth" => out.require_auth = true
+                    "--no-browser" => out.no_browser = true
+                    "--connect" => out.connect = true
+                    "--write" => out.write = true
+                    "--overwrite" => out.overwrite = true
+                    "--force" => out.force = true
+                    "--auto-daemon" => out.auto_daemon = true
+                    _ => ()
+                }
+                i = i + 1u64
+            }
+            "--config" | "--host" | "--port" | "--debug-log" | "--profile"
+            | "--from" | "--file" | "--out" | "--lines" | "--client" => {
+                let val = match eq_val {
+                    .Some(v) => {
+                        i = i + 1u64
+                        v
+                    }
+                    .None => {
+                        if i + 1u64 >= args.len() {
+                            return .Err("option '$flag' requires a value")
+                        }
+                        let v = args[i + 1u64].clone()
+                        i = i + 2u64
+                        v
+                    }
+                }
+                match flag {
+                    "--config" => out.config = .Some(val)
+                    "--host" => out.host = .Some(val)
+                    "--port" => out.port_raw = .Some(val)
+                    "--debug-log" => out.debug_log = .Some(val)
+                    "--profile" => out.profile = .Some(val)
+                    "--from" => out.from = .Some(val)
+                    "--file" => out.file = .Some(val)
+                    "--out" => out.out = .Some(val)
+                    "--lines" => out.lines_raw = .Some(val)
+                    "--client" => out.client = .Some(val)
+                    _ => ()
+                }
+            }
+            _ => return .Err("unknown option '$raw' (run with --help)")
+        }
     }
-    .None
+    if !out.positionals.is_empty() {
+        out.subcommand = out.positionals[0].clone()
+    } else {
+        out.subcommand = "ui"
+    }
+    .Ok(out)
 }
 
-priv fn has_flag(args: [str], flag: str) -> bool {
-    flag_index(args, flag).is_some()
+priv fn cli_parse_port(raw: Option<str>) -> Option<u16> {
+    let .Some(value) = raw else { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(value.trim())
+    if parsed is .Some(port) && port > 0u64 && port <= 65535u64 {
+        .Some(port.to_u16())
+    } else {
+        .None
+    }
 }
 
-priv fn parse_import_source_flag(s: str) -> Option<ImportSource> {
+priv fn cli_parse_import_source_flag(s: str) -> Option<ImportSource> {
     match std.text.ascii_lower_str(s.trim()) {
         "opencode" => .Some(.OpenCode)
         "claude" | "claude-desktop" | "claude_desktop" => .Some(.ClaudeDesktop)
@@ -72,7 +204,8 @@ priv fn parse_import_source_flag(s: str) -> Option<ImportSource> {
     }
 }
 
-priv fn resolve_default_config_path() -> str needs { std.sys.Env, std.sys.Fs } {
+/// Resolves the canonical default configuration file path across all CLI commands and GUI.
+pub fn resolve_default_config_path() -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Fs.exists(DEFAULT_CONFIG_PATH) ?? false {
         return DEFAULT_CONFIG_PATH
     }
@@ -97,6 +230,29 @@ priv fn resolve_default_config_path() -> str needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
+priv fn cli_canonical_path(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(path) ?? std.path.normalize(path)
+}
+
+priv fn cli_self_executable() -> str needs { ProcessMetricsSys, std.sys.Fs, std.sys.Env } {
+    let raw = std.buf.filled<u8>(4096u64, 0u8)
+    let out = std.buf.slice_u8_mut(mut raw, 0u64, 4096u64)
+    let n = ProcessMetricsSys.executable_path(mut out)
+    if n > 0u64 && n <= out.len() {
+        let p = out[0..n].to_str() ?? ""
+        if !p.is_empty() {
+            return std.sys.Fs.resolve(p) ?? p.clone()
+        }
+    }
+    if std.os.argv0_bytes() is .Some(bytes) {
+        let prog = bytes.to_str() ?? "hemogoblin"
+        if prog.contains("/") {
+            return std.sys.Fs.resolve(prog) ?? prog
+        }
+    }
+    "hemogoblin"
+}
+
 /// Missing and unreadable are distinct. Never offer to save defaults over a broken file.
 pub fn load_or_default_config(path: str) -> Option<GatewayConfig> needs { std.sys.Fs, std.sys.Stdio } {
     let exists = std.sys.Fs.exists(path) catch {
@@ -106,8 +262,13 @@ pub fn load_or_default_config(path: str) -> Option<GatewayConfig> needs { std.sy
         }
     }
     if !exists { return .Some(GatewayConfig.default()) }
-    match try load_config(path) {
-        .Ok(cfg) => .Some(cfg)
+    match try load_config_with_warnings(path) {
+        .Ok((cfg, warnings)) => {
+            for w in warnings {
+                std.sys.Stdio.eprintln("hemogoblin: warning in '$path': $w")
+            }
+            .Some(cfg)
+        }
         .Err(e) => {
             std.sys.Stdio.eprintln("hemogoblin: cannot load '$path': ${e.message}")
             .None
@@ -115,34 +276,577 @@ pub fn load_or_default_config(path: str) -> Option<GatewayConfig> needs { std.sy
     }
 }
 
-priv fn cmd_init(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let out_path = flag_value(args, "--out") ?? DEFAULT_CONFIG_PATH
-    if (std.sys.Fs.exists(out_path) ?? false) && !has_flag(args, "--overwrite") {
-        std.sys.Stdio.eprintln("hemogoblin init: '$out_path' already exists (pass --overwrite to replace)")
-        return 1u8
-    }
-    match try std.sys.write_text(out_path, starter_toml()) {
-        .Ok(()) => {
-            std.sys.Stdio.eprintln("wrote starter config to $out_path")
-            0u8
+priv fn cli_env_truthy(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => match std.text.ascii_lower_str(v.trim()) {
+            "1" | "true" | "yes" | "on" => true
+            _ => false
         }
-        .Err(e) => {
-            std.sys.Stdio.eprintln("hemogoblin init: failed to write '$out_path': $e")
-            1u8
+        .None => false
+    }
+}
+
+priv fn cli_launch_options(parsed: CliParsedArgs) -> LaunchOptions needs { std.sys.Env } {
+    let opts = LaunchOptions {}
+    if parsed.host is .Some(h) {
+        opts.host = .Some(h.clone())
+    }
+    opts.port = cli_parse_port(parsed.port_raw)
+    if parsed.debug || cli_env_truthy("HEMOGOBLIN_DEBUG") {
+        opts.debug = true
+    }
+    if parsed.debug_log is .Some(dl) && !dl.trim().is_empty() {
+        opts.debug_log = .Some(dl.clone())
+        opts.debug = true
+    } else if std.sys.Env.var("HEMOGOBLIN_DEBUG_LOG") is .Some(dl) && !dl.trim().is_empty() {
+        opts.debug_log = .Some(dl)
+    }
+    opts
+}
+
+priv fn cli_explicit_bearer_token(cfg_path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Random, ProcessMetricsSys, DaemonIpcSys } {
+    if std.sys.Env.var("HEMOGOBLIN_AUTH_TOKEN") is .Some(t) && !t.trim().is_empty() {
+        return .Some(t.trim().clone())
+    }
+    if keychain_is_available() {
+        let acct = "gateway-token:${config_dir_for(cfg_path)}"
+        if keychain_load_secret("com.mohmaya.hemogoblin", acct) is .Some(kt) && !kt.trim().is_empty() {
+            return .Some(kt.trim().clone())
+        }
+        if load_or_create_gateway_token(gateway_token_path_for(cfg_path), true) is .Some(ft) {
+            let _ = keychain_store_secret("com.mohmaya.hemogoblin", acct, ft)
+            return .Some(ft)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Daemon IPC Client Helpers (AF_UNIX `daemon.sock`)
+// ============================================================================
+
+priv fn cli_ipc_send_command(sock_path: str, json_line: str, timeout_ms: i32 = 2000i32) -> Option<str> needs { DaemonIpcSys } {
+    let sb: [u8] = sock_path
+    let fd = DaemonIpcSys.connect_unix(sb)
+    if fd < 0i32 {
+        return .None
+    }
+    defer DaemonIpcSys.close_fd(fd)
+    let payload = if json_line.ends_with("\n") { json_line.clone() } else { "$json_line\n" }
+    let pb: [u8] = payload
+    if DaemonIpcSys.write_all(fd, pb) != 0i32 {
+        return .None
+    }
+    let raw = std.buf.filled<u8>(65536u64, 0u8)
+    let out = std.buf.slice_u8_mut(mut raw, 0u64, 65536u64)
+    let n = DaemonIpcSys.read_line(fd, mut out, timeout_ms)
+    if n > 0i64 && n.to_u64() <= out.len() {
+        let s: Option<str> = try out[0..n.to_u64()].to_str()
+        match s {
+            .Some(line) => .Some(line.trim().clone())
+            .None => .None
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn cli_notify_daemon_reload_oauth(cfg_path: str) needs { std.sys.Fs, DaemonIpcSys } {
+    let canon = cli_canonical_path(cfg_path)
+    let sock = daemon_socket_path_for(canon)
+    let _ = cli_ipc_send_command(sock, "{\"cmd\":\"reload_oauth\"}", 1500i32)
+}
+
+priv fn cli_write_line(fd: i32, line: str) -> bool needs { DaemonIpcSys } {
+    let with_nl = if line.ends_with("\n") { line.clone() } else { "$line\n" }
+    let b: [u8] = with_nl
+    DaemonIpcSys.write_all(fd, b) == 0i32
+}
+
+priv fn cli_flush_session_outbound(fd: i32, mut session: mcp.Session) -> bool needs { DaemonIpcSys } {
+    let msgs = session.take_outbound()
+    for msg in msgs {
+        let buf = std.bytes.Bytes.with_capacity(msg.bytes.len() + 1u64)
+        buf.push_bytes(msg.bytes.view_of())
+        buf.push_byte('\n')
+        if DaemonIpcSys.write_all(fd, buf.view_of()) != 0i32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cli_build_profile_catalog(st: GatewayState, profile: Option<str>) -> Result<mcp.Catalog, mcp.Error> {
+    let projected = if profile.is_some() {
+        st.config.apply_profile(profile)
+    } else {
+        st.config.clone_val()
+    }
+    let built = try build_route_table(projected, st.inventories)
+    match move built {
+        .Ok(b) => .Ok(b.catalog)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn cli_waits_for_initial_connect(line: str) -> bool {
+    let doc = match try std.json.Doc.parse(line) {
+        .Ok(d) => d
+        .Err(_) => return false
+    }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    let .Some(m) = root.get("method") else { return false }
+    match m.as_str() ?? "" {
+        "tools/list" | "tools/call" | "resources/list" | "resources/templates/list" | "resources/read" | "prompts/list" | "prompts/get" => true
+        _ => false
+    }
+}
+
+/// Handles one bridged `hemogoblin stdio` MCP JSON-RPC session over `daemon.sock`.
+priv fn cli_serve_unix_mcp_session(
+    eng: GatewayEngine,
+    client_fd: i32,
+    profile: Option<str>,
+    active_stdio: std.sync.Shared<std.sync.Atomic<u64>>,
+    daemon_cleaned_up: std.sync.Shared<std.sync.Atomic<bool>>,
+    auto_daemon: bool,
+) needs { std.sys.Fs, std.sys.Clock, http.Client, DaemonIpcSys } {
+    let _ = active_stdio.with { a => a.fetch_add(1u64, .AcqRel) }
+    let init_res = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let sess_cfg = mcp.Session.Config.new("hemogoblin", VERSION.clone())
+        sess_cfg.max_message_bytes = st.config.gateway.max_message_bytes
+        sess_cfg.tool_changes = .Notify
+        sess_cfg.resource_changes = .Notify
+        sess_cfg.prompt_changes = .Notify
+        match cli_build_profile_catalog(st, profile) {
+            .Ok(cat) => match try mcp.Session.new(move sess_cfg, move cat) {
+                .Ok(sess) => Result.Ok((sess, st.catalog_revision, st.config.gateway.max_message_bytes))
+                .Err(e) => Result.Err(e)
+            }
+            .Err(e) => Result.Err(e)
+        }
+    }
+    let (session, synced_rev, max_msg_bytes) = match move init_res {
+        .Ok(triple) => triple
+        .Err(_) => {
+            let prev = active_stdio.with { a => a.fetch_sub(1u64, .AcqRel) }
+            if auto_daemon && prev == 1u64 {
+                eng.request_stop()
+            }
+            DaemonIpcSys.close_fd(client_fd)
+            return
+        }
+    }
+
+    let cap: u64 = if max_msg_bytes > 262_144u64 { 262_144u64 } else if max_msg_bytes < 4096u64 { 4096u64 } else { max_msg_bytes }
+    let line_raw = std.buf.filled<u8>(cap, 0u8)
+
+    loop {
+        if eng.should_stop() { break }
+
+        // Push live catalog changes (hot-reload, crash recovery, OAuth login) to connected stdio clients.
+        let (cur_rev, new_cat): (u64, Option<mcp.Catalog>) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            if st.catalog_revision != synced_rev {
+                match cli_build_profile_catalog(st, profile) {
+                    .Ok(cat) => (st.catalog_revision, Option.Some(move cat))
+                    .Err(_) => (synced_rev, Option.None)
+                }
+            } else {
+                (synced_rev, Option.None)
+            }
+        }
+        if new_cat is .Some(cat) {
+            session.set_catalog(move cat)
+            synced_rev = cur_rev
+            if !cli_flush_session_outbound(client_fd, mut session) { break }
+        }
+
+        let buf_slice = std.buf.slice_u8_mut(mut line_raw, 0u64, cap)
+        let n = DaemonIpcSys.read_line(client_fd, mut buf_slice, 100i32)
+        if n == -2i64 {
+            continue
+        }
+        if n <= 0i64 {
+            break
+        }
+        let n_u = n.to_u64()
+        let line_str = match try buf_slice[0..n_u].to_str() {
+            .Ok(s) => s.trim().clone()
+            .Err(_) => continue
+        }
+        if line_str.is_empty() {
+            continue
+        }
+
+        // If initial startup discovery is still running and client requests discovery or dispatch,
+        // wait briefly (up to 4s) so fast servers appear on the very first call.
+        if cli_waits_for_initial_connect(line_str) {
+            let waited: u64 = 0u64
+            while waited < 4000u64 && !eng.should_stop() {
+                let still_conn = std.sync.Shared.with_mutex(eng.state) { mut st => st.connecting }
+                if !still_conn { break }
+                std.sys.Clock.sleep(std.time.millis(25))
+                waited = waited + 25u64
+            }
+            let (after_rev, after_cat): (u64, Option<mcp.Catalog>) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+                if st.catalog_revision != synced_rev {
+                    match cli_build_profile_catalog(st, profile) {
+                        .Ok(cat) => (st.catalog_revision, Option.Some(move cat))
+                        .Err(_) => (synced_rev, Option.None)
+                    }
+                } else {
+                    (synced_rev, Option.None)
+                }
+            }
+            if after_cat is .Some(cat) {
+                session.set_catalog(move cat)
+                synced_rev = after_rev
+                if !cli_flush_session_outbound(client_fd, mut session) { break }
+            }
+        }
+
+        let line_bytes: [u8] = line_str
+        let ev_opt = session.feed(line_bytes)
+        if !cli_flush_session_outbound(client_fd, mut session) { break }
+
+        if move ev_opt is .Some(ev) {
+            match move ev {
+                .CallTool { call } => {
+                    let dbg_on = eng.is_debug_enabled()
+                    let sp = DebugSpan.begin(dbg_on)
+                    let res = eng.dispatch_tool_call(.Stdio, call.name, call.arguments_raw)
+                    let failed = res.is_error()
+                    let _ = session.reply_tool(call.id, move res)
+                    if !cli_flush_session_outbound(client_fd, mut session) { break }
+                    if dbg_on {
+                        eng.record_debug("stdio", "stdio.event", "tools/call", if failed { "error" } else { "ok" }, sp.finish(), call.name)
+                    }
+                }
+                .ReadResource { request } => {
+                    let outcome = try eng.dispatch_read_resource(.Stdio, request.uri)
+                    match move outcome {
+                        .Ok(contents) => { let _ = try session.reply_resource_contents(request.id, move contents) }
+                        .Err(ue) => { let _ = session.reply_error(request.id, jsonrpc.RpcError { code: -32002, message: ue.message }) }
+                    }
+                    if !cli_flush_session_outbound(client_fd, mut session) { break }
+                }
+                .GetPrompt { request } => {
+                    let outcome = try eng.dispatch_get_prompt(.Stdio, request.name, request.arguments.view_of())
+                    match move outcome {
+                        .Ok(res) => { let _ = session.reply_prompt(request.id, move res) }
+                        .Err(ue) => { let _ = session.reply_error(request.id, jsonrpc.RpcError { code: -32602, message: ue.message }) }
+                    }
+                    if !cli_flush_session_outbound(client_fd, mut session) { break }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    let prev = active_stdio.with { a => a.fetch_sub(1u64, .AcqRel) }
+    if auto_daemon && prev == 1u64 {
+        let has_http_activity = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            let found = false
+            for entry in st.traffic.snapshot_newest_first() {
+                if entry.transport == .Http {
+                    found = true
+                    break
+                }
+            }
+            found
+        }
+        if !has_http_activity {
+            eng.request_stop()
+            // Wait briefly for the daemon main loop to finish shutting down children and
+            // unlinking daemon.sock / releasing daemon.lock before sending EOF to the client.
+            let waited: u64 = 0u64
+            while waited < 2500u64 {
+                if (daemon_cleaned_up.with { a => a.load(.Acquire) }) { break }
+                std.sys.Clock.sleep(std.time.millis(15))
+                waited = waited + 15u64
+            }
+        }
+    }
+    DaemonIpcSys.close_fd(client_fd)
+}
+
+priv fn cli_reload_oauth_with_env(
+    eng: GatewayEngine,
+    oauth_store_path: str,
+    env_snap: Map<str, str>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+    let records = load_oauth_store(oauth_store_path)
+    let now_s = now_unix_secs()
+    let http_ids: Vec<str> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.oauth_store_path = oauth_store_path.clone()
+        st.oauth_records = records
+        let ids: Vec<str> = []
+        for s in st.config.servers {
+            let rec_opt: Option<StoredOAuthRecord> = match st.oauth_records.get_view(s.id) {
+                .Some(r) => .Some(r.clone_val())
+                .None => .None
+            }
+            st.auth.insert(s.id.clone(), compute_static_auth_info(s, env_snap, rec_opt, now_s))
+            if s.enabled && s.transport is .Http { .. } {
+                ids.push(s.id.clone())
+            }
+        }
+        st.revision = st.revision + 1u64
+        ids
+    }
+    for id in http_ids {
+        eng.connect_server_with_env(id, env_snap)
+    }
+}
+
+priv fn cli_handle_ipc_connection(
+    eng: GatewayEngine,
+    client_fd: i32,
+    cfg_path: str,
+    sock_path: str,
+    oauth_store_path: str,
+    env_snap: Map<str, str>,
+    active_stdio: std.sync.Shared<std.sync.Atomic<u64>>,
+    daemon_cleaned_up: std.sync.Shared<std.sync.Atomic<bool>>,
+    auto_daemon: bool,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let raw = std.buf.filled<u8>(16384u64, 0u8)
+    let buf = std.buf.slice_u8_mut(mut raw, 0u64, 16384u64)
+    let n = DaemonIpcSys.read_line(client_fd, mut buf, 2000i32)
+    if n <= 0i64 {
+        DaemonIpcSys.close_fd(client_fd)
+        return
+    }
+    let line = match try buf[0..n.to_u64()].to_str() {
+        .Ok(s) => s.trim().clone()
+        .Err(_) => {
+            DaemonIpcSys.close_fd(client_fd)
+            return
+        }
+    }
+    let doc = match try std.json.Doc.parse(line) {
+        .Ok(d) => d
+        .Err(_) => {
+            let _ = cli_write_line(client_fd, "{\"ok\":false,\"error\":\"invalid json\"}")
+            DaemonIpcSys.close_fd(client_fd)
+            return
+        }
+    }
+    let root = doc.root()
+    let cmd = match root.get("cmd") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+
+    match cmd {
+        "status" => {
+            let snap = eng.snapshot()
+            let pid = ProcessMetricsSys.getpid()
+            let resp = std.bytes.Bytes.new()
+            resp.push_str("{\"ok\":true,\"pid\":")
+            resp.push_i64(pid.to_i64())
+            resp.push_str(",\"config_path\":")
+            std.json.push_str(mut resp, cfg_path)
+            resp.push_str(",\"socket_path\":")
+            std.json.push_str(mut resp, sock_path)
+            resp.push_str(",\"status\":")
+            resp.push_str(build_status_json(snap))
+            resp.push_byte('}')
+            let _ = cli_write_line(client_fd, resp.to_str() ?? "{\"ok\":true}")
+            DaemonIpcSys.close_fd(client_fd)
+        }
+        "reload_oauth" => {
+            cli_reload_oauth_with_env(eng, oauth_store_path, env_snap)
+            let _ = cli_write_line(client_fd, "{\"ok\":true}")
+            DaemonIpcSys.close_fd(client_fd)
+        }
+        "reload_config" => {
+            let ok = eng.reload_from_disk_with_env(cfg_path, env_snap)
+            let _ = cli_write_line(client_fd, if ok { "{\"ok\":true}" } else { "{\"ok\":false}" })
+            DaemonIpcSys.close_fd(client_fd)
+        }
+        "focus_window" => {
+            eng.record_debug("ipc", "ipc.focus_window", "ui", "ok", DebugSample {}, "focus requested")
+            let _ = cli_write_line(client_fd, "{\"ok\":true}")
+            DaemonIpcSys.close_fd(client_fd)
+        }
+        "shutdown" => {
+            let _ = cli_write_line(client_fd, "{\"ok\":true}")
+            DaemonIpcSys.close_fd(client_fd)
+            eng.request_stop()
+        }
+        "mcp_stdio" => {
+            let req_cfg: Option<str> = match root.get("config_path") {
+                .Some(v) => v.as_str()
+                .None => .None
+            }
+            if req_cfg is .Some(rc) && !rc.trim().is_empty() {
+                if cli_canonical_path(rc) != cli_canonical_path(cfg_path) {
+                    let _ = cli_write_line(client_fd, "{\"ok\":false,\"error\":\"config_mismatch\"}")
+                    DaemonIpcSys.close_fd(client_fd)
+                    return
+                }
+            }
+            let profile: Option<str> = match root.get("profile") {
+                .Some(v) => match v.as_str() {
+                    .Some(p) if !p.trim().is_empty() => .Some(p.trim().clone())
+                    _ => .None
+                }
+                .None => .None
+            }
+            if profile is .Some(p) {
+                let valid = std.sync.Shared.with_mutex(eng.state) { mut st =>
+                    st.config.effective_profile(.Some(p.clone())).is_some()
+                }
+                if !valid {
+                    let _ = cli_write_line(client_fd, "{\"ok\":false,\"error\":\"unknown profile\"}")
+                    DaemonIpcSys.close_fd(client_fd)
+                    return
+                }
+            }
+            if !cli_write_line(client_fd, "{\"ok\":true}") {
+                DaemonIpcSys.close_fd(client_fd)
+                return
+            }
+            cli_serve_unix_mcp_session(eng, client_fd, profile, active_stdio, daemon_cleaned_up, auto_daemon)
+        }
+        _ => {
+            let _ = cli_write_line(client_fd, "{\"ok\":false,\"error\":\"unknown command\"}")
+            DaemonIpcSys.close_fd(client_fd)
         }
     }
 }
 
-priv fn cmd_import(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let from_raw = flag_value(args, "--from") ?? "auto"
-    let file_opt = flag_value(args, "--file")
-    let out_path = flag_value(args, "--out") ?? (flag_value(args, "--config") ?? DEFAULT_CONFIG_PATH)
-    let do_write = has_flag(args, "--write")
-    let overwrite = has_flag(args, "--overwrite")
+priv fn cli_handle_ipc_connection_worker(
+    eng: GatewayEngine,
+    client_fd: i32,
+    cfg_path: str,
+    sock_path: str,
+    oauth_store_path: str,
+    env_snap: Map<str, str>,
+    active_stdio: std.sync.Shared<std.sync.Atomic<u64>>,
+    daemon_cleaned_up: std.sync.Shared<std.sync.Atomic<bool>>,
+    auto_daemon: bool,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    provide {
+        tls.awslc.Live,
+        SafeHttpClientFetch,
+    } {
+        cli_handle_ipc_connection(eng, client_fd, cfg_path, sock_path, oauth_store_path, env_snap, active_stdio, daemon_cleaned_up, auto_daemon)
+    }
+}
+
+/// Runs the daemon AF_UNIX accept loop AND polls OS stop signals (`SIGINT`/`SIGTERM`) every 100ms.
+priv fn cli_run_daemon_ipc_server(
+    eng: GatewayEngine,
+    listen_fd: i32,
+    cfg_path: str,
+    sock_path: str,
+    oauth_store_path: str,
+    env_snap: Map<str, str>,
+    active_stdio: std.sync.Shared<std.sync.Atomic<u64>>,
+    daemon_cleaned_up: std.sync.Shared<std.sync.Atomic<bool>>,
+    auto_daemon: bool,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let client_threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    while !eng.should_stop() {
+        if DaemonIpcSys.stop_signal_received() != 0i32 {
+            eng.request_stop()
+            break
+        }
+        let cfd = DaemonIpcSys.accept_unix(listen_fd, 100i32)
+        if cfd == -2i32 {
+            continue
+        }
+        if cfd < 0i32 {
+            break
+        }
+        // Reap any finished client threads opportunistically.
+        let kept: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+        while client_threads.len_linear() > 0 {
+            match try client_threads.pop_linear() {
+                .Ok(t) => {
+                    if t.is_finished() {
+                        std.sys.Thread.join(move t)
+                    } else {
+                        kept.push_linear(move t)
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+        while kept.len_linear() > 0 {
+            match try kept.pop_linear() {
+                .Ok(t) => client_threads.push_linear(move t)
+                .Err(_) => break
+            }
+        }
+        Vec.drain_with(move kept) { move t => std.sys.Thread.join(move t) }
+
+        let c_eng = eng.share()
+        let c_active = active_stdio.share()
+        let c_cleaned = daemon_cleaned_up.share()
+        let spawned = std.sys.Thread.spawn((move c_eng, cfd, cfg_path.clone(), sock_path.clone(), oauth_store_path.clone(), clone_str_map(env_snap), move c_active, move c_cleaned, auto_daemon)) { move tup =>
+            let (e, fd, cp, sp, osp, env_m, act, cln, auto_d) = move tup
+            cli_handle_ipc_connection_worker(e, fd, cp, sp, osp, env_m, act, cln, auto_d)
+            e.release()
+            std.sync.Shared.release_atomic(move act)
+            std.sync.Shared.release_atomic(move cln)
+        }
+        match move spawned {
+            .Ok(t) => client_threads.push_linear(move t)
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg: (e, fd, _, _, _, _, act, cln, _), .. } = move err
+                DaemonIpcSys.close_fd(fd)
+                e.release()
+                std.sync.Shared.release_atomic(move act)
+                std.sync.Shared.release_atomic(move cln)
+            }
+        }
+    }
+    DaemonIpcSys.close_fd(listen_fd)
+    Vec.drain_with(move client_threads) { move t => std.sys.Thread.join(move t) }
+}
+
+// ============================================================================
+// Subcommands
+// ============================================================================
+
+priv fn cmd_init(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ProcessMetricsSys } {
+    let out_path = parsed.out ?? (parsed.config ?? resolve_default_config_path())
+    if (std.sys.Fs.exists(out_path) ?? false) && !parsed.overwrite {
+        std.sys.Stdio.eprintln("hemogoblin init: '$out_path' already exists (pass --overwrite to replace)")
+        return 1u8
+    }
+    if (try std.path.parent(out_path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
+        let _ = try std.sys.Fs.make_dir_all(parent)
+    }
+    if !write_private_file(out_path, starter_toml()) {
+        std.sys.Stdio.eprintln("hemogoblin init: failed to write '$out_path'")
+        return 1u8
+    }
+    if parsed.json {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"status\":\"ok\",\"path\":")
+        std.json.push_str(mut buf, out_path)
+        buf.push_str("}\n")
+        let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")
+    } else {
+        std.sys.Stdio.eprintln("wrote starter config to $out_path")
+    }
+    0u8
+}
+
+priv fn cmd_import(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ProcessMetricsSys } {
+    let from_raw = parsed.from ?? "auto"
+    let out_path = parsed.out ?? (parsed.config ?? resolve_default_config_path())
+    let do_write = parsed.write
+    let overwrite = parsed.overwrite
 
     let results: Vec<ImportResult> = []
-    if file_opt is .Some(fp) {
-        let src_opt = parse_import_source_flag(from_raw)
+    if parsed.file is .Some(fp) {
+        let src_opt = cli_parse_import_source_flag(from_raw)
         let .Some(src) = src_opt else {
             std.sys.Stdio.eprintln("hemogoblin import: --file requires --from opencode|claude|cursor|vscode|antigravity")
             return 2u8
@@ -156,7 +860,7 @@ priv fn cmd_import(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
     } else if std.text.ascii_lower_str(from_raw) == "auto" {
         results = discover_client_configs()
     } else {
-        let .Some(want_src) = parse_import_source_flag(from_raw) else {
+        let .Some(want_src) = cli_parse_import_source_flag(from_raw) else {
             std.sys.Stdio.eprintln("hemogoblin import: unknown source '$from_raw'")
             return 2u8
         }
@@ -169,10 +873,12 @@ priv fn cmd_import(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
 
     let incoming: Vec<ServerConfig> = []
     for r in results {
-        let status_txt = if r.found { "${r.servers.len()} server(s)" } else { "not found" }
-        std.sys.Stdio.eprintln("[${r.source.label()}] ${r.source_path}: $status_txt")
-        for w in r.warnings {
-            std.sys.Stdio.eprintln("  warning: $w")
+        if !parsed.json {
+            let status_txt = if r.found { "${r.servers.len()} server(s)" } else { "not found" }
+            std.sys.Stdio.eprintln("[${r.source.label()}] ${r.source_path}: $status_txt")
+            for w in r.warnings {
+                std.sys.Stdio.eprintln("  warning: $w")
+            }
         }
         for srv in r.servers {
             incoming.push(srv.clone_val())
@@ -180,15 +886,39 @@ priv fn cmd_import(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
     }
 
     if !do_write {
-        let _ = try std.sys.Stdio.write_out("Found ${incoming.len()} server(s). Re-run with --write to save to $out_path.\n")
+        if parsed.json {
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("{\"found\":")
+            buf.push_u64(incoming.len())
+            buf.push_str(",\"target\":")
+            std.json.push_str(mut buf, out_path)
+            buf.push_str(",\"written\":false}\n")
+            let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")
+        } else {
+            let _ = try std.sys.Stdio.write_out("Found ${incoming.len()} server(s). Re-run with --write to save to $out_path.\n")
+        }
         return 0u8
     }
 
     let .Some(cfg) = load_or_default_config(out_path) else { return 1u8 }
     let sum = merge_imported_servers(mut cfg, incoming, overwrite)
-    match try save_config(out_path, cfg) {
+    match try save_config_private(out_path, cfg) {
         .Ok(()) => {
-            std.sys.Stdio.eprintln("saved $out_path: +${sum.added.len()} added, ~${sum.updated.len()} updated, =${sum.skipped.len()} skipped")
+            if parsed.json {
+                let buf = std.bytes.Bytes.new()
+                buf.push_str("{\"written\":true,\"path\":")
+                std.json.push_str(mut buf, out_path)
+                buf.push_str(",\"added\":")
+                buf.push_u64(sum.added.len())
+                buf.push_str(",\"updated\":")
+                buf.push_u64(sum.updated.len())
+                buf.push_str(",\"skipped\":")
+                buf.push_u64(sum.skipped.len())
+                buf.push_str("}\n")
+                let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")
+            } else {
+                std.sys.Stdio.eprintln("saved $out_path: +${sum.added.len()} added, ~${sum.updated.len()} updated, =${sum.skipped.len()} skipped")
+            }
             0u8
         }
         .Err(e) => {
@@ -198,47 +928,15 @@ priv fn cmd_import(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
     }
 }
 
-priv fn env_truthy(name: str) -> bool needs { std.sys.Env } {
-    match std.sys.Env.var(name) {
-        .Some(v) => match std.text.ascii_lower_str(v.trim()) {
-            "1" | "true" | "yes" | "on" => true
-            _ => false
-        }
-        .None => false
-    }
-}
-
-priv fn port_option(args: [str]) -> Option<u16> {
-    let .Some(value) = flag_value(args, "--port") else { return .None }
-    let parsed: Option<u64> = try std.num.parse_u64(value)
-    if parsed is .Some(port) && port > 0 && port <= 65535 { .Some(port.to_u16()) } else { .None }
-}
-
-priv fn launch_options(args: [str]) -> LaunchOptions needs { std.sys.Env } {
-    let opts = LaunchOptions {}
-    if flag_value(args, "--host") is .Some(h) {
-        opts.host = .Some(h)
-    }
-    opts.port = port_option(args)
-    if has_flag(args, "--debug") || env_truthy("HEMOGOBLIN_DEBUG") {
-        opts.debug = true
-    }
-    if flag_value(args, "--debug-log") is .Some(dl) && !dl.trim().is_empty() {
-        opts.debug_log = .Some(dl)
-        opts.debug = true
-    } else if std.sys.Env.var("HEMOGOBLIN_DEBUG_LOG") is .Some(dl) && !dl.trim().is_empty() {
-        opts.debug_log = .Some(dl)
-    }
-    opts
-}
-
-priv fn cmd_auth(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
-    let cfg_path = flag_value(args, "--config") ?? resolve_default_config_path()
+priv fn cmd_auth(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let cfg_path = parsed.config ?? resolve_default_config_path()
     let .Some(cfg) = load_or_default_config(cfg_path) else { return 1u8 }
     let path_opt = Option.Some(cfg_path.clone())
-    launch_options(args).apply(mut cfg.gateway)
-    let action = if args.len() > 1 && !args[1].starts_with("-") {
-        args[1].clone()
+    cli_launch_options(parsed).apply(mut cfg.gateway)
+
+    // Positionals are strictly non-flag tokens (so `auth --no-browser login docs` has positionals ["auth", "login", "docs"]).
+    let action = if parsed.positionals.len() > 1u64 {
+        parsed.positionals[1].clone()
     } else {
         "status"
     }
@@ -254,6 +952,38 @@ priv fn cmd_auth(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net
     let now_s = now_unix_secs()
 
     if action == "status" {
+        if parsed.json {
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("{\"config_path\":")
+            std.json.push_str(mut buf, cfg_path)
+            buf.push_str(",\"servers\":[")
+            let first = true
+            for s in cfg.servers {
+                if s.transport is .Http { url, .. } {
+                    if !first { buf.push_byte(',') }
+                    first = false
+                    let rec_opt: Option<StoredOAuthRecord> = match records.get_view(s.id) {
+                        .Some(r) => .Some(r.clone_val())
+                        .None => .None
+                    }
+                    let info = compute_static_auth_info(s, env_snap, rec_opt, now_s)
+                    buf.push_str("{\"id\":")
+                    std.json.push_str(mut buf, s.id)
+                    buf.push_str(",\"account\":")
+                    std.json.push_str(mut buf, s.account ?? "default")
+                    buf.push_str(",\"kind\":")
+                    std.json.push_str(mut buf, info.kind.label())
+                    buf.push_str(",\"status\":")
+                    std.json.push_str(mut buf, info.status.label())
+                    buf.push_str(",\"origin\":")
+                    std.json.push_str(mut buf, display_server_origin(url))
+                    buf.push_byte('}')
+                }
+            }
+            buf.push_str("]}\n")
+            let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")
+            return 0u8
+        }
         let out = ""
         for s in cfg.servers {
             if s.transport is .Http { url, .. } {
@@ -273,14 +1003,40 @@ priv fn cmd_auth(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net
         return 0u8
     }
 
+    if action == "refresh" {
+        if parsed.positionals.len() < 3u64 {
+            std.sys.Stdio.eprintln("usage: hemogoblin auth refresh <server-id>")
+            return 2u8
+        }
+        let sid = parsed.positionals[2].clone()
+        let .Some(rec) = records.get_view(sid) else {
+            std.sys.Stdio.eprintln("hemogoblin auth refresh: no stored OAuth token for '$sid'")
+            return 1u8
+        }
+        let gate = OAuthRefreshGate.new()
+        defer gate.release()
+        match try refresh_oauth_token_singleflight(gate, store_path, sid, rec.clone_val()) {
+            .Ok(_) => {
+                cli_notify_daemon_reload_oauth(cfg_path)
+                std.sys.Stdio.eprintln("refreshed OAuth token for '$sid'")
+                return 0u8
+            }
+            .Err(oe) => {
+                std.sys.Stdio.eprintln("hemogoblin auth refresh: ${oe.message}")
+                return 1u8
+            }
+        }
+    }
+
     if action == "logout" {
-        if args.len() < 3 {
+        if parsed.positionals.len() < 3u64 {
             std.sys.Stdio.eprintln("usage: hemogoblin auth logout <server-id>")
             return 2u8
         }
-        let sid = args[2].clone()
+        let sid = parsed.positionals[2].clone()
         match try delete_oauth_record(store_path, sid) {
             .Ok(()) => {
+                cli_notify_daemon_reload_oauth(cfg_path)
                 std.sys.Stdio.eprintln("signed out '$sid'")
                 return 0u8
             }
@@ -292,11 +1048,11 @@ priv fn cmd_auth(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net
     }
 
     let target_id = if action == "login" {
-        if args.len() < 3 {
+        if parsed.positionals.len() < 3u64 {
             std.sys.Stdio.eprintln("usage: hemogoblin auth login <server-id>")
             return 2u8
         }
-        args[2].clone()
+        parsed.positionals[2].clone()
     } else {
         action
     }
@@ -323,6 +1079,18 @@ priv fn cmd_auth(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net
         }
         _ => .None
     }
+    let existing_rec: Option<StoredOAuthRecord> = match records.get_view(target_id) {
+        .Some(r) => .Some(r.clone_val())
+        .None => .None
+    }
+
+    // Perform unauthenticated 401/403 discovery probe to capture WWW-Authenticate (RFC 9728).
+    let www_opt = probe_www_authenticate(url)
+    let prev_scope: Option<str> = match existing_rec {
+        .Some(r) => r.scope.clone()
+        .None => .None
+    }
+    let effective_scopes = compute_step_up_scopes(prev_scope, www_opt.clone(), oauth_scopes.view_of())
 
     let stop_flag = std.sync.Shared.new_atomic(false)
     defer std.sync.Shared.release_atomic(move stop_flag)
@@ -330,10 +1098,10 @@ priv fn cmd_auth(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net
     let auth_gens = std.sync.Shared.new_mutex(move gens)
     defer std.sync.Shared.release_mutex(move auth_gens)
 
-    let auto_open = !has_flag(args, "--no-browser")
+    let auto_open = !parsed.no_browser
     let flow_res = run_oauth_flow_scoped(
-        target_id, srv.name, url, .None, oauth_client_id, pre_secret,
-        oauth_scopes.view_of(), auth_gens, 0u64, stop_flag,
+        target_id, srv.name, url, www_opt, oauth_client_id, pre_secret,
+        effective_scopes.view_of(), auth_gens, 0u64, stop_flag,
         { auth_url =>
             if auto_open {
                 std.sys.Stdio.eprintln("Opening browser for $target_id. If it doesn't open, retry with --no-browser.")
@@ -341,12 +1109,16 @@ priv fn cmd_auth(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net
                 std.sys.Stdio.eprintln("Open this private link on this computer in your preferred browser profile:\n  $auth_url")
             }
         },
-        auto_open
+        auto_open,
+        srv.oauth_client_metadata_url,
+        srv.oauth_redirect_port,
+        existing_rec
     )
     match move flow_res {
         .Ok(rec) => {
             match try upsert_oauth_record(store_path, target_id, rec) {
                 .Ok(()) => {
+                    cli_notify_daemon_reload_oauth(cfg_path)
                     std.sys.Stdio.eprintln("authenticated '$target_id' (saved to $store_path)")
                     if !srv.enabled || srv.lazy_start {
                         std.sys.Stdio.eprintln("Connection check skipped for disabled or on-demand server '$target_id'.")
@@ -397,13 +1169,13 @@ priv fn cmd_auth(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net
     }
 }
 
-priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Stdio, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
-    let cfg_path = flag_value(args, "--config") ?? resolve_default_config_path()
-    let load_sp = DebugSpan.begin(has_flag(args, "--debug") || env_truthy("HEMOGOBLIN_DEBUG"))
+priv fn cmd_inspect(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Stdio, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+    let cfg_path = parsed.config ?? resolve_default_config_path()
+    let load_sp = DebugSpan.begin(parsed.debug || cli_env_truthy("HEMOGOBLIN_DEBUG"))
     let .Some(cfg) = load_or_default_config(cfg_path) else { return 1u8 }
     let path_opt = Option.Some(cfg_path.clone())
     let load_smp = load_sp.finish()
-    launch_options(args).apply(mut cfg.gateway)
+    cli_launch_options(parsed).apply(mut cfg.gateway)
     let init_sp = DebugSpan.begin(cfg.gateway.debug)
     let eng_res = try GatewayEngine.new(move cfg, path_opt)
     let .Ok(eng) = move eng_res else {
@@ -411,7 +1183,7 @@ priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         return 1u8
     }
     defer eng.release()
-    let live = has_flag(args, "--connect")
+    let live = parsed.connect
     if eng.is_debug_enabled() {
         eng.record_debug("startup", "config.load", cfg_path, "ok", load_smp, "inspect")
         eng.record_debug("startup", "engine.init", "inspect", "ok", init_sp.finish(), "ok")
@@ -422,6 +1194,22 @@ priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     }
     let snap = eng.snapshot()
     let failed = false
+
+    if parsed.json {
+        for s in snap.config.servers {
+            if live && s.enabled && !s.lazy_start {
+                let status = snap.statuses.lookup(s.id) ?? ServerStatus.Stopped
+                if status != .Connected { failed = true }
+            }
+        }
+        if live {
+            eng.request_stop()
+            eng.shutdown_stdio_all()
+        }
+        let _ = try std.sys.Stdio.write_out("${build_status_json(snap)}\n")
+        return if failed { 1u8 } else { 0u8 }
+    }
+
     let out = "Hemogoblin v$VERSION\n"
     out.push("Endpoint: ${snap.client_url()}\n")
     out.push("Gateway RSS: ${format_rss_kb(snap.gateway_rss_kb)}\n")
@@ -447,7 +1235,15 @@ priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
                 if status is .Error { missing_command: true, .. } {
                     out.push(" · $COMMAND_UNAVAILABLE")
                 }
-                if status != .Connected { failed = true }
+                if status != .Connected {
+                    failed = true
+                    if snap.metrics.get_view(s.id) is .Some(m) && m.last_error is .Some(lerr) {
+                        out.push("\n      error: $lerr")
+                    }
+                    if snap.stderr_tails.get_view(s.id) is .Some(tail) && !tail.trim().is_empty() {
+                        out.push("\n      stderr: ${tail.trim()}")
+                    }
+                }
             }
         }
         out.push("\n")
@@ -465,28 +1261,695 @@ priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     if failed { 1u8 } else { 0u8 }
 }
 
-priv fn cmd_serve(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.tasks.Tasks, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
-    let cfg_path = flag_value(args, "--config") ?? resolve_default_config_path()
-    let load_sp = DebugSpan.begin(has_flag(args, "--debug") || env_truthy("HEMOGOBLIN_DEBUG"))
+priv fn cmd_status(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, DaemonIpcSys } {
+    let cfg_path = cli_canonical_path(parsed.config ?? resolve_default_config_path())
+    let lock_path = daemon_lock_path_for(cfg_path)
+    let sock_path = daemon_socket_path_for(cfg_path)
+    let lb: [u8] = lock_path
+    let pid = DaemonIpcSys.read_lock_pid(lb)
+
+    if cli_ipc_send_command(sock_path, "{\"cmd\":\"status\"}", 2000i32) is .Some(reply) {
+        if parsed.json {
+            let _ = try std.sys.Stdio.write_out("$reply\n")
+            return 0u8
+        }
+        if (try std.json.Doc.parse(reply)) is .Ok(doc) {
+            let root = doc.root()
+            let rpid = match root.get("pid") { .Some(v) => v.as_i64() ?? pid.to_i64(), .None => pid.to_i64() }
+            let out = "Hemogoblin daemon: running (pid $rpid)\n"
+            out.push("Config: $cfg_path\n")
+            out.push("Socket: $sock_path\n")
+            if root.get("status") is .Some(st) && st.is_object() {
+                let ep = match st.get("endpoint") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let tools = match st.get("active_tools") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+                let saved = match st.get("saved_tokens") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+                let rss = match st.get("gateway_rss_kb") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+                out.push("Endpoint: $ep\n")
+                out.push("Tools: $tools active ($saved tokens saved)\n")
+                out.push("RSS: ${format_rss_kb(if rss > 0u64 { .Some(rss) } else { .None })}\n")
+                if st.get("servers") is .Some(srvs) && srvs.is_array() {
+                    let it = srvs.elems()
+                    while it.next(srvs) is .Some(item) {
+                        let sid = match item.get("id") { .Some(v) => v.as_str() ?? "?", .None => "?" }
+                        let sst = match item.get("status") { .Some(v) => v.as_str() ?? "?", .None => "?" }
+                        let lerr = match item.get("last_error") { .Some(v) => v.as_str() ?? "", .None => "" }
+                        out.push("  - $sid: $sst")
+                        if !lerr.is_empty() { out.push(" ($lerr)") }
+                        out.push("\n")
+                    }
+                }
+            }
+            let _ = try std.sys.Stdio.write_out(out)
+            return 0u8
+        }
+        let _ = try std.sys.Stdio.write_out("$reply\n")
+        return 0u8
+    }
+
+    if parsed.json {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"running\":false,\"pid\":")
+        buf.push_i64(pid.to_i64())
+        buf.push_str(",\"config_path\":")
+        std.json.push_str(mut buf, cfg_path)
+        buf.push_str(",\"socket_path\":")
+        std.json.push_str(mut buf, sock_path)
+        buf.push_str("}\n")
+        let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")
+    } else {
+        let _ = try std.sys.Stdio.write_out("Hemogoblin daemon: stopped\nConfig: $cfg_path\nSocket: $sock_path\n")
+    }
+    0u8
+}
+
+priv fn cli_command_exists_in_path(command: str, path_env: str) -> bool needs { ProcessMetricsSys } {
+    let cmd = command.trim()
+    if cmd.is_empty() { return false }
+    if cmd.contains("/") {
+        let cb: [u8] = cmd
+        return ProcessMetricsSys.is_executable(cb) == 1i32
+    }
+    for dir in path_env.split(":") {
+        let d = dir.trim()
+        if d.is_empty() { continue }
+        let cand = "$d/$cmd"
+        let cb: [u8] = cand
+        if ProcessMetricsSys.is_executable(cb) == 1i32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cmd_doctor(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ProcessMetricsSys, DaemonIpcSys } {
+    let cfg_path = cli_canonical_path(parsed.config ?? resolve_default_config_path())
+    let issues: Vec<str> = []
+    let checks: Vec<(str, bool, str)> = []
+
+    // 1. Config readability, warnings, permissions.
+    let cfg_loaded: Option<GatewayConfig> = .None
+    if std.sys.Fs.exists(cfg_path) ?? false {
+        match try load_config_with_warnings(cfg_path) {
+            .Ok((cfg, warnings)) => {
+                cfg_loaded = .Some(cfg)
+                let mode_note = match try std.sys.Fs.lstat(cfg_path) {
+                    .Ok(st) if (st.mode & 0o077u16) != 0u16 => {
+                        issues.push("config permissions are wider than 0600")
+                        "loaded (warning: mode wider than 0600)"
+                    }
+                    _ => "valid ($cfg_path)"
+                }
+                checks.push(("config", warnings.is_empty(), mode_note))
+                for w in warnings {
+                    issues.push("config warning: $w")
+                }
+            }
+            .Err(e) => {
+                checks.push(("config", false, e.message.clone()))
+                issues.push("config invalid: ${e.message}")
+            }
+        }
+    } else {
+        checks.push(("config", true, "not created yet ($cfg_path)"))
+    }
+
+    // 2. OAuth token store permissions & readability.
+    let store_path = default_oauth_store_path()
+    if std.sys.Fs.exists(store_path) ?? false {
+        match try read_oauth_store(store_path) {
+            .Ok(recs) => {
+                let perm_ok = match try std.sys.Fs.lstat(store_path) {
+                    .Ok(st) => (st.mode & 0o077u16) == 0u16
+                    .Err(_) => true
+                }
+                if !perm_ok { issues.push("oauth token store '$store_path' permissions wider than 0600") }
+                checks.push(("oauth_store", perm_ok, "${recs.len()} saved account(s) at $store_path"))
+            }
+            .Err(e) => {
+                checks.push(("oauth_store", false, e.message.clone()))
+                issues.push("oauth store unreadable: ${e.message}")
+            }
+        }
+    } else {
+        checks.push(("oauth_store", true, "no saved OAuth tokens yet"))
+    }
+
+    // 3. Daemon lock & socket status.
+    let lock_path = daemon_lock_path_for(cfg_path)
+    let sock_path = daemon_socket_path_for(cfg_path)
+    let lb: [u8] = lock_path
+    let pid = DaemonIpcSys.read_lock_pid(lb)
+    if pid > 0i32 {
+        let reachable = cli_ipc_send_command(sock_path, "{\"cmd\":\"status\"}", 1000i32).is_some()
+        checks.push(("daemon", reachable, if reachable { "running (pid $pid, $sock_path)" } else { "lock held by pid $pid but socket unreachable" }))
+        if !reachable { issues.push("daemon socket '$sock_path' unreachable") }
+    } else {
+        checks.push(("daemon", true, "stopped ($sock_path)"))
+    }
+
+    // 4. CLI symlink check (~/.local/bin/hemogoblin).
+    let self_exe = cli_self_executable()
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let link_path = "$home/.local/bin/hemogoblin"
+        if std.sys.Fs.exists(link_path) ?? false {
+            match try std.sys.Fs.read_link(link_path) {
+                .Ok(target) => {
+                    let same = (std.sys.Fs.resolve(target) ?? target.clone()) == self_exe
+                    checks.push(("cli_symlink", same, if same { "$link_path -> $target" } else { "$link_path points to $target (current: $self_exe)" }))
+                    if !same { issues.push("CLI symlink points to different binary ($target); run 'hemogoblin install-cli'") }
+                }
+                .Err(_) => {
+                    checks.push(("cli_symlink", false, "$link_path is not a symlink"))
+                    issues.push("$link_path is a copy, not a symlink (risk of mixed-version drift)")
+                }
+            }
+        } else {
+            checks.push(("cli_symlink", true, "not installed (optional: run 'hemogoblin install-cli')"))
+        }
+    }
+
+    // 5. Stdio server executables on resolved login-shell PATH.
+    let resolved_path = resolve_login_shell_path(1500u32)
+    if cfg_loaded is .Some(cfg) {
+        for s in cfg.servers {
+            if !s.enabled { continue }
+            if s.transport is .Stdio { command, .. } {
+                let ok = cli_command_exists_in_path(command, resolved_path)
+                checks.push(("server:${s.id}", ok, if ok { "executable '$command' found" } else { "executable '$command' not found in PATH" }))
+                if !ok { issues.push("server '${s.id}': command '$command' not found") }
+            }
+        }
+    }
+
+    // 6. Keychain signing gate check.
+    let kc_ok = keychain_is_available()
+    checks.push(("keychain", true, if kc_ok { "Developer ID signed — macOS Keychain enabled" } else { "dev/unsigned build — using 0600 private file store" }))
+
+    // 7. Client discovery (flag mixed / duplicate servers).
+    let clients = discover_all_clients_from_env()
+    let mixed_count: u64 = 0u64
+    let connected_count: u64 = 0u64
+    for c in clients {
+        if c.has_hemogoblin && !c.servers.is_empty() {
+            mixed_count = mixed_count + 1u64
+            issues.push("client ${c.client.label()} has both Hemogoblin and ${c.servers.len()} standalone server(s) (duplicate servers)")
+        } else if c.has_hemogoblin {
+            connected_count = connected_count + 1u64
+        }
+    }
+    checks.push(("clients", mixed_count == 0u64, "$connected_count connected, $mixed_count mixed"))
+
+    if parsed.json {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"ok\":")
+        buf.push_str(if issues.is_empty() { "true" } else { "false" })
+        buf.push_str(",\"version\":")
+        std.json.push_str(mut buf, VERSION)
+        buf.push_str(",\"checks\":[")
+        for i in 0..checks.len() {
+            if i > 0u64 { buf.push_byte(',') }
+            let (name, ok, detail) = checks[i]
+            buf.push_str("{\"name\":")
+            std.json.push_str(mut buf, name)
+            buf.push_str(",\"ok\":")
+            buf.push_str(if ok { "true" } else { "false" })
+            buf.push_str(",\"detail\":")
+            std.json.push_str(mut buf, detail)
+            buf.push_byte('}')
+        }
+        buf.push_str("],\"issues\":[")
+        for i in 0..issues.len() {
+            if i > 0u64 { buf.push_byte(',') }
+            std.json.push_str(mut buf, issues[i])
+        }
+        buf.push_str("]}\n")
+        let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")
+    } else {
+        let out = "Hemogoblin Doctor (v$VERSION)\n"
+        for (name, ok, detail) in checks {
+            let mark = if ok { "[ok]" } else { "[!!]" }
+            out.push("  $mark $name: $detail\n")
+        }
+        if !issues.is_empty() {
+            out.push("\nIssues (${issues.len()}):\n")
+            for iss in issues {
+                out.push("  - $iss\n")
+            }
+        }
+        let _ = try std.sys.Stdio.write_out(out)
+    }
+    if issues.is_empty() { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_logs(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg_path = cli_canonical_path(parsed.config ?? resolve_default_config_path())
+    let max_lines: u64 = match parsed.lines_raw {
+        .Some(raw) => {
+            let n_opt: Option<u64> = try std.num.parse_u64(raw.trim())
+            match n_opt {
+                .Some(n) if n > 0u64 => n
+                _ => {
+                    std.sys.Stdio.eprintln("hemogoblin logs: --lines must be a positive integer")
+                    return 2u8
+                }
+            }
+        }
+        .None => 50u64
+    }
+    let log_path: Option<str> = parsed.debug_log.clone()
+    if log_path.is_none() {
+        if (try load_config(cfg_path)) is .Ok(cfg) && cfg.gateway.debug_log is .Some(dl) {
+            log_path = .Some(dl)
+        }
+    }
+    let dir = config_dir_for(cfg_path)
+    let resolved_log = match log_path {
+        .Some(p) if !p.trim().is_empty() => p
+        _ => {
+            let cand1 = "$dir/debug-trace.jsonl"
+            let cand2 = "$dir/daemon.log"
+            if std.sys.Fs.exists(cand1) ?? false { cand1 } else { cand2 }
+        }
+    }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(resolved_log)
+    let .Some(text) = text_opt else {
+        if parsed.json {
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("{\"path\":")
+            std.json.push_str(mut buf, resolved_log)
+            buf.push_str(",\"lines\":[]}\n")
+            let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")
+        } else {
+            std.sys.Stdio.eprintln("hemogoblin logs: no log file found at '$resolved_log' (enable --debug-log or start daemon)")
+        }
+        return 0u8
+    }
+    let all_lines = text.lines()
+    let start: u64 = if all_lines.len() > max_lines { all_lines.len() - max_lines } else { 0u64 }
+    if parsed.json {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"path\":")
+        std.json.push_str(mut buf, resolved_log)
+        buf.push_str(",\"lines\":[")
+        for i in start..all_lines.len() {
+            if i > start { buf.push_byte(',') }
+            std.json.push_str(mut buf, all_lines[i])
+        }
+        buf.push_str("]}\n")
+        let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")
+    } else {
+        let out = ""
+        for i in start..all_lines.len() {
+            out.push(all_lines[i])
+            out.push("\n")
+        }
+        let _ = try std.sys.Stdio.write_out(out)
+    }
+    0u8
+}
+
+priv fn cli_spawn_background_daemon(
+    cfg_path: str,
+    parsed: CliParsedArgs,
+    auto_daemon: bool,
+) -> bool needs { std.sys.Env, std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } {
+    let exe = cli_self_executable()
+    let argv_buf = std.bytes.Bytes.new()
+    argv_buf.push_str("serve")
+    argv_buf.push_byte(0u8)
+    argv_buf.push_str("--config")
+    argv_buf.push_byte(0u8)
+    argv_buf.push_str(cfg_path)
+    argv_buf.push_byte(0u8)
+    if auto_daemon {
+        argv_buf.push_str("--auto-daemon")
+        argv_buf.push_byte(0u8)
+    }
+    if parsed.debug {
+        argv_buf.push_str("--debug")
+        argv_buf.push_byte(0u8)
+    }
+    if parsed.debug_log is .Some(dl) {
+        argv_buf.push_str("--debug-log")
+        argv_buf.push_byte(0u8)
+        argv_buf.push_str(dl)
+        argv_buf.push_byte(0u8)
+    }
+    if parsed.host is .Some(h) {
+        argv_buf.push_str("--host")
+        argv_buf.push_byte(0u8)
+        argv_buf.push_str(h)
+        argv_buf.push_byte(0u8)
+    }
+    if parsed.port_raw is .Some(p) {
+        argv_buf.push_str("--port")
+        argv_buf.push_byte(0u8)
+        argv_buf.push_str(p)
+        argv_buf.push_byte(0u8)
+    }
+    if parsed.require_auth {
+        argv_buf.push_str("--require-auth")
+        argv_buf.push_byte(0u8)
+    }
+    let dir = config_dir_for(cfg_path)
+    let log_path = "$dir/daemon.log"
+    let eb: [u8] = exe
+    let lb: [u8] = log_path
+    DaemonIpcSys.spawn_detached(eb, argv_buf.view_of(), lb) == 0i32
+}
+
+priv fn cmd_restart(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ProcessMetricsSys, DaemonIpcSys } {
+    let cfg_path = cli_canonical_path(parsed.config ?? resolve_default_config_path())
+    let lock_path = daemon_lock_path_for(cfg_path)
+    let sock_path = daemon_socket_path_for(cfg_path)
+    let lb: [u8] = lock_path
+    let old_pid = DaemonIpcSys.read_lock_pid(lb)
+
+    if old_pid > 0i32 {
+        let _ = cli_ipc_send_command(sock_path, "{\"cmd\":\"shutdown\"}", 1000i32)
+        let waited: u64 = 0u64
+        while waited < 2000u64 && DaemonIpcSys.pid_alive(old_pid) == 1i32 {
+            std.sys.Clock.sleep(std.time.millis(50))
+            waited = waited + 50u64
+        }
+        if DaemonIpcSys.pid_alive(old_pid) == 1i32 {
+            let _ = DaemonIpcSys.kill_term(old_pid)
+            let w2: u64 = 0u64
+            while w2 < 1500u64 && DaemonIpcSys.pid_alive(old_pid) == 1i32 {
+                std.sys.Clock.sleep(std.time.millis(50))
+                w2 = w2 + 50u64
+            }
+        }
+    }
+
+    if !cli_spawn_background_daemon(cfg_path, parsed, false) {
+        std.sys.Stdio.eprintln("hemogoblin restart: failed to launch background daemon")
+        return 1u8
+    }
+
+    let waited: u64 = 0u64
+    let ready_reply: Option<str> = .None
+    while waited < 3000u64 {
+        if cli_ipc_send_command(sock_path, "{\"cmd\":\"status\"}", 500i32) is .Some(rep) {
+            ready_reply = .Some(rep)
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(40))
+        waited = waited + 40u64
+    }
+
+    match ready_reply {
+        .Some(rep) => {
+            if parsed.json {
+                let _ = try std.sys.Stdio.write_out("$rep\n")
+            } else {
+                let new_pid = DaemonIpcSys.read_lock_pid(lb)
+                let _ = try std.sys.Stdio.write_out("Hemogoblin daemon restarted (pid $new_pid)\n")
+            }
+            0u8
+        }
+        .None => {
+            std.sys.Stdio.eprintln("hemogoblin restart: daemon did not become ready within 3s")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ProcessMetricsSys } {
+    let cfg_path = parsed.config ?? resolve_default_config_path()
+    let cfg = load_or_default_config(cfg_path) ?? GatewayConfig.default()
+    let action = if parsed.positionals.len() > 1u64 {
+        std.text.ascii_lower_str(parsed.positionals[1].trim())
+    } else {
+        "list"
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+
+    if action == "list" {
+        let discovered = discover_all_clients_from_env(
+            .Some("."),
+            cfg.gateway.host,
+            cfg.gateway.port,
+            cfg.gateway.endpoint
+        )
+        if parsed.json {
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("{\"clients\":[")
+            for i in 0..discovered.len() {
+                if i > 0u64 { buf.push_byte(',') }
+                let d = discovered[i]
+                let st_label = if !d.found {
+                    "not_found"
+                } else if d.has_hemogoblin && !d.servers.is_empty() {
+                    "mixed"
+                } else if d.has_hemogoblin {
+                    "connected"
+                } else if !d.servers.is_empty() {
+                    "standalone"
+                } else {
+                    "empty"
+                }
+                buf.push_str("{\"slug\":")
+                std.json.push_str(mut buf, d.client.slug())
+                buf.push_str(",\"name\":")
+                std.json.push_str(mut buf, d.client.label())
+                buf.push_str(",\"status\":")
+                std.json.push_str(mut buf, st_label)
+                buf.push_str(",\"path\":")
+                std.json.push_str(mut buf, d.primary_path)
+                buf.push_str(",\"standalone_servers\":")
+                buf.push_u64(d.servers.len())
+                buf.push_str(",\"supports_http\":")
+                buf.push_str(if d.client.supports_http() { "true" } else { "false" })
+                buf.push_byte('}')
+            }
+            buf.push_str("]}\n")
+            let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")
+            return 0u8
+        }
+        let out = "Detected AI Clients:\n"
+        for d in discovered {
+            let st_label = if !d.found {
+                "Not found"
+            } else if d.has_hemogoblin && !d.servers.is_empty() {
+                "Mixed (${d.servers.len()} duplicate server(s))"
+            } else if d.has_hemogoblin {
+                "Connected"
+            } else if !d.servers.is_empty() {
+                "Standalone (${d.servers.len()} server(s))"
+            } else {
+                "Empty"
+            }
+            out.push("  - ${d.client.label()} [${d.client.slug()}]: $st_label  (${d.primary_path})\n")
+        }
+        let _ = try std.sys.Stdio.write_out(out)
+        return 0u8
+    }
+
+    if action == "backups" {
+        let bdir = default_client_backup_dir(home)
+        let backups = match try list_client_backups(bdir, .None) {
+            .Ok(b) => b
+            .Err(e) => {
+                std.sys.Stdio.eprintln("hemogoblin clients backups: ${e.message}")
+                return 1u8
+            }
+        }
+        if parsed.json {
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("{\"backups\":[")
+            for i in 0..backups.len() {
+                if i > 0u64 { buf.push_byte(',') }
+                let b = backups[i]
+                buf.push_str("{\"client\":")
+                std.json.push_str(mut buf, b.client.slug())
+                buf.push_str(",\"path\":")
+                std.json.push_str(mut buf, b.backup_path)
+                buf.push_str(",\"timestamp\":")
+                std.json.push_str(mut buf, b.timestamp)
+                buf.push_byte('}')
+            }
+            buf.push_str("]}\n")
+            let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")
+        } else {
+            if backups.is_empty() {
+                let _ = try std.sys.Stdio.write_out("No client backups found in $bdir.\n")
+            } else {
+                let out = "Client Backups ($bdir):\n"
+                for b in backups {
+                    out.push("  - [${b.client.slug()}] ${b.timestamp}  ${b.backup_path}\n")
+                }
+                let _ = try std.sys.Stdio.write_out(out)
+            }
+        }
+        return 0u8
+    }
+
+    if action == "restore" {
+        if parsed.positionals.len() < 3u64 {
+            std.sys.Stdio.eprintln("usage: hemogoblin clients restore <backup-path>")
+            return 2u8
+        }
+        let bpath = parsed.positionals[2].clone()
+        match try restore_client_sync(bpath, .None) {
+            .Ok(res) => {
+                std.sys.Stdio.eprintln("restored ${res.target_path} (${res.restored_bytes} bytes)")
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("hemogoblin clients restore: ${e.message}")
+                return 1u8
+            }
+        }
+    }
+
+    if action == "connect" || action == "disconnect" {
+        let slug_opt: Option<str> = if parsed.positionals.len() >= 3u64 {
+            .Some(parsed.positionals[2].clone())
+        } else {
+            parsed.client.clone()
+        }
+        let .Some(slug) = slug_opt else {
+            std.sys.Stdio.eprintln("usage: hemogoblin clients $action <client-slug> [--write]")
+            return 2u8
+        }
+        let .Some(client) = ClientKind.from_slug(slug) else {
+            std.sys.Stdio.eprintln("hemogoblin clients: unknown client '$slug' (e.g. claude-desktop, claude-code, cursor, vscode, opencode, codex, windsurf, zed, antigravity)")
+            return 2u8
+        }
+        let mode: SyncMode = if action == "disconnect" { .Disconnect } else { .ConnectAndMigrate }
+        let opts = ClientSyncOptions {
+            client
+            target_path: parsed.file.clone()
+            mode
+            gateway_host: cfg.gateway.host.clone()
+            gateway_port: cfg.gateway.port
+            gateway_endpoint: cfg.gateway.endpoint.clone()
+            profile: parsed.profile.clone()
+            launcher_path: cli_self_executable()
+            config_path: parsed.config.clone()
+        }
+        let plan = match try preview_client_sync_from_env(opts) {
+            .Ok(p) => p
+            .Err(e) => {
+                std.sys.Stdio.eprintln("hemogoblin clients $action: ${e.message}")
+                return 1u8
+            }
+        }
+        if !parsed.write {
+            if parsed.json {
+                let buf = std.bytes.Bytes.new()
+                buf.push_str("{\"client\":")
+                std.json.push_str(mut buf, client.slug())
+                buf.push_str(",\"target_path\":")
+                std.json.push_str(mut buf, plan.target_path)
+                buf.push_str(",\"changed\":")
+                buf.push_str(if plan.changed { "true" } else { "false" })
+                buf.push_str(",\"written\":false,\"diff\":")
+                std.json.push_str(mut buf, plan.diff)
+                buf.push_str("}\n")
+                let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")
+            } else {
+                let out = "[${client.label()}] ${plan.target_path}\n"
+                if plan.changed {
+                    out.push(plan.diff)
+                    out.push("\nRe-run with --write to apply (automatic backup created).\n")
+                } else {
+                    out.push("No changes needed.\n")
+                }
+                let _ = try std.sys.Stdio.write_out(out)
+            }
+            return 0u8
+        }
+        let bdir = default_client_backup_dir(home)
+        match try apply_client_sync(plan, bdir) {
+            .Ok(applied) => {
+                if !applied.migrated_servers.is_empty() {
+                    if load_or_default_config(cfg_path) is .Some(cur_cfg) {
+                        let _ = merge_imported_servers(mut cur_cfg, applied.migrated_servers, false)
+                        let _ = try save_config_private(cfg_path, cur_cfg)
+                    }
+                }
+                std.sys.Stdio.eprintln("updated ${applied.target_path} (migrated ${applied.migrated_server_ids.len()} server(s))")
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("hemogoblin clients $action: ${e.message}")
+                return 1u8
+            }
+        }
+    }
+
+    std.sys.Stdio.eprintln("hemogoblin clients: unknown subcommand '$action' (expected list | connect | disconnect | backups | restore)")
+    2u8
+}
+
+priv fn cmd_install_cli(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ProcessMetricsSys, DaemonIpcSys } {
+    let target = cli_self_executable()
+    match install_cli_symlink(target, parsed.out, parsed.force) {
+        .Ok(link_path) => {
+            if parsed.json {
+                let buf = std.bytes.Bytes.new()
+                buf.push_str("{\"ok\":true,\"link\":")
+                std.json.push_str(mut buf, link_path)
+                buf.push_str(",\"target\":")
+                std.json.push_str(mut buf, target)
+                buf.push_str("}\n")
+                let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")
+            } else {
+                let _ = try std.sys.Stdio.write_out("Installed CLI symlink: $link_path -> $target\n")
+            }
+            0u8
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("hemogoblin install-cli: $msg")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_serve(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.tasks.Tasks, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let cfg_path = cli_canonical_path(parsed.config ?? resolve_default_config_path())
+    let load_sp = DebugSpan.begin(parsed.debug || cli_env_truthy("HEMOGOBLIN_DEBUG"))
     let .Some(cfg) = load_or_default_config(cfg_path) else { return 1u8 }
     let path_opt = Option.Some(cfg_path.clone())
     let load_smp = load_sp.finish()
-    let opts = launch_options(args)
+    let opts = cli_launch_options(parsed)
     let original = cfg.gateway.clone()
     opts.apply(mut cfg.gateway)
+    if parsed.require_auth {
+        cfg.gateway.auth_token_required = true
+    }
+
+    // Acquire single-instance lock BEFORE starting upstreams or binding HTTP port!
+    let lock_path = daemon_lock_path_for(cfg_path)
+    let lb: [u8] = lock_path
+    let lock_fd = DaemonIpcSys.try_acquire_lock(lb)
+    if lock_fd == -2i32 {
+        let holder = DaemonIpcSys.read_lock_pid(lb)
+        std.sys.Stdio.eprintln("hemogoblin serve: another daemon is already running for '${config_dir_for(cfg_path)}' (pid $holder)")
+        return 1u8
+    }
+
+    DaemonIpcSys.install_signal_handlers()
+
     let ep_url = "http://${cfg.gateway.host}:${cfg.gateway.port}${cfg.gateway.endpoint}"
     let needs_worker = cfg.needs_worker()
     let dbg_on = cfg.gateway.debug
+    let explicit_tok = cli_explicit_bearer_token(cfg_path)
 
     let init_sp = DebugSpan.begin(dbg_on)
     let eng_res = try GatewayEngine.new(move cfg, path_opt.clone())
     let .Ok(eng) = move eng_res else {
+        DaemonIpcSys.release_lock(lock_fd)
         std.sys.Stdio.eprintln("hemogoblin serve: failed to initialize engine")
         return 1u8
     }
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         st.launch = opts
         st.saved_settings = .Some(original)
+        st.connecting = true
     }
     defer eng.release()
     eng.load_oauth_tokens()
@@ -494,8 +1957,54 @@ priv fn cmd_serve(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Ne
         eng.record_debug("startup", "config.load", cfg_path, "ok", load_smp, "serve")
         eng.record_debug("startup", "engine.init", ep_url, "ok", init_sp.finish(), "ok")
     }
+
+    // Bind `daemon.sock` immediately so `hemogoblin stdio` and CLI commands connect in <20ms!
+    let sock_path = daemon_socket_path_for(cfg_path)
+    let sb: [u8] = sock_path
+    let ipc_listen_fd = DaemonIpcSys.listen_unix(sb)
+    let active_stdio = std.sync.Shared.new_atomic(0u64)
+    let daemon_cleaned_up = std.sync.Shared.new_atomic(false)
+
+    let oauth_store = default_oauth_store_path()
+    let ipc_env = snapshot_env()
+    let ipc_thread: Option<std.sys.Thread<()>> = if ipc_listen_fd >= 0i32 {
+        let ie = eng.share()
+        let ia = active_stdio.share()
+        let ic = daemon_cleaned_up.share()
+        let t = std.sys.Thread.spawn((move ie, ipc_listen_fd, cfg_path.clone(), sock_path.clone(), oauth_store, ipc_env, move ia, move ic, parsed.auto_daemon)) { move tup =>
+            let (e, lfd, cp, sp, osp, env_m, act, cln, auto_d) = move tup
+            cli_run_daemon_ipc_server(e, lfd, cp, sp, osp, env_m, act, cln, auto_d)
+            e.release()
+            std.sync.Shared.release_atomic(move act)
+            std.sync.Shared.release_atomic(move cln)
+        }
+        match move t {
+            .Ok(thr) => .Some(move thr)
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg: (e, lfd, _, _, _, _, act, cln, _), .. } = move err
+                DaemonIpcSys.close_fd(lfd)
+                e.release()
+                std.sync.Shared.release_atomic(move act)
+                std.sync.Shared.release_atomic(move cln)
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+
     let start_sp = DebugSpan.begin(dbg_on)
     eng.connect_all()
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.connecting = false
+        for s in st.config.servers {
+            if s.enabled && !s.lazy_start {
+                if st.statuses.get_view(s.id) is .Some(.Error { message, .. }) {
+                    std.sys.Stdio.eprintln("hemogoblin serve: warning: server '${s.id}' failed to connect: $message")
+                }
+            }
+        }
+    }
     if dbg_on {
         eng.record_debug("startup", "gateway.start", ep_url, "ok", start_sp.finish(), "mode=serve")
         eng.flush_debug_sink()
@@ -525,12 +2034,25 @@ priv fn cmd_serve(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Ne
 
     std.sys.Stdio.eprintln("hemogoblin v$VERSION starting on $ep_url (RSS: ${format_rss_kb(read_process_rss_kb(.None))})")
     let rc: u8 = try {
-        serve_gateway_http(eng, .None)?
+        serve_gateway_http(eng, .None, false, parsed.require_auth, explicit_tok)?
         0u8
     } catch {
         std.sys.IoError { kind, path: ep_p } => {
-            std.sys.Stdio.eprintln("hemogoblin serve: IO error ($kind): $ep_p")
-            1u8
+            if parsed.auto_daemon && kind == (std.sys.IoKind.Other { code: std.os.EADDRINUSE }) {
+                // Auto-launched daemon for stdio: keep serving `daemon.sock` even if another app owns HTTP port.
+                std.sys.Stdio.eprintln("hemogoblin serve: HTTP port busy ($ep_p); continuing Unix IPC daemon for stdio clients")
+                while !eng.should_stop() {
+                    if DaemonIpcSys.stop_signal_received() != 0i32 {
+                        eng.request_stop()
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(100))
+                }
+                0u8
+            } else {
+                std.sys.Stdio.eprintln("hemogoblin serve: IO error ($kind): $ep_p")
+                1u8
+            }
         }
         http.RouteConflict.Duplicate { .. }
             | http.RouteConflict.AmbiguousParam { .. }
@@ -550,6 +2072,8 @@ priv fn cmd_serve(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Ne
             1u8
         }
     }
+
+    // Shutdown cleanly BEFORE releasing client EOF wait so next daemon/test never races on lock/port!
     eng.request_stop()
     if move watch_thread is .Some(wt) {
         std.sys.Thread.join(move wt)
@@ -558,16 +2082,98 @@ priv fn cmd_serve(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Ne
     if eng.is_debug_enabled() {
         eng.flush_debug_sink()
     }
+    DaemonIpcSys.unlink_socket(sb)
+    DaemonIpcSys.release_lock(lock_fd)
+    daemon_cleaned_up.with { a => a.store(true, .Release) }
+
+    if move ipc_thread is .Some(it) {
+        std.sys.Thread.join(move it)
+    }
+    std.sync.Shared.release_atomic(move active_stdio)
+    std.sync.Shared.release_atomic(move daemon_cleaned_up)
     rc
 }
 
-priv fn cmd_stdio(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Stdio, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
-    let cfg_path = flag_value(args, "--config") ?? resolve_default_config_path()
-    let load_sp = DebugSpan.begin(has_flag(args, "--debug") || env_truthy("HEMOGOBLIN_DEBUG"))
-    let .Some(cfg) = load_or_default_config(cfg_path) else { return 1u8 }
+priv enum StdioHandshakeResult {
+    Connected { fd: i32 }
+    ConfigMismatch
+    Rejected { message: str }
+    Unavailable
+}
+
+priv fn cli_try_connect_stdio_bridge(
+    sock_path: str,
+    cfg_path: str,
+    profile: Option<str>,
+) -> StdioHandshakeResult needs { DaemonIpcSys } {
+    let sb: [u8] = sock_path
+    let fd = DaemonIpcSys.connect_unix(sb)
+    if fd < 0i32 {
+        return .Unavailable
+    }
+    let req = std.bytes.Bytes.new()
+    req.push_str("{\"cmd\":\"mcp_stdio\",\"config_path\":")
+    std.json.push_str(mut req, cfg_path)
+    if profile is .Some(p) && !p.trim().is_empty() {
+        req.push_str(",\"profile\":")
+        std.json.push_str(mut req, p.trim())
+    }
+    req.push_str("}\n")
+    if DaemonIpcSys.write_all(fd, req.view_of()) != 0i32 {
+        DaemonIpcSys.close_fd(fd)
+        return .Unavailable
+    }
+    let raw = std.buf.filled<u8>(4096u64, 0u8)
+    let buf = std.buf.slice_u8_mut(mut raw, 0u64, 4096u64)
+    let n = DaemonIpcSys.read_line(fd, mut buf, 2000i32)
+    if n <= 0i64 {
+        DaemonIpcSys.close_fd(fd)
+        return .Unavailable
+    }
+    let reply = match try buf[0..n.to_u64()].to_str() {
+        .Ok(s) => s.trim().clone()
+        .Err(_) => {
+            DaemonIpcSys.close_fd(fd)
+            return .Unavailable
+        }
+    }
+    let doc = match try std.json.Doc.parse(reply) {
+        .Ok(d) => d
+        .Err(_) => {
+            DaemonIpcSys.close_fd(fd)
+            return .Unavailable
+        }
+    }
+    let root = doc.root()
+    let ok = match root.get("ok") { .Some(v) => v.as_bool() ?? false, .None => false }
+    if ok {
+        return .Connected { fd }
+    }
+    let err_msg = match root.get("error") { .Some(v) => v.as_str() ?? "rejected", .None => "rejected" }
+    DaemonIpcSys.close_fd(fd)
+    if err_msg == "config_mismatch" {
+        .ConfigMismatch
+    } else {
+        .Rejected { message: err_msg }
+    }
+}
+
+priv fn cmd_stdio_standalone(parsed: CliParsedArgs, cfg_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.tasks.Tasks, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    DaemonIpcSys.install_signal_handlers()
+    let load_sp = DebugSpan.begin(parsed.debug || cli_env_truthy("HEMOGOBLIN_DEBUG"))
+    let .Some(raw_cfg) = load_or_default_config(cfg_path) else { return 1u8 }
+    let cfg = if parsed.profile is .Some(p) {
+        if raw_cfg.effective_profile(.Some(p.clone())).is_none() {
+            std.sys.Stdio.eprintln("hemogoblin stdio: unknown profile '$p'")
+            return 2u8
+        }
+        raw_cfg.apply_profile(.Some(p.clone()))
+    } else {
+        raw_cfg
+    }
     let path_opt = Option.Some(cfg_path.clone())
     let load_smp = load_sp.finish()
-    let opts = launch_options(args)
+    let opts = cli_launch_options(parsed)
     let original = cfg.gateway.clone()
     opts.apply(mut cfg.gateway)
     let watch = cfg.needs_worker() && (std.sys.Fs.exists(cfg_path) ?? false)
@@ -601,21 +2207,97 @@ priv fn cmd_stdio(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Ne
     rc
 }
 
-priv fn cmd_ui(args: [str]) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
-    let cfg_path = flag_value(args, "--config") ?? resolve_default_config_path()
-    let load_sp = DebugSpan.begin(has_flag(args, "--debug") || env_truthy("HEMOGOBLIN_DEBUG"))
+priv fn cmd_stdio(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.tasks.Tasks, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let cfg_path = cli_canonical_path(parsed.config ?? resolve_default_config_path())
+    if parsed.standalone {
+        return cmd_stdio_standalone(parsed, cfg_path)
+    }
+
+    // Validate config upfront so malformed TOML fails fast before launching a daemon.
+    let .Some(cfg) = load_or_default_config(cfg_path) else { return 1u8 }
+    if parsed.profile is .Some(p) && cfg.effective_profile(.Some(p.clone())).is_none() {
+        std.sys.Stdio.eprintln("hemogoblin stdio: unknown profile '$p'")
+        return 2u8
+    }
+
+    let sock_path = daemon_socket_path_for(cfg_path)
+    match cli_try_connect_stdio_bridge(sock_path, cfg_path, parsed.profile) {
+        .Connected { fd } => {
+            let rc = DaemonIpcSys.bridge_stdio(fd)
+            DaemonIpcSys.close_fd(fd)
+            return if rc == 0i32 { 0u8 } else { 1u8 }
+        }
+        .Rejected { message } => {
+            std.sys.Stdio.eprintln("hemogoblin stdio: $message")
+            return 2u8
+        }
+        .ConfigMismatch => {
+            // Another daemon in the same directory is serving a different config file; stay isolated.
+            return cmd_stdio_standalone(parsed, cfg_path)
+        }
+        .Unavailable => ()
+    }
+
+    // No daemon running yet for `<config_dir>`: auto-launch a detached `serve` daemon and wait up to 3s.
+    if cli_spawn_background_daemon(cfg_path, parsed, true) {
+        let waited: u64 = 0u64
+        while waited < 3000u64 {
+            match cli_try_connect_stdio_bridge(sock_path, cfg_path, parsed.profile) {
+                .Connected { fd } => {
+                    let rc = DaemonIpcSys.bridge_stdio(fd)
+                    DaemonIpcSys.close_fd(fd)
+                    return if rc == 0i32 { 0u8 } else { 1u8 }
+                }
+                .Rejected { message } => {
+                    std.sys.Stdio.eprintln("hemogoblin stdio: $message")
+                    return 2u8
+                }
+                .ConfigMismatch => return cmd_stdio_standalone(parsed, cfg_path)
+                .Unavailable => ()
+            }
+            std.sys.Clock.sleep(std.time.millis(30))
+            waited = waited + 30u64
+        }
+    }
+
+    // Fallback if daemon auto-launch could not attach within 3s.
+    std.sys.Stdio.eprintln("hemogoblin stdio: daemon unavailable; falling back to standalone mode")
+    cmd_stdio_standalone(parsed, cfg_path)
+}
+
+priv fn cmd_ui(parsed: CliParsedArgs) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let cfg_path = cli_canonical_path(parsed.config ?? resolve_default_config_path())
+
+    // Acquire single-instance lock BEFORE starting servers or binding HTTP port!
+    // If another instance already holds it, send `focus_window` over `daemon.sock` and exit 0 cleanly.
+    let lock_path = daemon_lock_path_for(cfg_path)
+    let sock_path = daemon_socket_path_for(cfg_path)
+    let lb: [u8] = lock_path
+    let lock_fd = DaemonIpcSys.try_acquire_lock(lb)
+    if lock_fd == -2i32 {
+        let _ = cli_ipc_send_command(sock_path, "{\"cmd\":\"focus_window\"}", 1000i32)
+        return 0u8
+    }
+
+    DaemonIpcSys.install_signal_handlers()
+
+    let load_sp = DebugSpan.begin(parsed.debug || cli_env_truthy("HEMOGOBLIN_DEBUG"))
     let loaded = load_or_default_config(cfg_path)
     let blocked = loaded.is_none()
     let cfg = loaded ?? GatewayConfig.default()
     let path_opt = Option.Some(cfg_path.clone())
     let load_smp = load_sp.finish()
-    let opts = launch_options(args)
+    let opts = cli_launch_options(parsed)
     let original = cfg.gateway.clone()
     opts.apply(mut cfg.gateway)
+    if parsed.require_auth {
+        cfg.gateway.auth_token_required = true
+    }
     let dbg_on = cfg.gateway.debug
     let init_sp = DebugSpan.begin(dbg_on)
     let eng_res = try GatewayEngine.new(move cfg, path_opt.clone())
     let .Ok(eng) = move eng_res else {
+        DaemonIpcSys.release_lock(lock_fd)
         std.sys.Stdio.eprintln("hemogoblin ui: failed to initialize engine")
         return 1u8
     }
@@ -634,12 +2316,54 @@ priv fn cmd_ui(args: [str]) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs
         eng.record_debug("startup", "config.load", cfg_path, if blocked { "error" } else { "ok" }, load_smp, "ui")
         eng.record_debug("startup", "engine.init", "ui", "ok", init_sp.finish(), "ok")
     }
+
+    // Bind `daemon.sock` so `hemogoblin stdio`, `status`, `auth login`, and second-instance focus work with Desktop UI!
+    let sb: [u8] = sock_path
+    let ipc_listen_fd = DaemonIpcSys.listen_unix(sb)
+    let active_stdio = std.sync.Shared.new_atomic(0u64)
+    let daemon_cleaned_up = std.sync.Shared.new_atomic(false)
+    let ui_oauth_store = default_oauth_store_path()
+    let ui_ipc_env = snapshot_env()
+    let ipc_thread: Option<std.sys.Thread<()>> = if ipc_listen_fd >= 0i32 {
+        let ie = eng.share()
+        let ia = active_stdio.share()
+        let ic = daemon_cleaned_up.share()
+        let t = std.sys.Thread.spawn((move ie, ipc_listen_fd, cfg_path.clone(), sock_path.clone(), ui_oauth_store, ui_ipc_env, move ia, move ic)) { move tup =>
+            let (e, lfd, cp, sp, osp, env_m, act, cln) = move tup
+            cli_run_daemon_ipc_server(e, lfd, cp, sp, osp, env_m, act, cln, false)
+            e.release()
+            std.sync.Shared.release_atomic(move act)
+            std.sync.Shared.release_atomic(move cln)
+        }
+        match move t {
+            .Ok(thr) => .Some(move thr)
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg: (e, lfd, _, _, _, _, act, cln), .. } = move err
+                DaemonIpcSys.close_fd(lfd)
+                e.release()
+                std.sync.Shared.release_atomic(move act)
+                std.sync.Shared.release_atomic(move cln)
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+
     let rc = run_desktop_ui(eng, path_opt)
     eng.request_stop()
     eng.shutdown_stdio_all()
-    if dbg_on {
+    if eng.is_debug_enabled() {
         eng.flush_debug_sink()
     }
+    DaemonIpcSys.unlink_socket(sb)
+    DaemonIpcSys.release_lock(lock_fd)
+    daemon_cleaned_up.with { a => a.store(true, .Release) }
+    if move ipc_thread is .Some(it) {
+        std.sys.Thread.join(move it)
+    }
+    std.sync.Shared.release_atomic(move active_stdio)
+    std.sync.Shared.release_atomic(move daemon_cleaned_up)
     rc
 }
 
@@ -654,40 +2378,49 @@ pub fn main() -> u8 {
         tls.awslc.Sys,
         tls.awslc.Live,
         http.DnsLookup,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        SafeHttpClientFetch,
         ui.WindowHost,
         ProcessMetricsSys,
+        DaemonIpcSys,
     } {
         let args = std.os.args()
-        if has_flag(args.view_of(), "--help") || has_flag(args.view_of(), "-h") {
-            let _ = try std.sys.Stdio.write_out(help_text())
+        let parsed = match parse_cli_args(args.view_of()) {
+            .Ok(p) => p
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("hemogoblin: $msg")
+                return 2u8
+            }
+        }
+        if parsed.help {
+            let _ = try std.sys.Stdio.write_out(cli_help_text())
             return 0u8
         }
-        if has_flag(args.view_of(), "--version") || has_flag(args.view_of(), "-v") {
+        if parsed.version {
             let _ = try std.sys.Stdio.write_out("hemogoblin $VERSION\n")
             return 0u8
         }
-        if has_flag(args.view_of(), "--host") && parse_bind_ipv4(flag_value(args.view_of(), "--host") ?? "").is_none() {
-            std.sys.Stdio.eprintln("hemogoblin: --host needs localhost or an IPv4 address")
+        if parsed.host is .Some(h) && parse_bind_ip(h).is_none() {
+            std.sys.Stdio.eprintln("hemogoblin: --host needs localhost, an IPv4 address, or an IPv6 address (e.g. ::1)")
             return 2u8
         }
-        if has_flag(args.view_of(), "--port") && port_option(args.view_of()).is_none() {
+        if parsed.port_raw.is_some() && cli_parse_port(parsed.port_raw).is_none() {
             std.sys.Stdio.eprintln("hemogoblin: --port needs a number between 1 and 65535")
             return 2u8
         }
-        let sub = if args.len() > 0 && !args[0].starts_with("-") {
-            args[0].clone()
-        } else {
-            "ui"
-        }
-        match sub {
-            "ui" => cmd_ui(args.view_of())
-            "serve" => cmd_serve(args.view_of())
-            "stdio" => cmd_stdio(args.view_of())
-            "import" => cmd_import(args.view_of())
-            "auth" => cmd_auth(args.view_of())
-            "inspect" => cmd_inspect(args.view_of())
-            "init" => cmd_init(args.view_of())
+        match parsed.subcommand {
+            "ui" => cmd_ui(parsed)
+            "serve" => cmd_serve(parsed)
+            "stdio" => cmd_stdio(parsed)
+            "status" => cmd_status(parsed)
+            "doctor" => cmd_doctor(parsed)
+            "logs" => cmd_logs(parsed)
+            "restart" => cmd_restart(parsed)
+            "clients" => cmd_clients(parsed)
+            "import" => cmd_import(parsed)
+            "auth" => cmd_auth(parsed)
+            "inspect" => cmd_inspect(parsed)
+            "init" => cmd_init(parsed)
+            "install-cli" => cmd_install_cli(parsed)
             other => {
                 std.sys.Stdio.eprintln("hemogoblin: unknown command '$other' (run with --help)")
                 2u8

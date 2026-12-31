@@ -122,6 +122,9 @@ priv fn run_oauth_flow_scoped(
     stop_ref: std.sync.Shared<std.sync.Atomic<bool>>,
     on_auth_url: |str| -> (),
     open_browser: bool = true,
+    cimd_url: Option<str> = .None,
+    redirect_port: Option<u16> = .None,
+    stored_client: Option<StoredOAuthRecord> = .None,
 ) -> Result<StoredOAuthRecord, OAuthError>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys }
 {
@@ -132,7 +135,21 @@ priv fn run_oauth_flow_scoped(
         } {
             try {
                 run_interactive_oauth_flow(
-                    server_id, server_name, url, www_opt, oauth_client_id, pre_secret, oauth_scopes, gens_ref, my_gen, stop_ref, on_auth_url, open_browser
+                    server_id,
+                    server_name,
+                    url,
+                    www_opt,
+                    oauth_client_id,
+                    pre_secret,
+                    oauth_scopes,
+                    gens_ref,
+                    my_gen,
+                    stop_ref,
+                    on_auth_url,
+                    open_browser,
+                    cimd_url,
+                    redirect_port,
+                    stored_client
                 )?
             }
         }
@@ -144,7 +161,21 @@ priv fn run_oauth_flow_scoped(
         } {
             try {
                 run_interactive_oauth_flow(
-                    server_id, server_name, url, www_opt, oauth_client_id, pre_secret, oauth_scopes, gens_ref, my_gen, stop_ref, on_auth_url, open_browser
+                    server_id,
+                    server_name,
+                    url,
+                    www_opt,
+                    oauth_client_id,
+                    pre_secret,
+                    oauth_scopes,
+                    gens_ref,
+                    my_gen,
+                    stop_ref,
+                    on_auth_url,
+                    open_browser,
+                    cimd_url,
+                    redirect_port,
+                    stored_client
                 )?
             }
         }
@@ -162,6 +193,7 @@ priv fn run_oauth_worker(
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } {
     let srv_opt: Option<ServerConfig> = .None
     let www_opt: Option<str> = .None
+    let prev_rec: Option<StoredOAuthRecord> = .None
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         for s in st.config.servers {
             if s.id == server_id {
@@ -171,6 +203,9 @@ priv fn run_oauth_worker(
         }
         if st.auth.get_view(server_id) is .Some(a) {
             www_opt = a.www_authenticate.clone()
+        }
+        if st.oauth_records.get_view(server_id) is .Some(r) {
+            prev_rec = .Some(r.clone_val())
         }
     }
     let .Some(srv) = srv_opt else { return }
@@ -182,6 +217,11 @@ priv fn run_oauth_worker(
         }
         _ => .None
     }
+    let prev_scope: Option<str> = match prev_rec {
+        .Some(r) => r.scope.clone()
+        .None => .None
+    }
+    let effective_scopes = compute_step_up_scopes(prev_scope, www_opt.clone(), oauth_scopes.view_of())
 
     let state_ref = eng.state.share()
     let stop_ref = eng.stop_flag.share()
@@ -194,7 +234,7 @@ priv fn run_oauth_worker(
         www_opt.clone(),
         oauth_client_id,
         pre_secret,
-        oauth_scopes.view_of(),
+        effective_scopes.view_of(),
         gens_ref,
         my_gen,
         stop_ref,
@@ -218,7 +258,10 @@ priv fn run_oauth_worker(
                 }
             }
         },
-        open_browser
+        open_browser,
+        srv.oauth_client_metadata_url,
+        srv.oauth_redirect_port,
+        prev_rec
     )
     std.sync.Shared.release_mutex(move state_ref)
     std.sync.Shared.release_atomic(move stop_ref)
@@ -227,7 +270,7 @@ priv fn run_oauth_worker(
 
     provide {
         tls.awslc.Live,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        SafeHttpClientFetch,
     } {
         match move flow_res {
             .Ok(rec) => {

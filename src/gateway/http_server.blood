@@ -1,5 +1,351 @@
 namespace hemogoblin
 
+/// Policy enforcing localhost DNS-rebinding protection, CSRF guards (`Host` + `Origin` + `Sec-Fetch-Site`),
+/// and per-user `0600` bearer token authentication across all HTTP routes.
+@derive(Eq, Show)
+pub struct HttpSecurityPolicy {
+    pub bind_host: str = "127.0.0.1"
+    pub bound_port: u16 = 7420u16
+    pub loopback_only: bool = true
+    pub require_auth: bool = false
+    pub bearer_token: Option<str> = .None
+}
+
+/// Constant-time equality comparison for bearer tokens and secrets.
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let max_len = if ab.len() > bb.len() { ab.len() } else { bb.len() }
+    let diff: u64 = ab.len() ^ bb.len()
+    for i in 0..max_len {
+        let av: u8 = if i < ab.len() { ab[i] } else { 0u8 }
+        let bv: u8 = if i < bb.len() { bb[i] } else { 0u8 }
+        diff = diff | (av ^ bv).to_u64()
+    }
+    diff == 0u64
+}
+
+priv fn httpsec_has_ctl_or_space(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes {
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn httpsec_parse_host_and_port(raw_host: str) -> Option<(str, Option<u16>)> {
+    let h = std.text.ascii_lower_str(raw_host.trim())
+    if h.is_empty() || httpsec_has_ctl_or_space(h) || h.contains("/") || h.contains("@") || h.contains(",") {
+        return .None
+    }
+    if h.starts_with("[") {
+        let .Ok(close) = try h.find_from("]", 1u64) else { return .None }
+        if close <= 1u64 { return .None }
+        let host_part = h[0..(close + 1u64)].clone()
+        if close + 1u64 == h.len() {
+            return .Some((host_part, .None))
+        }
+        if h.byte(close + 1u64) != ':' { return .None }
+        let port_str = h[(close + 2u64)..h.len()].clone()
+        let parsed: Option<u64> = try std.num.parse_u64(port_str)
+        match parsed {
+            .Some(p) if p >= 1u64 && p <= 65535u64 => .Some((host_part, .Some(p.to_u16())))
+            _ => .None
+        }
+    } else {
+        match try h.find_from(":", 0u64) {
+            .Ok(colon) => {
+                if colon == 0u64 { return .None }
+                let host_part = h[0..colon].clone()
+                let port_str = h[(colon + 1u64)..h.len()].clone()
+                let parsed: Option<u64> = try std.num.parse_u64(port_str)
+                match parsed {
+                    .Some(p) if p >= 1u64 && p <= 65535u64 => .Some((host_part, .Some(p.to_u16())))
+                    _ => .None
+                }
+            }
+            .Err(_) => .Some((h, .None))
+        }
+    }
+}
+
+priv fn httpsec_is_loopback_host_label(host_lower: str) -> bool {
+    host_lower == "127.0.0.1" || host_lower == "localhost" || host_lower == "[::1]"
+}
+
+priv fn httpsec_origin_allowed(origin_raw: str, policy: HttpSecurityPolicy) -> bool {
+    let orig = std.text.ascii_lower_str(origin_raw.trim())
+    if orig.is_empty() || orig == "null" || httpsec_has_ctl_or_space(orig) {
+        return false
+    }
+    if policy.loopback_only {
+        if policy.bound_port == 0u16 {
+            return orig == "http://127.0.0.1" || orig == "http://localhost" || orig == "http://[::1]"
+        }
+        let p = policy.bound_port
+        let exact = orig == "http://127.0.0.1:$p"
+            || orig == "http://localhost:$p"
+            || orig == "http://[::1]:$p"
+        if exact { return true }
+        if p == 80u16 {
+            return orig == "http://127.0.0.1" || orig == "http://localhost" || orig == "http://[::1]"
+        }
+        return false
+    }
+    // Non-loopback bindings still reject `Origin: null` and non-http(s) browser origins.
+    orig.starts_with("https://") || orig.starts_with("http://")
+}
+
+priv fn httpsec_extract_bearer(auth_header: str) -> Option<str> {
+    let trimmed = auth_header.trim()
+    if trimmed.len() <= 7u64 { return .None }
+    let prefix = std.text.ascii_lower_str(trimmed[0..7u64].clone())
+    if prefix != "bearer " { return .None }
+    let tok = trimmed[7..trimmed.len()].trim()
+    if tok.is_empty() { .None } else { .Some(tok.clone()) }
+}
+
+/// Validates bind host & authentication configuration.
+/// Refuses binding non-loopback interfaces (`0.0.0.0`, `::`, LAN IPs) without a configured bearer token!
+pub fn validate_bind_security(
+    host: str,
+    bound_port: u16,
+    configured_token: Option<str>,
+    require_auth_flag: bool,
+) -> Result<HttpSecurityPolicy, mcp.Error> {
+    if parse_bind_ip(host).is_none() {
+        return .Err(mcp.Error {
+            kind: .InvalidConfig
+            message: "Use localhost, an IPv4 address, or an IPv6 address (e.g. ::1) for gateway.host"
+        })
+    }
+    let loopback = is_loopback_bind_host(host)
+    let clean_tok: Option<str> = match configured_token {
+        .Some(t) if !t.trim().is_empty() => .Some(t.trim().clone())
+        _ => .None
+    }
+    if !loopback && clean_tok.is_none() {
+        return .Err(mcp.Error {
+            kind: .InvalidConfig
+            message: "Refusing to bind non-loopback host '$host' without a configured bearer token (set HEMOGOBLIN_AUTH_TOKEN or create gateway-token)"
+        })
+    }
+    let require_auth = !loopback || require_auth_flag
+    if require_auth && clean_tok.is_none() {
+        return .Err(mcp.Error {
+            kind: .InvalidConfig
+            message: "Authentication is required but no gateway bearer token is configured"
+        })
+    }
+    .Ok(HttpSecurityPolicy {
+        bind_host: host.clone()
+        bound_port
+        loopback_only: loopback
+        require_auth
+        bearer_token: clean_tok
+    })
+}
+
+/// Pure header-level HTTP security check covering DNS rebinding (`Host`), browser CSRF
+/// (`Origin` + `Sec-Fetch-Site`), and bearer authentication (`/api/control/*`, non-loopback,
+/// and `--require-auth` / `auth_token_required = true`).
+pub fn check_http_security_headers(
+    host: Option<str>,
+    origin: Option<str>,
+    sec_fetch_site: Option<str>,
+    auth_header: Option<str>,
+    path: str,
+    policy: HttpSecurityPolicy,
+) -> Result<(), (u16, str)> {
+    // 1. Strict Host validation on ALL routes (closes DNS rebinding on /health, /api/*, /mcp).
+    let .Some(host_val) = host else {
+        return .Err((400u16, "Missing Host header"))
+    }
+    let .Some((host_name, host_port)) = httpsec_parse_host_and_port(host_val) else {
+        return .Err((400u16, "Invalid Host header"))
+    }
+    if policy.loopback_only {
+        if !httpsec_is_loopback_host_label(host_name) {
+            return .Err((403u16, "Forbidden: Host header must be loopback"))
+        }
+        if host_port is .Some(p) && policy.bound_port > 0u16 && p != policy.bound_port {
+            return .Err((403u16, "Forbidden: Host port mismatch"))
+        }
+    }
+
+    // 2. Strict Sec-Fetch-Site validation on ALL routes (blocks cross-site/same-site browser CSRF).
+    if sec_fetch_site is .Some(sfs) {
+        let lower_sfs = std.text.ascii_lower_str(sfs.trim())
+        if lower_sfs == "cross-site" || lower_sfs == "same-site" {
+            return .Err((403u16, "Forbidden: cross-site browser request blocked"))
+        }
+    }
+
+    // 3. Strict Origin validation on ALL routes (absent Origin allowed for non-browser MCP clients).
+    if origin is .Some(orig) {
+        if !httpsec_origin_allowed(orig, policy) {
+            return .Err((403u16, "Forbidden: Origin not allowed"))
+        }
+    }
+
+    // 4. Bearer authentication: always enforced on /api/control/*, non-loopback binds, and when require_auth=true.
+    let is_control = path == "/api/control" || path.starts_with("/api/control/")
+    let must_auth = is_control || policy.require_auth || !policy.loopback_only
+    if must_auth {
+        let .Some(expected) = policy.bearer_token else {
+            return .Err((401u16, "Unauthorized: gateway bearer token not configured"))
+        }
+        let .Some(ah) = auth_header else {
+            return .Err((401u16, "Unauthorized: missing Authorization Bearer token"))
+        }
+        let .Some(got) = httpsec_extract_bearer(ah) else {
+            return .Err((401u16, "Unauthorized: invalid Authorization header"))
+        }
+        if !constant_time_eq(got, expected) {
+            return .Err((401u16, "Unauthorized: invalid bearer token"))
+        }
+    } else if auth_header is .Some(ah) {
+        // In default loopback mode, if a client explicitly presents a Bearer token and we have
+        // a gateway token configured, validate it cleanly so misconfigured clients fail fast.
+        if policy.bearer_token is .Some(expected) {
+            if httpsec_extract_bearer(ah) is .Some(got) && !constant_time_eq(got, expected) {
+                return .Err((401u16, "Unauthorized: invalid bearer token"))
+            }
+        }
+    }
+
+    .Ok(())
+}
+
+priv fn httpsec_has_duplicate_host_header(req: http.Request) -> bool {
+    let sp = req.head.headers
+    let raw_all = req.rx.view_of()
+    let start = sp.off.to_u64()
+    let end = start + sp.len.to_u64()
+    if end > raw_all.len() || start >= end {
+        return false
+    }
+    let hdr_text = std.text.from_utf8_slice(raw_all[start..end]) ?? return false
+    let host_count: u64 = 0u64
+    for line in hdr_text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        if (try trimmed.find_from(":", 0u64)) is .Ok(colon) {
+            let name = std.text.ascii_lower_str(trimmed[0..colon].trim())
+            if name == "host" {
+                host_count = host_count + 1u64
+                if host_count > 1u64 {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Middleware enforcing `Host` + `Origin` + `Sec-Fetch-Site` + bearer auth on an inbound `http.Request`.
+/// Returns `.Some(error_response)` if the request must be rejected, or `.None` if allowed.
+pub fn validate_http_security(req: http.Request, policy: HttpSecurityPolicy) -> Option<http.Response> {
+    if httpsec_has_duplicate_host_header(req) {
+        return .Some(
+            http.Response.text(400u16, "{\"error\":\"Duplicate Host header\"}")
+                .with_content_type("application/json")
+                .with_header("Cache-Control", "no-store")
+                .with_header("X-Content-Type-Options", "nosniff")
+        )
+    }
+    let path_str = std.text.from_utf8_slice(req.path()) ?? ""
+    match check_http_security_headers(
+        req.header("host"),
+        req.header("origin"),
+        req.header("sec-fetch-site"),
+        req.header("authorization"),
+        path_str,
+        policy
+    ) {
+        .Ok(()) => .None
+        .Err((status, msg)) => {
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("{\"error\":")
+            std.json.push_str(mut buf, msg)
+            buf.push_byte('}')
+            let body = buf.to_str() ?? "{\"error\":\"forbidden\"}"
+            let resp = http.Response.text(status, body)
+                .with_content_type("application/json")
+                .with_header("Cache-Control", "no-store")
+                .with_header("X-Content-Type-Options", "nosniff")
+            if status == 401u16 {
+                .Some(resp.with_header("WWW-Authenticate", "Bearer realm=\"hemogoblin\""))
+            } else {
+                .Some(resp)
+            }
+        }
+    }
+}
+
+priv fn httpsec_hex_encode(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let hi = (b >> 4u8).to_u64()
+        let lo = (b & 0x0Fu8).to_u64()
+        out.push(digits[hi..(hi + 1u64)])
+        out.push(digits[lo..(lo + 1u64)])
+    }
+    out
+}
+
+/// Loads an existing `<config_dir>/gateway-token` (`0600`) or generates a fresh 256-bit hex token
+/// when `create_if_missing` is true.
+pub fn load_or_create_gateway_token(
+    token_path: str,
+    create_if_missing: bool = true,
+) -> Option<str> needs { std.sys.Fs, std.sys.Random, ProcessMetricsSys } {
+    if (try std.sys.Fs.exists(token_path)) is .Ok(true) {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(token_path)
+        if raw_opt is .Some(raw) {
+            let t = raw.trim()
+            if t.len() >= 16u64 {
+                return .Some(t.clone())
+            }
+        }
+    }
+    if !create_if_missing {
+        return .None
+    }
+    let rnd = match try std.sys.Random.bytes(32u64) {
+        .Ok(b) if b.len() >= 32u64 => b
+        _ => return .None
+    }
+    let tok = httpsec_hex_encode(rnd.view_of())
+    if (try std.path.parent(token_path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
+        let _ = try std.sys.Fs.make_dir_all(parent)
+    }
+    if write_private_file(token_path, "$tok\n") {
+        .Some(tok)
+    } else {
+        .None
+    }
+}
+
+/// Maps `mcp.http.Error` to an accurate HTTP status (`400`, `413`, or `500`) instead of always returning `500`.
+pub fn map_mcp_http_error_response(err: mcp.http.Error) -> http.Response {
+    let status: u16 = match err.kind {
+        .BodyTooLarge | .EventTooLarge => 413u16
+        .InvalidHeader | .InvalidSessionId | .EmbeddedNewline | .InvalidUtf8 => 400u16
+        .InvalidConfig => 500u16
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"error\":")
+    std.json.push_str(mut buf, err.message)
+    buf.push_byte('}')
+    http.Response.text(status, buf.to_str() ?? "{\"error\":\"bad request\"}")
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "no-store")
+}
+
 /// Builds JSON status summary for `GET /health`.
 pub fn build_health_json(snap: GatewaySnapshot) -> str {
     let buf = std.bytes.Bytes.new()
@@ -70,6 +416,10 @@ pub fn build_status_json(snap: GatewaySnapshot) -> str {
             buf.push_str(",\"account\":")
             std.json.push_str(mut buf, acc)
         }
+        if snap.metrics.get_view(s.id) is .Some(m) && m.last_error is .Some(lerr) {
+            buf.push_str(",\"last_error\":")
+            std.json.push_str(mut buf, lerr)
+        }
         buf.push_byte('}')
     }
     buf.push_str("]}")
@@ -86,20 +436,49 @@ pub struct HttpBridgeState {
 }
 
 /// Creates the `mcp.http.Server` config for Hemogoblin's downstream endpoint.
-pub fn gateway_mcp_http_config(cfg: GatewayConfig) -> mcp.http.Server.Config {
+pub fn gateway_mcp_http_config(cfg: GatewayConfig, bound_port: u16 = 0u16) -> mcp.http.Server.Config {
     let sess = mcp.Session.Config.new("hemogoblin", VERSION.clone())
     sess.max_message_bytes = cfg.gateway.max_message_bytes
     sess.tool_changes = .Notify
     sess.resource_changes = .Notify
     sess.prompt_changes = .Notify
-    let origin: mcp.http.OriginPolicy = if cfg.gateway.host == "127.0.0.1" || cfg.gateway.host == "localhost" {
-        .LoopbackOnly
+    let loopback = is_loopback_bind_host(cfg.gateway.host)
+    let port = if bound_port > 0u16 { bound_port } else { cfg.gateway.port }
+    let allowed_hosts: Vec<str> = if loopback {
+        if port > 0u16 {
+            [
+                "127.0.0.1:$port",
+                "localhost:$port",
+                "[::1]:$port",
+                "127.0.0.1",
+                "localhost",
+                "[::1]",
+            ]
+        } else {
+            ["127.0.0.1", "localhost", "[::1]"]
+        }
+    } else {
+        []
+    }
+    let origin: mcp.http.OriginPolicy = if loopback {
+        if port > 0u16 {
+            .AllowList {
+                origins: [
+                    "http://127.0.0.1:$port",
+                    "http://localhost:$port",
+                    "http://[::1]:$port",
+                ]
+            }
+        } else {
+            .LoopbackOnly
+        }
     } else {
         .AllowAny
     }
     mcp.http.Server.Config {
         session: sess
         origin
+        allowed_hosts
         require_standard_headers: .IfPresent
         era: .Dual
         max_message_bytes: cfg.gateway.max_message_bytes
@@ -134,7 +513,8 @@ pub fn GatewayEngine.sync_http_catalog(
     starting
 }
 
-/// Live `http.App` layer bridging Hemogoblin's HTTP endpoint, `/health`, and `/api/status`.
+/// Live `http.App` layer bridging Hemogoblin's HTTP endpoint, `/health`, `/api/*`, and `/api/control/*`,
+/// enforcing strict `Host` + `Origin` + `Sec-Fetch-Site` + bearer auth middleware on ALL routes.
 pub layer GatewayHttpApp(
     eng_state: std.sync.Shared<std.sync.Mutex<GatewayState>>,
     eng_pool: std.sync.Shared<std.sync.Mutex<Vec<LiveStdioSlot>>>,
@@ -143,6 +523,7 @@ pub layer GatewayHttpApp(
     eng_oauth_threads: std.sync.Shared<std.sync.Mutex<Vec<std.sys.Thread<()>>>>,
     bridge: std.sync.Shared<std.sync.Mutex<HttpBridgeState>>,
     endpoint: str,
+    security: HttpSecurityPolicy,
 ): http.App needs { std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 10u32)?
@@ -150,10 +531,15 @@ pub layer GatewayHttpApp(
         b.add(.Get, "/api/debug/profile", 12u32)?
         b.add(.Get, "/api/debug/events", 13u32)?
         b.add(.Post, "/api/debug/reset", 14u32)?
+        b.add(.Get, "/api/control/status", 15u32)?
         mcp.http.register_routes(mut b, endpoint, 1u32, 2u32, 3u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        // Enforce Host + Origin + Sec-Fetch-Site + Bearer Auth middleware BEFORE any route runs!
+        if validate_http_security(req, security) is .Some(rejected) {
+            return rejected
+        }
         if http.unmatched_response(req) is .Some(ans) {
             return ans
         }
@@ -171,13 +557,17 @@ pub layer GatewayHttpApp(
             let snap = eng.snapshot_for_http()
             if dbg_on { eng.record_debug("http", "http.request", path_str, "ok", req_sp.finish(), "status=200") }
             eng.release()
-            return http.Response.ok(build_health_json(snap)).with_content_type("application/json")
+            return http.Response.ok(build_health_json(snap))
+                .with_content_type("application/json")
+                .with_header("Cache-Control", "no-store")
         }
-        if path_str == "/api/status" {
+        if path_str == "/api/status" || path_str == "/api/control/status" {
             let snap = eng.snapshot_for_http()
             if dbg_on { eng.record_debug("http", "http.request", path_str, "ok", req_sp.finish(), "status=200") }
             eng.release()
-            return http.Response.ok(build_status_json(snap)).with_content_type("application/json")
+            return http.Response.ok(build_status_json(snap))
+                .with_content_type("application/json")
+                .with_header("Cache-Control", "no-store")
         }
         if path_str == "/api/debug/profile" {
             if !dbg_on {
@@ -186,7 +576,9 @@ pub layer GatewayHttpApp(
             }
             let dsnap = eng.debug_snapshot()
             eng.release()
-            return http.Response.ok(build_debug_profile_json(dsnap)).with_content_type("application/json")
+            return http.Response.ok(build_debug_profile_json(dsnap))
+                .with_content_type("application/json")
+                .with_header("Cache-Control", "no-store")
         }
         if path_str == "/api/debug/events" {
             if !dbg_on {
@@ -195,7 +587,9 @@ pub layer GatewayHttpApp(
             }
             let dsnap = eng.debug_snapshot()
             eng.release()
-            return http.Response.ok(build_debug_events_json(dsnap)).with_content_type("application/json")
+            return http.Response.ok(build_debug_events_json(dsnap))
+                .with_content_type("application/json")
+                .with_header("Cache-Control", "no-store")
         }
         if path_str == "/api/debug/reset" {
             if !dbg_on {
@@ -204,23 +598,37 @@ pub layer GatewayHttpApp(
             }
             eng.reset_debug()
             eng.release()
-            return http.Response.ok("{\"status\":\"reset\"}").with_content_type("application/json")
+            return http.Response.ok("{\"status\":\"reset\"}")
+                .with_content_type("application/json")
+                .with_header("Cache-Control", "no-store")
         }
 
         let _ = eng.sync_http_catalog(bridge, dbg_on)
-        let out_res = std.sync.Shared.with_mutex(bridge) { mut br =>
-            let r: Option<mcp.http.Outcome> = try br.mcp_server.handle_http(req)
-            if r is .Some(outcome) && !outcome.closed_streams.is_empty() {
-                br.notify_streams = true
+        let out_res: Result<mcp.http.Outcome, Option<mcp.http.Error>> = std.sync.Shared.with_mutex(bridge) { mut br =>
+            try {
+                let outcome = br.mcp_server.handle_http(req)?
+                if !outcome.closed_streams.is_empty() {
+                    br.notify_streams = true
+                }
+                Result.Ok<mcp.http.Outcome, Option<mcp.http.Error>>(move outcome)
+            } catch {
+                mcp.http.Error { kind, message } => Result.Err<mcp.http.Outcome, Option<mcp.http.Error>>(Option.Some(mcp.http.Error { kind, message }))
+                std.os.Errno { .. } => Result.Err<mcp.http.Outcome, Option<mcp.http.Error>>(Option.None)
             }
-            r
         }
         match move out_res {
-            .None => {
+            .Err(.Some(mcp_err)) => {
+                if dbg_on {
+                    eng.record_debug("http", "http.request", path_str, "error", req_sp.finish(), mcp_err.message)
+                }
+                eng.release()
+                map_mcp_http_error_response(mcp_err)
+            }
+            .Err(.None) => {
                 eng.release()
                 http.Response.status(500u16)
             }
-            .Some(outcome) => {
+            .Ok(outcome) => {
                 let mcp.http.Outcome { response, event, stream_id, .. } = move outcome
                 let failed = false
                 match (move event, stream_id) {
@@ -276,18 +684,32 @@ pub layer GatewayHttpApp(
     }
 }
 
-/// Login may overlap shutdown of a previous instance. Keep the same socket
-/// address and retry only EADDRINUSE. CLI callers still fail immediately.
-priv fn listen_gateway(eng: GatewayEngine, addr: u32, port: u16, desktop: bool) -> std.os.Fd
+priv fn httpsec_listen_ip(ip: std.sys.IpAddr, port: u16) -> std.os.Fd
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    match ip {
+        .V4(v4) => std.sys.Net.listen(
+            .V4 { ip: v4, port },
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32, v6_only: .None }
+        )?
+        .V6(v6) => std.sys.Net.listen(
+            .V6 { ip: v6, port, scope_id: 0u32 },
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32, v6_only: .Some(true) }
+        )?
+    }
+}
+
+/// Login and quick restarts may briefly overlap shutdown of a previous instance.
+/// Retry only `EADDRINUSE` cleanly on both IPv4 and IPv6 listeners.
+priv fn httpsec_listen_gateway(eng: GatewayEngine, ip: std.sys.IpAddr, port: u16, desktop: bool) -> std.os.Fd
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    if !desktop { return http.listen_on(addr, port)? }
-    let delays: [u64; 5] = [2, 4, 8, 16, 32]
+    let delays: Vec<u64> = if desktop { [2u64, 4u64, 8u64, 16u64, 32u64] } else { [1u64, 2u64, 4u64] }
     for steps in delays {
-        match try http.listen_on(addr, port) {
+        match try httpsec_listen_ip(ip, port) {
             .Ok(fd) => return move fd
             .Err(e) => {
                 if e.kind != (std.sys.IoKind.Other { code: std.os.EADDRINUSE }) { fail e }
-                if steps == 2 {
+                if desktop && steps == 2u64 {
                     std.sync.Shared.with_mutex(eng.state) { mut st =>
                         st.retrying_port = .Some(port)
                         st.revision += 1
@@ -300,7 +722,7 @@ priv fn listen_gateway(eng: GatewayEngine, addr: u32, port: u16, desktop: bool) 
             }
         }
     }
-    http.listen_on(addr, port)?
+    httpsec_listen_ip(ip, port)?
 }
 
 /// Runs the downstream Streamable HTTP server until `eng.stop_flag` is set.
@@ -308,24 +730,36 @@ pub fn serve_gateway_http(
     eng: GatewayEngine,
     port_override: Option<u16> = .None,
     desktop: bool = false,
+    require_auth_override: bool = false,
+    explicit_bearer_token: Option<str> = .None,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client, ProcessMetricsSys } fails { std.sys.IoError, http.RouteConflict, mcp.Error, mcp.http.Error } {
-    let (cfg, cat, rev) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+    let (cfg, cfg_path, cat, rev) = std.sync.Shared.with_mutex(eng.state) { mut st =>
         let cat = take_catalog(mut st)?
-        (st.config.clone_val(), move cat, st.catalog_revision)
+        (st.config.clone_val(), st.config_path.clone(), move cat, st.catalog_revision)
     }
     let port = port_override ?? cfg.gateway.port
-    let .Some(bind_addr) = parse_bind_ipv4(cfg.gateway.host) else {
-        fail mcp.Error { kind: .InvalidConfig, message: "Use localhost or an IPv4 address for gateway.host" }
+    let .Some(bind_ip) = parse_bind_ip(cfg.gateway.host) else {
+        fail mcp.Error { kind: .InvalidConfig, message: "Use localhost, an IPv4 address, or an IPv6 address (e.g. ::1) for gateway.host" }
     }
+    let loopback = is_loopback_bind_host(cfg.gateway.host)
+
+    // Resolve bearer token: explicit override -> `<config_dir>/gateway-token` (auto-created on loopback,
+    // must be pre-configured on non-loopback so `0.0.0.0` / LAN binds never open unauthenticated!).
+    let token_opt: Option<str> = match explicit_bearer_token {
+        .Some(t) if !t.trim().is_empty() => .Some(t.trim().clone())
+        _ => match cfg_path {
+            .Some(cp) => load_or_create_gateway_token(gateway_token_path_for(cp), loopback)
+            .None => .None
+        }
+    }
+    let require_auth = require_auth_override || cfg.gateway.auth_token_required
+    // Fail fast BEFORE binding socket if non-loopback or require_auth has no bearer token!
+    let _ = validate_bind_security(cfg.gateway.host, port, token_opt.clone(), require_auth)?
+
     let endpoint = cfg.gateway.endpoint.clone()
-
-    let mcp_http_cfg = gateway_mcp_http_config(cfg)
-    let mcp_srv = mcp.http.Server.new(move mcp_http_cfg, move cat)?
-    let http_cfg = mcp_srv.http_config()
-
     let debug = eng.is_debug_enabled()
     let bind_span = DebugSpan.begin(debug)
-    let listener = listen_gateway(eng, bind_addr, port, desktop) catch {
+    let listener = httpsec_listen_gateway(eng, bind_ip, port, desktop) catch {
         err => {
             if debug && !eng.should_stop() {
                 eng.record_debug("http", "http.bind", "listener", "error", bind_span.finish(), "port=$port")
@@ -338,6 +772,11 @@ pub fn serve_gateway_http(
     if debug {
         eng.record_debug("http", "http.bind", "listener", "ok", bind_span.finish(), "port=$actual_port")
     }
+
+    let security = validate_bind_security(cfg.gateway.host, actual_port, token_opt, require_auth)?
+    let mcp_http_cfg = gateway_mcp_http_config(cfg, actual_port)
+    let mcp_srv = mcp.http.Server.new(move mcp_http_cfg, move cat)?
+    let http_cfg = mcp_srv.http_config()
 
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         st.listener_error = .None
@@ -370,8 +809,12 @@ pub fn serve_gateway_http(
     }
     let app_bridge = bridge.share()
     defer std.sync.Shared.release_mutex(move app_bridge)
+    let opts_addr: u32 = match bind_ip {
+        .V4(v4) => v4.bits()
+        .V6(_) => http.LOOPBACK
+    }
     let opts = http.ServeOptions {
-        addr: bind_addr
+        addr: opts_addr
         config: http_cfg
         max_conns: 128u64
         tick_ms: .Some(if desktop { 250u64 } else { 1000u64 })
@@ -379,7 +822,7 @@ pub fn serve_gateway_http(
     }
     eng.refresh_rss()
     provide {
-        GatewayHttpApp(app_state, app_pool, app_stop, app_gens, app_oauth_threads, app_bridge, endpoint)
+        GatewayHttpApp(app_state, app_pool, app_stop, app_gens, app_oauth_threads, app_bridge, endpoint, security)
     } {
         provide { GatewayStreams(app_state, app_bridge) } {
             serve_gateway_streams(eng, bridge, listener, opts)?
@@ -391,13 +834,13 @@ pub fn serve_gateway_http(
     }
 }
 
-/// Thread entry helper for the HTTP gateway server; provides stateful TLS and HTTP client layers inside the worker frame.
+/// Thread entry helper for the HTTP gateway server; provides stateful TLS and per-target SSRF-safe HTTP client layers inside the worker frame.
 pub fn run_http_worker(
     eng: GatewayEngine,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } {
     provide {
         tls.awslc.Live,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        SafeHttpClientFetch,
     } {
         let err_msg: Option<str> = try {
             serve_gateway_http(eng, .None, true)?

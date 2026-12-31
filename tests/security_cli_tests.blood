@@ -1,0 +1,471 @@
+namespace hemogoblin
+
+// ============================================================================
+// 1. Localhost HTTP Security Middleware & Bind Guard Tests
+// ============================================================================
+
+test "validate_bind_security refuses non-loopback without bearer token and accepts with token" {
+    assert validate_bind_security("0.0.0.0", 7420u16, .None, false).is_err()
+    assert validate_bind_security("192.168.1.10", 7420u16, .None, false).is_err()
+    assert validate_bind_security("::", 7420u16, .None, false).is_err()
+    assert validate_bind_security("127.0.0.1", 7420u16, .None, true).is_err()
+
+    let ok_lan = validate_bind_security("0.0.0.0", 7420u16, .Some("secret-token-value-123456"), false)?
+    assert !ok_lan.loopback_only
+    assert ok_lan.require_auth
+
+    let ok_v6 = validate_bind_security("::1", 7420u16, .None, false)?
+    assert ok_v6.loopback_only
+    assert !ok_v6.require_auth
+}
+
+test "check_http_security_headers enforces Host, Origin, Sec-Fetch-Site, and Bearer auth on ALL routes" {
+    let policy = HttpSecurityPolicy {
+        bind_host: "127.0.0.1"
+        bound_port: 7420u16
+        loopback_only: true
+        require_auth: false
+        bearer_token: .Some("tok-0123456789abcdef0123456789abcdef")
+    }
+
+    // DNS rebinding Host attacks blocked across /health, /api/status, /api/debug/reset, and /mcp.
+    for path in ["/health", "/api/status", "/api/debug/reset", "/mcp"] {
+        assert check_http_security_headers(.Some("evil.example:7420"), .None, .None, .None, path, policy).is_err()
+        assert check_http_security_headers(.Some("127.0.0.1:9999"), .None, .None, .None, path, policy).is_err()
+        assert check_http_security_headers(.None, .None, .None, .None, path, policy).is_err()
+        // Cross-origin browser CSRF blocked even with valid loopback Host.
+        assert check_http_security_headers(.Some("127.0.0.1:7420"), .Some("https://evil.com"), .None, .None, path, policy).is_err()
+        assert check_http_security_headers(.Some("127.0.0.1:7420"), .Some("http://127.0.0.1:3000"), .None, .None, path, policy).is_err()
+        assert check_http_security_headers(.Some("127.0.0.1:7420"), .Some("null"), .None, .None, path, policy).is_err()
+        assert check_http_security_headers(.Some("127.0.0.1:7420"), .None, .Some("cross-site"), .None, path, policy).is_err()
+        assert check_http_security_headers(.Some("127.0.0.1:7420"), .None, .Some("same-site"), .None, path, policy).is_err()
+        // Non-browser loopback client (no Origin) with matching Host succeeds.
+        assert check_http_security_headers(.Some("127.0.0.1:7420"), .None, .None, .None, path, policy).is_ok()
+        assert check_http_security_headers(.Some("[::1]:7420"), .Some("http://[::1]:7420"), .Some("same-origin"), .None, path, policy).is_ok()
+    }
+
+    // /api/control/* ALWAYS enforces bearer auth even on loopback!
+    assert check_http_security_headers(.Some("127.0.0.1:7420"), .None, .None, .None, "/api/control/status", policy).is_err()
+    assert check_http_security_headers(.Some("127.0.0.1:7420"), .None, .None, .Some("Bearer wrong"), "/api/control/status", policy).is_err()
+    assert check_http_security_headers(
+        .Some("127.0.0.1:7420"),
+        .None,
+        .None,
+        .Some("Bearer tok-0123456789abcdef0123456789abcdef"),
+        "/api/control/status",
+        policy
+    ).is_ok()
+
+    // require_auth = true enforces bearer auth on /mcp too.
+    let strict = HttpSecurityPolicy {
+        bind_host: "127.0.0.1"
+        bound_port: 7420u16
+        loopback_only: true
+        require_auth: true
+        bearer_token: .Some("tok-0123456789abcdef0123456789abcdef")
+    }
+    assert check_http_security_headers(.Some("127.0.0.1:7420"), .None, .None, .None, "/mcp", strict).is_err()
+    assert check_http_security_headers(
+        .Some("127.0.0.1:7420"),
+        .None,
+        .None,
+        .Some("Bearer tok-0123456789abcdef0123456789abcdef"),
+        "/mcp",
+        strict
+    ).is_ok()
+
+    assert constant_time_eq("abc123", "abc123")
+    assert !constant_time_eq("abc123", "abc124")
+    assert !constant_time_eq("abc123", "abc12")
+}
+
+test "map_mcp_http_error_response returns 400 and 413 instead of 500" {
+    let r413 = map_mcp_http_error_response(mcp.http.Error { kind: .BodyTooLarge, message: "too large" })
+    assert r413.status == 413u16
+    let r400 = map_mcp_http_error_response(mcp.http.Error { kind: .InvalidHeader, message: "bad header" })
+    assert r400.status == 400u16
+    let r500 = map_mcp_http_error_response(mcp.http.Error { kind: .InvalidConfig, message: "cfg" })
+    assert r500.status == 500u16
+}
+
+test "load_or_create_gateway_token persists 0600 random token and reloads identically" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-tok")?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/gateway-token"
+        let .Some(t1) = load_or_create_gateway_token(path, true) else { assert false; return }
+        assert t1.len() == 64u64
+        let st = std.sys.Fs.lstat(path)?
+        assert (st.mode & 0o777u16) == 0o600u16
+        let .Some(t2) = load_or_create_gateway_token(path, true) else { assert false; return }
+        assert t1 == t2
+    }
+}
+
+// ============================================================================
+// 2. Watcher Path Classification & Self-Write Suppression Tests
+// ============================================================================
+
+test "classify_watch_batch uses exact path matching and ignores internal runtime files" {
+    // Must NOT false-match sibling suffix "foo-hemogoblin.toml"!
+    let (hit_false, rel_false) = classify_watch_batch(
+        ["/tmp/dir/foo-hemogoblin.toml"],
+        "/tmp/dir/hemogoblin.toml",
+        .None
+    )
+    assert !hit_false
+    assert rel_false == 1u64
+
+    // Exact match succeeds (including relative target with path-separator boundary).
+    let (hit_abs, _) = classify_watch_batch(["/tmp/dir/hemogoblin.toml"], "/tmp/dir/hemogoblin.toml", .None)
+    assert hit_abs
+    let (hit_rel, _) = classify_watch_batch(["/tmp/dir/hemogoblin.toml"], "hemogoblin.toml", .None)
+    assert hit_rel
+    let (hit_rel_bad, _) = classify_watch_batch(["/tmp/dir/my-hemogoblin.toml"], "hemogoblin.toml", .None)
+    assert !hit_rel_bad
+
+    // Internal files must be ignored completely (0 relevant events).
+    let (hit_int, rel_int) = classify_watch_batch(
+        [
+            "/tmp/dir/oauth-tokens.json",
+            "/tmp/dir/oauth-tokens.json.lock",
+            "/tmp/dir/gateway-token",
+            "/tmp/dir/daemon.sock",
+            "/tmp/dir/daemon.lock",
+            "/tmp/dir/hemogoblin.toml.bak",
+            "/tmp/dir/hemogoblin.toml.lock",
+            "/tmp/dir/hemogoblin.toml.tmp.abcdef",
+            "/tmp/dir/trace.jsonl",
+        ],
+        "/tmp/dir/hemogoblin.toml",
+        .Some("/tmp/dir/trace.jsonl")
+    )
+    assert !hit_int
+    assert rel_int == 0u64
+}
+
+test "is_noop_config_self_write suppresses identical saves and allows real external edits" {
+    provide { std.sys.Host, std.sys.Threads.Live, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-selfw")?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/hemogoblin.toml"
+        let cfg = GatewayConfig.default()
+        cfg.gateway.port = 7425u16
+        save_config_private(path, cfg)?
+
+        let eng = GatewayEngine.new(cfg.clone_val(), .Some(path.clone()))?
+        defer eng.release()
+
+        // Disk matches active engine config -> suppressed!
+        assert is_noop_config_self_write(eng, path)
+
+        // External edit changes separator -> NOT suppressed!
+        let changed = cfg.clone_val()
+        changed.gateway.separator = "-"
+        save_config_private(path, changed)?
+        assert !is_noop_config_self_write(eng, path)
+
+        // Pending reload error -> NEVER suppressed (fixing file must clear error).
+        save_config_private(path, cfg)?
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.last_reload_error = .Some("previous syntax error")
+        }
+        assert !is_noop_config_self_write(eng, path)
+    }
+}
+
+// ============================================================================
+// 3. Native Daemon IPC, Single-Instance Lock, Socket Hashing, PATH, Symlink & Keychain
+// ============================================================================
+
+test "DaemonIpcSys single-instance lock, long-path socket hashing, AF_UNIX 0600 IPC, PATH, symlink, and Keychain gate" {
+    provide { std.sys.Host, std.sys.Threads.Live, ProcessMetricsSys, DaemonIpcSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-ipc")?
+        defer dir.close_quiet()
+
+        // 1. Single-instance flock + PID tracking.
+        let lock_path = "${dir.path()}/daemon.lock"
+        let lb: [u8] = lock_path
+        let fd1 = DaemonIpcSys.try_acquire_lock(lb)
+        assert fd1 >= 0i32
+        let lock_st = std.sys.Fs.lstat(lock_path)?
+        assert (lock_st.mode & 0o777u16) == 0o600u16
+        // Second acquire returns -2 (already locked).
+        assert DaemonIpcSys.try_acquire_lock(lb) == -2i32
+        assert DaemonIpcSys.read_lock_pid(lb) == ProcessMetricsSys.getpid()
+        DaemonIpcSys.release_lock(fd1)
+        assert DaemonIpcSys.read_lock_pid(lb) == 0i32
+
+        // 2. Socket path scoping & macOS 104-byte sun_path limit fallback.
+        let short_sock = daemon_socket_path_for("${dir.path()}/hemogoblin.toml")
+        assert short_sock.len() <= 100u64
+        let long_dir = "${dir.path()}/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        std.sys.Fs.make_dir_all(long_dir)?
+        let long_sock = daemon_socket_path_for("$long_dir/hemogoblin.toml")
+        assert long_sock.len() <= 100u64
+        assert long_sock.ends_with(".sock")
+        assert long_sock != short_sock
+
+        // 3. AF_UNIX 0600 listen + connect + line round-trip.
+        let sb: [u8] = short_sock
+        let lfd = DaemonIpcSys.listen_unix(sb)
+        assert lfd >= 0i32
+        let sock_st = std.sys.Fs.lstat(short_sock)?
+        assert (sock_st.mode & 0o777u16) == 0o600u16
+
+        let srv_thr = std.sys.Thread.spawn(lfd) { move listen_fd =>
+            let cfd = DaemonIpcSys.accept_unix(listen_fd, 3000i32)
+            if cfd < 0i32 { return false }
+            let raw = std.buf.filled<u8>(1024u64, 0u8)
+            let buf = std.buf.slice_u8_mut(mut raw, 0u64, 1024u64)
+            let n = DaemonIpcSys.read_line(cfd, mut buf, 2000i32)
+            let ok = if n > 0i64 {
+                let rep: [u8] = "{\"ok\":true}\n"
+                DaemonIpcSys.write_all(cfd, rep) == 0i32
+            } else {
+                false
+            }
+            DaemonIpcSys.close_fd(cfd)
+            ok
+        }
+
+        let cfd = DaemonIpcSys.connect_unix(sb)
+        let ping_ok = if cfd >= 0i32 {
+            let ping: [u8] = "{\"cmd\":\"status\"}\n"
+            let w_ok = DaemonIpcSys.write_all(cfd, ping) == 0i32
+            let raw_rep = std.buf.filled<u8>(1024u64, 0u8)
+            let rep_buf = std.buf.slice_u8_mut(mut raw_rep, 0u64, 1024u64)
+            let rn = DaemonIpcSys.read_line(cfd, mut rep_buf, 2000i32)
+            let r_ok = if rn > 0i64 {
+                (rep_buf[0..rn.to_u64()].to_str() ?? "").trim() == "{\"ok\":true}"
+            } else {
+                false
+            }
+            DaemonIpcSys.close_fd(cfd)
+            w_ok && r_ok
+        } else {
+            false
+        }
+        let srv_ok = match move srv_thr {
+            .Ok(t) => std.sys.Thread.join(move t)
+            .Err(_) => false
+        }
+        assert ping_ok
+        assert srv_ok
+        DaemonIpcSys.close_fd(lfd)
+        DaemonIpcSys.unlink_socket(sb)
+        assert !(std.sys.Fs.exists(short_sock) ?? true)
+
+        // 4. Signal handler state starts clear.
+        DaemonIpcSys.install_signal_handlers()
+        DaemonIpcSys.reset_stop_signal()
+        assert DaemonIpcSys.stop_signal_received() == 0i32
+
+        // 5. Login-shell PATH merge (timeout 0 skips shell spawn and merges standard dirs).
+        let merged_path = resolve_login_shell_path(0u32)
+        assert merged_path.contains("/usr/bin")
+        assert merged_path.contains("/opt/homebrew/bin")
+
+        // 6. Atomic CLI symlink installation + regular file protection.
+        let fake_exe = "${dir.path()}/Hemogoblin.app/Contents/MacOS/hemogoblin"
+        std.sys.Fs.make_dir_all("${dir.path()}/Hemogoblin.app/Contents/MacOS")?
+        std.sys.write_text(fake_exe, "#!/bin/sh\n")?
+        let link_dst = "${dir.path()}/bin/hemogoblin"
+        let inst = install_cli_symlink(fake_exe, .Some(link_dst.clone()), false)
+        assert inst == .Ok(link_dst.clone())
+        assert std.sys.Fs.read_link(link_dst)? == fake_exe
+        // Regular file blocks without force, succeeds with force=true.
+        let reg_dst = "${dir.path()}/bin/regular"
+        std.sys.write_text(reg_dst, "not-a-symlink")?
+        assert install_cli_symlink(fake_exe, .Some(reg_dst.clone()), false).is_err()
+        assert install_cli_symlink(fake_exe, .Some(reg_dst.clone()), true).is_ok()
+
+        // 7. Keychain gate safely disables Keychain on dev/test/ad-hoc binary (zero prompts!).
+        assert !keychain_is_available()
+        assert !keychain_store_secret("dev.hemogoblin.test", "acct", "secret")
+        assert keychain_load_secret("dev.hemogoblin.test", "acct").is_none()
+    }
+}
+
+// ============================================================================
+// 4. CLI Argument Parser & Version Consistency Tests
+// ============================================================================
+
+test "parse_cli_args handles global flags before/after subcommand, --flag=value, literal values, and rejects unknown flags" {
+    // Global flags before subcommand!
+    let p1 = parse_cli_args(["--config", "foo.toml", "--json", "inspect", "--connect"])
+    assert p1 is .Ok(a) && a.subcommand == "inspect" && a.config == .Some("foo.toml") && a.json && a.connect
+
+    // --flag=value syntax!
+    let p2 = parse_cli_args(["serve", "--host=::1", "--port=8080", "--profile=work", "--require-auth"])
+    assert p2 is .Ok(a)
+        && a.subcommand == "serve"
+        && a.host == .Some("::1")
+        && a.port_raw == .Some("8080")
+        && a.profile == .Some("work")
+        && a.require_auth
+
+    // auth flag order independence!
+    let p3 = parse_cli_args(["auth", "--no-browser", "login", "docs", "--config=x.toml"])
+    assert p3 is .Ok(a)
+        && a.subcommand == "auth"
+        && a.no_browser
+        && a.config == .Some("x.toml")
+        && a.positionals == ["auth", "login", "docs"]
+
+    // Literal option value protection (`--config --connect` must NOT set connect=true!).
+    let p4 = parse_cli_args(["inspect", "--config", "--connect"])
+    assert p4 is .Ok(a) && a.subcommand == "inspect" && a.config == .Some("--connect") && !a.connect
+
+    // Unknown flags MUST be rejected (never launch GUI on --bogus!).
+    assert parse_cli_args(["--bogus"]).is_err()
+    assert parse_cli_args(["inspect", "--bogus"]).is_err()
+    assert parse_cli_args(["--port"]).is_err()
+    assert parse_cli_args(["--host"]).is_err()
+    assert parse_cli_args(["--debug=true"]).is_err()
+}
+
+test "VERSION constant matches package.blood version" {
+    provide { std.sys.Host } {
+        let pkg_txt = std.sys.Fs.read_text("package.blood")?
+        assert pkg_txt.contains("version: \"$VERSION\"")
+    }
+}
+
+priv fn sec_raw_http_exchange(addr: std.sys.SocketAddr, raw_req: str) -> str needs { std.sys.Net } {
+    let fd = match try std.sys.Net.connect(addr, .None) {
+        .Ok(f) => move f
+        .Err(_) => return ""
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let req_bytes: [u8] = raw_req
+    if (try std.sys.Net.send(fd, req_bytes)) is .Err { return "" }
+    let resp_buf = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv(fd, mut resp_buf)
+    resp_buf.to_str() ?? ""
+}
+
+priv fn sec_run_http_server_worker(
+    eng: GatewayEngine,
+    port_override: Option<u16>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } {
+    provide {
+        tls.awslc.Live,
+        SafeHttpClientFetch,
+    } {
+        let _res: Option<()> = try serve_gateway_http(eng, port_override, false)
+    }
+}
+
+test "Live HTTP gateway blocks DNS rebinding & CSRF on /api/*, enforces bearer auth on /api/control/*, and supports IPv6 ::1" {
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        ProcessMetricsSys,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-live-sec")?
+        defer dir.close_quiet()
+        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        let cfg = GatewayConfig.default()
+        cfg.gateway.host = "127.0.0.1"
+        cfg.gateway.debug = true
+        save_config_private(cfg_path, cfg)?
+
+        let eng = GatewayEngine.new(move cfg, .Some(cfg_path.clone()))?
+        let srv_eng = eng.share()
+        let thr = std.sys.Thread.spawn(move srv_eng) { move e =>
+            sec_run_http_server_worker(e, .Some(0u16))
+            e.release()
+        }
+
+        // Wait until listener binds an ephemeral port.
+        let port: u16 = 0u16
+        for _ in 0..80u64 {
+            let (listening, bp) = std.sync.Shared.with_mutex(eng.state) { mut st => (st.listening, st.bound_port) }
+            if listening && bp > 0u16 {
+                port = bp
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+
+        let v4 = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+        let ok_health = if port > 0u16 {
+            sec_raw_http_exchange(v4, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+        } else { "" }
+        let bad_host = if port > 0u16 {
+            sec_raw_http_exchange(v4, "GET /api/status HTTP/1.1\r\nHost: rebind.evil.com\r\nConnection: close\r\n\r\n")
+        } else { "" }
+        let bad_origin = if port > 0u16 {
+            sec_raw_http_exchange(v4, "POST /api/debug/reset HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: https://evil.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        } else { "" }
+        let bad_sfs = if port > 0u16 {
+            sec_raw_http_exchange(v4, "POST /api/debug/reset HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        } else { "" }
+        let unauth_ctrl = if port > 0u16 {
+            sec_raw_http_exchange(v4, "GET /api/control/status HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+        } else { "" }
+        let tok_txt: Option<str> = try std.sys.Fs.read_text("${dir.path()}/gateway-token")
+        let tok = match tok_txt { .Some(t) => t.trim().clone(), .None => "" }
+        let auth_ctrl = if port > 0u16 && !tok.is_empty() {
+            sec_raw_http_exchange(v4, "GET /api/control/status HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: Bearer $tok\r\nConnection: close\r\n\r\n")
+        } else { "" }
+
+        eng.request_stop()
+        match move thr {
+            .Ok(t) => std.sys.Thread.join(move t)
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg: e, .. } = move err
+                e.release()
+            }
+        }
+        eng.release()
+
+        assert port > 0u16
+        assert ok_health.starts_with("HTTP/1.1 200")
+        assert bad_host.starts_with("HTTP/1.1 403")
+        assert bad_origin.starts_with("HTTP/1.1 403")
+        assert bad_sfs.starts_with("HTTP/1.1 403")
+        assert unauth_ctrl.starts_with("HTTP/1.1 401")
+        assert auth_ctrl.starts_with("HTTP/1.1 200")
+
+        // Verify IPv6 ::1 listener works cleanly too.
+        let cfg6 = GatewayConfig.default()
+        cfg6.gateway.host = "::1"
+        let eng6 = GatewayEngine.new(move cfg6, .None)?
+        let srv_eng6 = eng6.share()
+        let thr6 = std.sys.Thread.spawn(move srv_eng6) { move e =>
+            sec_run_http_server_worker(e, .Some(0u16))
+            e.release()
+        }
+        let port6: u16 = 0u16
+        for _ in 0..80u64 {
+            let (listening, bp) = std.sync.Shared.with_mutex(eng6.state) { mut st => (st.listening, st.bound_port) }
+            if listening && bp > 0u16 {
+                port6 = bp
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+        let v6 = std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: port6, scope_id: 0u32 }
+        let ok_v6 = if port6 > 0u16 {
+            sec_raw_http_exchange(v6, "GET /health HTTP/1.1\r\nHost: [::1]:$port6\r\nConnection: close\r\n\r\n")
+        } else { "" }
+        eng6.request_stop()
+        match move thr6 {
+            .Ok(t) => std.sys.Thread.join(move t)
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg: e, .. } = move err
+                e.release()
+            }
+        }
+        eng6.release()
+        assert port6 > 0u16
+        assert ok_v6.starts_with("HTTP/1.1 200")
+    }
+}

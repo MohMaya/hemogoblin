@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,9 +13,39 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static void hemo_fsync_parent_dir(const char *dest_path) {
+    const char *slash = strrchr(dest_path, '/');
+    char dir_buf[PATH_MAX];
+    const char *dir_path = ".";
+    if (slash != NULL) {
+        size_t len = (size_t)(slash - dest_path);
+        if (len == 0) {
+            dir_path = "/";
+        } else if (len < sizeof(dir_buf)) {
+            memcpy(dir_buf, dest_path, len);
+            dir_buf[len] = '\0';
+            dir_path = dir_buf;
+        } else {
+            return;
+        }
+    }
+    int flags = O_RDONLY;
+#ifdef O_DIRECTORY
+    flags |= O_DIRECTORY;
+#endif
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int dfd = open(dir_path, flags);
+    if (dfd >= 0) {
+        (void)fsync(dfd);
+        close(dfd);
+    }
+}
+
 // Atomically writes `data` to `path` with owner-only 0600 permissions on POSIX (macOS & Linux).
 // Uses `mkstemp` (O_CREAT | O_EXCL, mode 0600) plus `fchmod` before writing any secret bytes,
-// so there is never a world-readable window, symlink follow, or concurrent temp-file collision.
+// `fsync` on the file, atomic `rename`, and best-effort `fsync` on the parent directory.
 // Returns 0 on success, -1 on failure.
 int32_t hemo_write_private_file_0600(
     const uint8_t *path,
@@ -102,7 +133,97 @@ int32_t hemo_write_private_file_0600(
         return -1;
     }
 
+    hemo_fsync_parent_dir(dest);
+
     free(tmp);
     free(dest);
+    return 0;
+}
+
+// Ensures `path` exists as a directory and enforces `0700` on the leaf directory (when owned by
+// the current user and not a symlink). Creates missing intermediate directories as needed.
+// Returns 0 on success, -1 on failure.
+int32_t hemo_ensure_dir_0700(const uint8_t *path, size_t path_len) {
+    if (path == NULL || path_len == 0 || path_len >= PATH_MAX) {
+        return -1;
+    }
+    if (memchr(path, '\0', path_len) != NULL) {
+        return -1;
+    }
+
+    char buf[PATH_MAX];
+    memcpy(buf, path, path_len);
+    buf[path_len] = '\0';
+
+    // Strip trailing slashes except root "/".
+    while (path_len > 1 && buf[path_len - 1] == '/') {
+        buf[--path_len] = '\0';
+    }
+
+    for (size_t i = 1; i < path_len; i++) {
+        if (buf[i] == '/') {
+            buf[i] = '\0';
+            if (mkdir(buf, (mode_t)0700) != 0 && errno != EEXIST) {
+                return -1;
+            }
+            buf[i] = '/';
+        }
+    }
+
+    if (mkdir(buf, (mode_t)0700) != 0 && errno != EEXIST) {
+        return -1;
+    }
+
+    struct stat st;
+    if (lstat(buf, &st) != 0) {
+        return -1;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return -1;
+    }
+    if (st.st_uid == geteuid()) {
+        if (chmod(buf, (mode_t)0700) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+// Ensures `path` exists as a regular file (never following symlinks) with owner-only `0600` mode.
+// Useful for lockfiles such as `oauth-tokens.json.lock` and `daemon.lock`.
+// Returns 0 on success, -1 on failure.
+int32_t hemo_ensure_file_0600(const uint8_t *path, size_t path_len) {
+    if (path == NULL || path_len == 0 || path_len >= PATH_MAX) {
+        return -1;
+    }
+    if (memchr(path, '\0', path_len) != NULL) {
+        return -1;
+    }
+
+    char buf[PATH_MAX];
+    memcpy(buf, path, path_len);
+    buf[path_len] = '\0';
+
+    int flags = O_CREAT | O_RDWR;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = open(buf, flags, (mode_t)0600);
+    if (fd < 0) {
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    if (fchmod(fd, (mode_t)0600) != 0) {
+        close(fd);
+        return -1;
+    }
+    close(fd);
     return 0;
 }
