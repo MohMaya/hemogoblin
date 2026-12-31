@@ -1,0 +1,625 @@
+namespace hemogoblin
+
+/// Meta-tool name for dynamic tool discovery in `mode = "dynamic"` profiles.
+pub const DYNAMIC_SEARCH_TOOL: str = "hemo_search_tools"
+
+/// Meta-tool name for invoking any tool discovered via `hemo_search_tools`.
+pub const DYNAMIC_CALL_TOOL: str = "hemo_call_tool"
+
+/// Returns true if `name` is one of Hemogoblin's built-in dynamic discovery meta-tools.
+pub fn is_dynamic_meta_tool(name: str) -> bool {
+    name == DYNAMIC_SEARCH_TOOL || name == DYNAMIC_CALL_TOOL
+}
+
+/// Builds the two compact meta-tools (`hemo_search_tools` and `hemo_call_tool`)
+/// exposed by profiles configured with `mode = "dynamic"`.
+pub fn build_dynamic_meta_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    let search_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"query":{"type":"string","description":"Keywords to match against tool names, servers, or descriptions. Leave empty to list top tools."},"server":{"type":"string","description":"Optional server ID filter."},"limit":{"type":"integer","minimum":1,"maximum":50,"default":15,"description":"Maximum matching tools to return."}}}"#
+    )?
+    let call_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"name":{"type":"string","description":"Exact public tool name returned by hemo_search_tools."},"arguments":{"type":"object","description":"JSON arguments object matching the target tool's input_schema."}},"required":["name"]}"#
+    )?
+    [
+        mcp.Tool {
+            name: DYNAMIC_SEARCH_TOOL
+            title: .Some("Search available tools")
+            description: .Some("Search enabled MCP tools in the current Hemogoblin profile by keyword or server and return their exact names and input schemas.")
+            input_schema: search_schema
+            annotations: .Some(mcp.Tool.Annotations {
+                title: .Some("Search available tools")
+                read_only_hint: .Some(true)
+                destructive_hint: .Some(false)
+                idempotent_hint: .Some(true)
+                open_world_hint: .Some(false)
+            })
+        },
+        mcp.Tool {
+            name: DYNAMIC_CALL_TOOL
+            title: .Some("Call discovered tool")
+            description: .Some("Invoke an enabled MCP tool discovered via hemo_search_tools by its exact name and JSON arguments.")
+            input_schema: call_schema
+            annotations: .Some(mcp.Tool.Annotations {
+                title: .Some("Call discovered tool")
+                read_only_hint: .None
+                destructive_hint: .None
+                idempotent_hint: .None
+                open_world_hint: .Some(true)
+            })
+        },
+    ]
+}
+
+/// Estimates the prompt token cost of the two dynamic discovery meta-tools (~280–450 tokens).
+pub fn dynamic_meta_tools_est_tokens() -> u64 {
+    let tools = match try build_dynamic_meta_tools() {
+        .Ok(t) => t
+        .Err(_) => return 350u64
+    }
+    let total: u64 = 0u64
+    for t in tools {
+        let desc = t.description ?? ""
+        let schema = t.input_schema.as_str().to_owned()
+        total += estimate_tool_tokens_full(t.name, t.title, desc, schema, .None, t.annotations)
+    }
+    total
+}
+
+/// Compiled route table and downstream `mcp.Catalog` scoped to one resolved `ProfileConfig`.
+pub struct BuiltProfileCatalog {
+    pub profile: ProfileConfig
+    pub routes: RouteTable
+    pub catalog: mcp.Catalog
+}
+
+/// Builds the profile-projected `RouteTable` and downstream `mcp.Catalog`.
+/// In `.Dynamic` mode, `routes` still holds every enabled/disabled tool for UI accounting and
+/// `hemo_search_tools` / `hemo_call_tool` execution, while `catalog` advertises ONLY the two
+/// compact meta-tools (cutting 2,000 tools from ~150k tokens to <500 tokens).
+pub fn build_profile_catalog_with_state(
+    cfg: GatewayConfig,
+    inventories: Map<str, ServerInventory>,
+    approved_hashes: Map<str, ApprovedToolSchema>,
+    tool_usage: Map<str, ToolUsageStats>,
+    requested_profile: Option<str> = .None,
+) -> BuiltProfileCatalog fails { mcp.Error } {
+    let .Some(prof) = cfg.effective_profile(requested_profile) else {
+        let want = requested_profile ?? ""
+        fail mcp.Error { kind: .InvalidConfig, message: "unknown profile '$want'" }
+    }
+    let projected = cfg.apply_profile(.Some(prof.name.clone()))
+    let built = build_route_table_with_state(projected, inventories, approved_hashes, tool_usage)?
+    if prof.mode == .Explicit {
+        return BuiltProfileCatalog {
+            profile: prof
+            routes: built.routes
+            catalog: built.catalog
+        }
+    }
+
+    // Dynamic mode: swap advertised tools for the 2 lightweight meta-tools while keeping resources & prompts.
+    let meta_tools = build_dynamic_meta_tools()?
+    let cat_resources: Vec<mcp.Resource> = []
+    let cat_templates: Vec<mcp.Resource.Template> = []
+    let cat_prompts: Vec<mcp.Prompt> = []
+    let sep = projected.gateway.separator
+    let used_res: Map<str, bool> = Map.new()
+    let used_tmpls: Map<str, bool> = Map.new()
+    let used_tmpl_prefixes: Map<str, str> = Map.new()
+    let used_prompts: Map<str, bool> = Map.new()
+
+    for srv in projected.servers {
+        if !srv.enabled { continue }
+        let prefix = srv.effective_prefix()
+        let .Some(inv) = inventories.get_view(srv.id) else { continue }
+        for res in inv.resources {
+            if filter_allows(srv.filters, .Resource, res.uri) {
+                let pub_uri = if !used_res.contains(res.uri) {
+                    res.uri.clone()
+                } else {
+                    "hemo://${srv.id}/${res.uri}"
+                }
+                used_res.insert(pub_uri.clone(), true)
+                cat_resources.push(mcp.Resource {
+                    uri: pub_uri
+                    name: res.name.clone()
+                    title: res.title.clone()
+                    description: res.description.clone()
+                    mime_type: res.mime_type.clone()
+                    size: res.size
+                })
+            }
+        }
+        for tmpl in inv.resource_templates {
+            if filter_allows(srv.filters, .Resource, tmpl.uri_template) {
+                let up_prefix = match try tmpl.uri_template.find("{") {
+                    .Ok(idx) => tmpl.uri_template[0..idx].clone()
+                    .Err(_) => tmpl.uri_template.clone()
+                }
+                let collides = match used_tmpl_prefixes.get_view(up_prefix) {
+                    .Some(owner) => owner != srv.id
+                    .None => false
+                }
+                let disamb = up_prefix.is_empty() || used_tmpls.contains(tmpl.uri_template) || collides
+                let pub_tmpl = if disamb { "hemo://${srv.id}/${tmpl.uri_template}" } else { tmpl.uri_template.clone() }
+                used_tmpls.insert(pub_tmpl.clone(), true)
+                if !disamb {
+                    used_tmpl_prefixes.insert(up_prefix, srv.id.clone())
+                }
+                cat_templates.push(mcp.Resource.Template {
+                    uri_template: pub_tmpl
+                    name: tmpl.name.clone()
+                    title: tmpl.title.clone()
+                    description: tmpl.description.clone()
+                    mime_type: tmpl.mime_type.clone()
+                })
+            }
+        }
+        for pr in inv.prompts {
+            if filter_allows(srv.filters, .Prompt, pr.name) {
+                let base_name = if prefix.is_empty() { pr.name.clone() } else { "$prefix$sep${pr.name}" }
+                let pub_name = base_name.clone()
+                if used_prompts.contains(pub_name) {
+                    let n: u64 = 2u64
+                    loop {
+                        let cand = "${base_name}_$n"
+                        if !used_prompts.contains(cand) {
+                            pub_name = cand
+                            break
+                        }
+                        n += 1u64
+                    }
+                }
+                used_prompts.insert(pub_name.clone(), true)
+                cat_prompts.push(mcp.Prompt {
+                    name: pub_name
+                    title: pr.title.clone()
+                    description: pr.description.clone()
+                    arguments: pr.arguments.clone()
+                })
+            }
+        }
+    }
+
+    let resource_src: mcp.Resource.Source = if cat_resources.is_empty() && cat_templates.is_empty() {
+        .Disabled
+    } else {
+        .Static { items: cat_resources }
+    }
+    let prompt_src: mcp.Prompt.Source = if cat_prompts.is_empty() {
+        .Disabled
+    } else {
+        .Static { items: cat_prompts }
+    }
+    let dyn_catalog = mcp.Catalog.new(
+        tools: meta_tools
+        resources: resource_src
+        resource_templates: cat_templates
+        prompts: prompt_src
+    )?
+    BuiltProfileCatalog {
+        profile: prof
+        routes: built.routes
+        catalog: dyn_catalog
+    }
+}
+
+/// Parses an HTTP request path against `endpoint` (e.g. `"/mcp"`):
+/// - `"/mcp"` -> `.Some(.None)` (default profile)
+/// - `"/mcp/coding"` -> `.Some(.Some("coding"))` (named profile)
+/// - anything else -> `.None`
+pub fn parse_mcp_profile_path(endpoint: str, req_path: str) -> Option<Option<str>> {
+    let base = normalize_endpoint_path(endpoint)
+    if req_path == base {
+        return .Some(.None)
+    }
+    let prefix = if base == "/" { "/" } else { "$base/" }
+    if !req_path.starts_with(prefix) {
+        return .None
+    }
+    let rest = req_path[prefix.len()..req_path.len()].clone()
+    if rest.is_empty() || rest.contains("/") {
+        return .None
+    }
+    .Some(.Some(rest))
+}
+
+priv struct ScoredTool {
+    pub score: u64
+    pub route: ToolRoute
+}
+
+priv fn prof_split_query_terms(query: str) -> Vec<str> {
+    let terms: Vec<str> = []
+    let low = std.text.ascii_lower_str(query.trim())
+    if low.is_empty() {
+        return terms
+    }
+    let cur = ""
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        let is_sep = b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ',' || b == '/' || b == ':'
+        if is_sep {
+            if !cur.is_empty() {
+                terms.push(cur.clone())
+                cur = ""
+            }
+        } else {
+            cur.push(low[i..i + 1u64])
+        }
+    }
+    if !cur.is_empty() {
+        terms.push(cur)
+    }
+    terms
+}
+
+priv fn prof_score_tool(tr: ToolRoute, terms: [str]) -> u64 {
+    if terms.is_empty() {
+        return 100u64 + tr.call_count
+    }
+    let pub_low = std.text.ascii_lower_str(tr.public_name)
+    let up_low = std.text.ascii_lower_str(tr.upstream_name)
+    let srv_low = std.text.ascii_lower_str(tr.server_id)
+    let desc_low = std.text.ascii_lower_str(tr.description)
+    let score: u64 = 0u64
+    for term in terms {
+        let term_score: u64 = 0u64
+        if pub_low == term || up_low == term {
+            term_score += 200u64
+        } else if pub_low.starts_with(term) || up_low.starts_with(term) {
+            term_score += 120u64
+        } else if pub_low.contains(term) || up_low.contains(term) {
+            term_score += 80u64
+        }
+        if srv_low == term {
+            term_score += 90u64
+        } else if srv_low.contains(term) {
+            term_score += 45u64
+        }
+        if desc_low.contains(term) {
+            term_score += 30u64
+        }
+        if term_score == 0u64 {
+            return 0u64
+        }
+        score += term_score
+    }
+    score + std.num.min(tr.call_count, 20u64)
+}
+
+/// Executes `hemo_search_tools` against a profile-scoped `RouteTable` and returns a compact JSON result.
+pub fn execute_dynamic_search_tools(routes: RouteTable, arguments_raw: str) -> mcp.Tool.Result {
+    let query = ""
+    let server_filter: Option<str> = .None
+    let limit: u64 = 15u64
+
+    let trimmed = arguments_raw.trim()
+    if !trimmed.is_empty() && trimmed != "{}" {
+        match try std.json.Doc.parse(trimmed) {
+            .Ok(doc) => {
+                let root = doc.root()
+                if root.is_object() {
+                    if root.get("query") is .Some(qv) {
+                        query = qv.as_str() ?? ""
+                    }
+                    if root.get("server") is .Some(sv) {
+                        let s = (sv.as_str() ?? "").trim()
+                        if !s.is_empty() {
+                            server_filter = .Some(s.clone())
+                        }
+                    }
+                    if root.get("limit") is .Some(lv) {
+                        if lv.as_u64() is .Some(n) {
+                            limit = std.num.clamp(n, 1u64, 50u64)
+                        }
+                    }
+                }
+            }
+            .Err(_) => return mcp.Tool.Result.error("hemo_search_tools expects a JSON object with optional 'query', 'server', and 'limit' fields.")
+        }
+    }
+
+    let terms = prof_split_query_terms(query)
+    let total_enabled: u64 = 0u64
+    let scored: Vec<ScoredTool> = []
+    for tr in routes.tool_list {
+        if !tr.enabled || tr.schema_changed { continue }
+        total_enabled += 1u64
+        if server_filter is .Some(sf) && !std.text.eq_ignore_ascii_case(tr.server_id, sf) {
+            continue
+        }
+        let sc = prof_score_tool(tr, terms.view_of())
+        if sc > 0u64 {
+            scored.push(ScoredTool { score: sc, route: tr.clone() })
+        }
+    }
+
+    scored.sort_by({ (a: ScoredTool, b: ScoredTool) -> Ordering =>
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else if a.route.public_name < b.route.public_name { .Less }
+        else if a.route.public_name > b.route.public_name { .Greater }
+        else { .Equal }
+    })
+
+    let returned = std.num.min(scored.len(), limit)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"total_enabled\":")
+    buf.push_u64(total_enabled)
+    buf.push_str(",\"matched\":")
+    buf.push_u64(scored.len())
+    buf.push_str(",\"returned\":")
+    buf.push_u64(returned)
+    buf.push_str(",\"tools\":[")
+    for i in 0..returned {
+        if i > 0u64 { buf.push_byte(',') }
+        let tr = scored[i].route
+        buf.push_str("{\"name\":")
+        std.json.push_str(mut buf, tr.public_name)
+        buf.push_str(",\"server_id\":")
+        std.json.push_str(mut buf, tr.server_id)
+        buf.push_str(",\"description\":")
+        std.json.push_str(mut buf, tr.description)
+        buf.push_str(",\"input_schema\":")
+        if tr.input_schema_json.trim().is_empty() {
+            buf.push_str("{}")
+        } else {
+            buf.push_str(tr.input_schema_json)
+        }
+        if tr.annotations is .Some(ann) {
+            buf.push_str(",\"annotations\":{")
+            let first = true
+            if ann.read_only_hint is .Some(ro) {
+                buf.push_str("\"readOnlyHint\":")
+                buf.push_str(if ro { "true" } else { "false" })
+                first = false
+            }
+            if ann.destructive_hint is .Some(de) {
+                if !first { buf.push_byte(',') }
+                buf.push_str("\"destructiveHint\":")
+                buf.push_str(if de { "true" } else { "false" })
+                first = false
+            }
+            if ann.idempotent_hint is .Some(id) {
+                if !first { buf.push_byte(',') }
+                buf.push_str("\"idempotentHint\":")
+                buf.push_str(if id { "true" } else { "false" })
+                first = false
+            }
+            if ann.open_world_hint is .Some(ow) {
+                if !first { buf.push_byte(',') }
+                buf.push_str("\"openWorldHint\":")
+                buf.push_str(if ow { "true" } else { "false" })
+            }
+            buf.push_byte('}')
+        }
+        buf.push_byte('}')
+    }
+    buf.push_str("]}")
+    mcp.Tool.Result.text(buf.to_str() ?? "{\"tools\":[]}")
+}
+
+/// Dispatches a tool call within an optional named profile, handling dynamic discovery
+/// meta-tools (`hemo_search_tools` & `hemo_call_tool`) and enforcing profile tool boundaries.
+pub fn GatewayEngine.dispatch_profile_tool_call_checked(
+    eng: GatewayEngine,
+    transport: ClientTransport,
+    profile: Option<str>,
+    public_name: str,
+    arguments_raw: str,
+    client_name: Option<str> = .None,
+    move progress_tx: Option<std.sync.Sink<mcp.Progress>> = .None,
+    move cancel_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys } fails { UpstreamError } {
+    if public_name == DYNAMIC_SEARCH_TOOL {
+        if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
+        if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
+        let start_ns = std.sys.Clock.now()
+        let built_res: Result<BuiltProfileCatalog, mcp.Error> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            try build_profile_catalog_with_state(st.config, st.inventories, st.approved_tool_hashes, st.tool_usage, profile)
+        }
+        match move built_res {
+            .Err(e) => return mcp.Tool.Result.error(e.message)
+            .Ok(b) => {
+                let res = execute_dynamic_search_tools(b.routes, arguments_raw)
+                let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+                let (res_bytes, prev) = disp_tool_result_stats(res)
+                record_gateway_call(
+                    eng,
+                    transport,
+                    "hemogoblin",
+                    "tools/call",
+                    DYNAMIC_SEARCH_TOOL,
+                    if res.is_error() { .Error } else { .Ok },
+                    lat_us,
+                    arguments_raw.len(),
+                    res_bytes,
+                    arguments_raw,
+                    prev,
+                    if res.is_error() { .Some(prev.clone()) } else { .None },
+                    .None,
+                    client_name,
+                )
+                return res
+            }
+        }
+    }
+
+    if public_name == DYNAMIC_CALL_TOOL {
+        let parsed_doc = match try std.json.Doc.parse(arguments_raw.trim()) {
+            .Ok(d) => d
+            .Err(_) => {
+                if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
+                if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
+                return mcp.Tool.Result.error("hemo_call_tool expects JSON arguments: {\"name\": \"<tool>\", \"arguments\": {...}}")
+            }
+        }
+        let root = parsed_doc.root()
+        let target_name = match root.get("name") {
+            .Some(nv) => (nv.as_str() ?? "").trim().clone()
+            .None => ""
+        }
+        if target_name.is_empty() {
+            if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
+            if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
+            return mcp.Tool.Result.error("hemo_call_tool requires a non-empty 'name' parameter.")
+        }
+        if is_dynamic_meta_tool(target_name) {
+            if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
+            if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
+            return mcp.Tool.Result.error("Cannot recursively invoke meta-tool '$target_name'.")
+        }
+        let inner_args = match root.get("arguments") {
+            .Some(av) if av.is_object() => av.encode()
+            .Some(av) if av.is_null() => "{}"
+            .None => "{}"
+            _ => {
+                if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
+                if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
+                return mcp.Tool.Result.error("hemo_call_tool 'arguments' must be a JSON object.")
+            }
+        }
+        // Enforce profile visibility: refuse calling tools excluded by the active profile!
+        let allowed_check: Result<bool, str> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            match try build_profile_catalog_with_state(st.config, st.inventories, st.approved_tool_hashes, st.tool_usage, profile) {
+                .Err(e) => .Err(e.message)
+                .Ok(b) => match b.routes.tools.get_view(target_name) {
+                    .Some(tr) if tr.enabled => .Ok(true)
+                    .Some(_) => .Err("Tool '$target_name' is disabled in profile '${b.profile.name}'.")
+                    .None => .Err("Tool '$target_name' is not available in profile '${b.profile.name}'.")
+                }
+            }
+        }
+        match allowed_check {
+            .Err(msg) => {
+                if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
+                if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
+                return mcp.Tool.Result.error(msg)
+            }
+            .Ok(_) => ()
+        }
+        return eng.dispatch_tool_call_checked(transport, target_name, inner_args, client_name, move progress_tx, move cancel_flag)?
+    }
+
+    // Standard explicit tool call: enforce profile scope when a named profile or custom default profile applies.
+    let profile_err: Option<str> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let needs_check = profile.is_some() || !st.config.profiles.is_empty()
+        if !needs_check {
+            return .None
+        }
+        match try build_profile_catalog_with_state(st.config, st.inventories, st.approved_tool_hashes, st.tool_usage, profile) {
+            .Err(e) => .Some(e.message)
+            .Ok(b) => match b.routes.tools.get_view(public_name) {
+                .Some(tr) if tr.enabled => .None
+                .Some(_) => .Some("Tool '$public_name' is disabled in profile '${b.profile.name}'.")
+                .None => .Some("Tool '$public_name' is not available in profile '${b.profile.name}'.")
+            }
+        }
+    }
+    if profile_err is .Some(msg) {
+        if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
+        if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
+        return mcp.Tool.Result.error(msg)
+    }
+
+    eng.dispatch_tool_call_checked(transport, public_name, arguments_raw, client_name, move progress_tx, move cancel_flag)?
+}
+
+/// Client tool-count sweet-spot/cap advisory for the Tools UI.
+@derive(Eq, Show)
+pub struct ClientCapWarning {
+    pub client_slug: str
+    pub client_label: str
+    pub limit: u64
+    pub current_active: u64
+    pub severity: str
+    pub message: str
+}
+
+/// Computes tool-count advisories for popular AI clients (e.g. Cursor 40-tool sweet spot,
+/// Windsurf 100-tool limit, Codex 128-tool cap). Dynamic mode exposes only 2 meta-tools.
+pub fn compute_client_cap_warnings(active_tools: u64, mode: ProfileMode) -> Vec<ClientCapWarning> {
+    let exposed = if mode == .Dynamic { 2u64 } else { active_tools }
+    let out: Vec<ClientCapWarning> = []
+
+    // Cursor 40-tool sweet spot
+    let cursor_sev = if exposed > 40u64 {
+        "exceeded"
+    } else if exposed >= 32u64 {
+        "warning"
+    } else {
+        "healthy"
+    }
+    let cursor_msg = if mode == .Dynamic {
+        "Dynamic discovery exposes 2 meta-tools ($active_tools searchable) — well within Cursor’s 40-tool sweet spot"
+    } else if exposed > 40u64 {
+        "$exposed tools exceed Cursor’s 40-tool sweet spot — disable unused tools or switch to Dynamic discovery"
+    } else if exposed >= 32u64 {
+        "$exposed / 40 tools — approaching Cursor’s 40-tool sweet spot"
+    } else {
+        "$exposed / 40 tools — healthy for Cursor"
+    }
+    out.push(ClientCapWarning {
+        client_slug: "cursor"
+        client_label: "Cursor"
+        limit: 40u64
+        current_active: exposed
+        severity: cursor_sev
+        message: cursor_msg
+    })
+
+    // Windsurf 100-tool limit
+    let ws_sev = if exposed > 100u64 {
+        "exceeded"
+    } else if exposed >= 80u64 {
+        "warning"
+    } else {
+        "healthy"
+    }
+    let ws_msg = if mode == .Dynamic {
+        "Dynamic discovery exposes 2 meta-tools — healthy for Windsurf"
+    } else if exposed > 100u64 {
+        "$exposed tools exceed Windsurf’s 100-tool limit — switch to Dynamic discovery or prune tools"
+    } else if exposed >= 80u64 {
+        "$exposed / 100 tools — approaching Windsurf’s 100-tool limit"
+    } else {
+        "$exposed / 100 tools — healthy for Windsurf"
+    }
+    out.push(ClientCapWarning {
+        client_slug: "windsurf"
+        client_label: "Windsurf"
+        limit: 100u64
+        current_active: exposed
+        severity: ws_sev
+        message: ws_msg
+    })
+
+    // Codex / OpenAI 128-tool cap
+    let cx_sev = if exposed > 128u64 {
+        "exceeded"
+    } else if exposed >= 100u64 {
+        "warning"
+    } else {
+        "healthy"
+    }
+    let cx_msg = if mode == .Dynamic {
+        "Dynamic discovery exposes 2 meta-tools — healthy for Codex"
+    } else if exposed > 128u64 {
+        "$exposed tools exceed the 128-tool model cap — switch to Dynamic discovery or prune tools"
+    } else if exposed >= 100u64 {
+        "$exposed / 128 tools — approaching the 128-tool model cap"
+    } else {
+        "$exposed / 128 tools — healthy for Codex"
+    }
+    out.push(ClientCapWarning {
+        client_slug: "codex"
+        client_label: "Codex"
+        limit: 128u64
+        current_active: exposed
+        severity: cx_sev
+        message: cx_msg
+    })
+
+    out
+}

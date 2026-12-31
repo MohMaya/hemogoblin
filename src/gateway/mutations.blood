@@ -1,0 +1,909 @@
+namespace hemogoblin
+
+/// Applies a validated new `GatewayConfig` using an explicit env snapshot and `diff_configs`:
+/// unchanged servers keep running without restart; metadata-only changes rebuild the catalog in place.
+pub fn GatewayEngine.apply_config_with_env(
+    eng: GatewayEngine,
+    move new_cfg: GatewayConfig,
+    parent_env: Map<str, str>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    eng.replace_config(move new_cfg, parent_env, false)?
+}
+
+priv fn GatewayEngine.replace_config(
+    eng: GatewayEngine,
+    move new_cfg: GatewayConfig,
+    parent_env: Map<str, str>,
+    persist: bool,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    validate_config(new_cfg)?
+    let dbg_on = new_cfg.gateway.debug || eng.is_debug_enabled()
+    let sp = DebugSpan.begin(dbg_on)
+    let now_s = now_unix_secs()
+    let diff = ConfigDiff {}
+    let purge_oauth_ids: Vec<str> = []
+    let store_path = ""
+    // Lock order across the engine is strictly auth_gens -> state so start_oauth_login
+    // cannot interleave between config replacement and auth_gens invalidation.
+    std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            store_path = st.oauth_store_path.clone()
+            diff = diff_configs(st.config, new_cfg)
+            if st.desktop_worker {
+                for server in st.config.servers {
+                    if st.statuses.get_view(server.id) is .Some(.Starting)
+                        && !st.pending_connections.contains(server.id)
+                        && (diff.removed.contains(server.id) || diff.transport_changed.contains(server.id)) {
+                        fail ConfigError { message: "A server is connecting. Reload when it finishes." }
+                    }
+                }
+            }
+            if persist {
+                st.save_candidate(new_cfg)?
+            } else if st.saved_settings.is_some() {
+                st.saved_settings = .Some(new_cfg.gateway.clone())
+                st.launch.apply(mut new_cfg.gateway)
+            }
+            for id in diff.removed {
+                purge_oauth_ids.push(id.clone())
+            }
+            for id in diff.transport_changed {
+                let old_url_opt: Option<str> = .None
+                for os in st.config.servers {
+                    if os.id == id {
+                        if os.transport is .Http { url, .. } {
+                            old_url_opt = .Some(url.clone())
+                        }
+                        break
+                    }
+                }
+                let new_url_opt: Option<str> = .None
+                for ns in new_cfg.servers {
+                    if ns.id == id {
+                        if ns.transport is .Http { url, .. } {
+                            new_url_opt = .Some(url.clone())
+                        }
+                        break
+                    }
+                }
+                let endpoint_changed = match (old_url_opt, new_url_opt) {
+                    (.Some(ou), .Some(nu)) => normalize_endpoint_key(ou) != normalize_endpoint_key(nu)
+                    (.None, .None) => false
+                    _ => true
+                }
+                if endpoint_changed {
+                    purge_oauth_ids.push(id.clone())
+                }
+            }
+            st.debug.configure(new_cfg.gateway.debug, new_cfg.gateway.debug_log, new_cfg.gateway.debug_capacity)
+            st.traffic.set_capacity(new_cfg.gateway.traffic_capacity)
+            st.config = new_cfg.clone_val()
+            st.last_reload_error = .None
+            for id in purge_oauth_ids {
+                st.oauth_records.remove(id)
+                eng_retire_http_client(mut st, id)
+                st.inventories.remove(id)
+            }
+            for id in diff.removed {
+                st.http_retries.remove(id)
+                st.stdio_retries.remove(id)
+                st.crash_trackers.remove(id)
+                st.statuses.remove(id)
+                st.diagnostics.remove(id)
+                st.auth.remove(id)
+                st.inventories.remove(id)
+                st.metrics.remove(id)
+                st.stderr_tails.remove(id)
+                st.protocol_versions.remove(id)
+                eng_retire_http_client(mut st, id)
+                st.mocks.remove(id)
+            }
+            for id in diff.transport_changed {
+                st.http_retries.remove(id)
+                st.stdio_retries.remove(id)
+                st.crash_trackers.remove(id)
+                st.diagnostics.remove(id)
+                st.protocol_versions.remove(id)
+                // A replacement can reuse the same ID and URL with different settings.
+                st.inventories.remove(id)
+                eng_retire_http_client(mut st, id)
+                for s in new_cfg.servers {
+                    if s.id == id {
+                        let rec_opt: Option<StoredOAuthRecord> = if purge_oauth_ids.contains(id) {
+                            .None
+                        } else {
+                            match s.transport {
+                                .Http { url, .. } => match st.oauth_records.get_view(id) {
+                                    .Some(r) if stored_record_matches_url(r, url) => .Some(r.clone_val())
+                                    _ => .None
+                                }
+                                .Stdio { .. } => .None
+                            }
+                        }
+                        st.auth.insert(id.clone(), compute_static_auth_info(s, parent_env, rec_opt, now_s))
+                        break
+                    }
+                }
+            }
+            for id in diff.added {
+                st.statuses.insert(id.clone(), .Stopped)
+                st.metrics.insert(id.clone(), ServerMetrics.new())
+                for s in new_cfg.servers {
+                    if s.id == id {
+                        let rec_opt: Option<StoredOAuthRecord> = match s.transport {
+                            .Http { url, .. } => match st.oauth_records.get_view(id) {
+                                .Some(r) if stored_record_matches_url(r, url) => .Some(r.clone_val())
+                                _ => .None
+                            }
+                            .Stdio { .. } => .None
+                        }
+                        st.auth.insert(id.clone(), compute_static_auth_info(s, parent_env, rec_opt, now_s))
+                        break
+                    }
+                }
+            }
+            let _ = eng_rebuild_catalog_checked(mut st, "replace_config")
+        }
+        for id in purge_oauth_ids {
+            let next = match gm.get_view(id) { .Some(v) => v + 1u64, .None => 1u64 }
+            gm.insert(id.clone(), next)
+        }
+    }
+    eng.sync_debug_flag(new_cfg.gateway.debug)
+    eng_close_retired_http_clients(eng)
+    if !store_path.is_empty() {
+        for id in purge_oauth_ids {
+            if (try delete_oauth_record(store_path, id)) is .Err(e) {
+                eng.record_debug("oauth", "oauth.purge", id, "error", DebugSample {}, e.message)
+            }
+        }
+    }
+    for id in diff.removed {
+        eng.stop_stdio_server(id)
+    }
+    for id in diff.transport_changed {
+        if !queue_connection(eng, id, false) {
+            eng.connect_server_with_env(id, parent_env)
+        }
+    }
+    for id in diff.added {
+        if !queue_connection(eng, id, false) {
+            eng.connect_server_with_env(id, parent_env)
+        }
+    }
+    eng.notify_change()
+    if dbg_on {
+        eng.record_debug(
+            "config",
+            "config.apply",
+            "diff",
+            "ok",
+            sp.finish(),
+            "added=${diff.added.len()} removed=${diff.removed.len()} transport_changed=${diff.transport_changed.len()} metadata_changed=${diff.metadata_changed.len()}"
+        )
+    }
+}
+
+/// Applies a validated new `GatewayConfig` using an explicit env snapshot, persisting to disk.
+pub fn GatewayEngine.apply_config_persisted_with_env(
+    eng: GatewayEngine,
+    move new_cfg: GatewayConfig,
+    parent_env: Map<str, str>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    eng.replace_config(move new_cfg, parent_env, true)?
+}
+
+/// Applies a validated new `GatewayConfig` using `diff_configs`:
+/// unchanged servers keep running without restart; metadata-only changes rebuild the catalog in place.
+pub fn GatewayEngine.apply_config(
+    eng: GatewayEngine,
+    move new_cfg: GatewayConfig,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    eng.replace_config(move new_cfg, snapshot_env(), true)?
+}
+
+/// Reloads configuration from `path` using an explicit env snapshot.
+/// On invalid TOML/JSON, preserves the last-good config and records `last_reload_error`.
+pub fn GatewayEngine.reload_from_disk_with_env(
+    eng: GatewayEngine,
+    path: str,
+    parent_env: Map<str, str>,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let dbg_on = eng.is_debug_enabled()
+    let sp = DebugSpan.begin(dbg_on)
+    let loaded = try load_config(path)
+    match move loaded {
+        .Ok(cfg) => {
+            match try eng.apply_config_with_env(move cfg, parent_env) {
+                .Ok(()) => {
+                    if dbg_on { eng.record_debug("config", "config.reload", path, "ok", sp.finish(), "applied") }
+                    true
+                }
+                .Err(e) => {
+                    let msg = e.message.clone()
+                    std.sync.Shared.with_mutex(eng.state) { mut st =>
+                        st.last_reload_error = .Some(e.message)
+                        st.revision = st.revision + 1
+                    }
+                    if dbg_on { eng.record_debug("config", "config.reload", path, "error", sp.finish(), msg) }
+                    false
+                }
+            }
+        }
+        .Err(e) => {
+            let msg = e.message.clone()
+            std.sync.Shared.with_mutex(eng.state) { mut st =>
+                st.last_reload_error = .Some(e.message)
+                st.revision = st.revision + 1
+            }
+            if dbg_on { eng.record_debug("config", "config.reload", path, "error", sp.finish(), msg) }
+            false
+        }
+    }
+}
+
+/// Reloads configuration from `path`. On invalid TOML/JSON, preserves the last-good config and records `last_reload_error`.
+pub fn GatewayEngine.reload_from_disk(
+    eng: GatewayEngine,
+    path: str,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    eng.reload_from_disk_with_env(path, snapshot_env())
+}
+
+priv fn GatewayState.persisted_config(st: GatewayState, cfg: GatewayConfig) -> GatewayConfig {
+    let disk = cfg.clone_val()
+    if st.saved_settings is .Some(original) {
+        if st.launch.host.is_some() { disk.gateway.host = original.host.clone() }
+        if st.launch.port.is_some() { disk.gateway.port = original.port }
+        if st.launch.debug { disk.gateway.debug = original.debug }
+        if st.launch.debug_log.is_some() { disk.gateway.debug_log = original.debug_log.clone() }
+    }
+    disk
+}
+
+/// All desktop edits must reach disk before we publish them to the running gateway.
+priv fn GatewayState.save_candidate(st: GatewayState, cfg: GatewayConfig) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    if st.config_path is .Some(path) {
+        if st.last_reload_error.is_some() {
+            fail ConfigError { message: "Fix the config file and reload before saving changes." }
+        }
+        // The watcher coalesces events and can be turned off entirely.
+        let exists = std.sys.Fs.exists(path) ?? fail ConfigError { message: "Could not check $path before saving." }
+        if exists {
+            let current = load_config(path)?
+            if encode_json(current) != encode_json(st.persisted_config(st.config)) {
+                fail ConfigError { message: "The config changed on disk. Reload it before saving." }
+            }
+        }
+        save_config_private_tracked(path, st.persisted_config(cfg))?
+    }
+}
+
+priv fn GatewayState.commit_metadata(mut st: GatewayState, move cfg: GatewayConfig) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    let built = build_route_table_with_state(cfg, st.inventories, st.approved_tool_hashes, st.tool_usage) ?? fail ConfigError { message: "Could not update the tool list." }
+    st.save_candidate(cfg)?
+    st.config = cfg
+    publish_catalog(mut st, move built)
+}
+
+priv fn mut_commit_metadata(mut st: GatewayState, move cfg: GatewayConfig) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    st.commit_metadata(move cfg)?
+}
+
+/// Keep the review tied to the exact command, arguments and environment
+/// the user saw. Check the replacement before changing anything on disk.
+pub struct CommandRepair {
+    pub id: str
+    pub original: TransportConfig
+    pub replacement: str
+}
+
+pub fn GatewayEngine.repair_command_with_env(
+    eng: GatewayEngine,
+    repair: CommandRepair,
+    parent: Map<str, str>,
+) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    let .Stdio { args, cwd, env, .. } = repair.original else {
+        fail ConfigError { message: "Select a local command first." }
+    }
+    let command = repair.replacement.trim()
+    if command.is_empty() || command.contains("\n") || command.contains("\r") {
+        fail ConfigError { message: "Enter one program name or path." }
+    }
+    let (already_cached, cached_path) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        (st.login_shell_path_resolved, st.login_shell_path.clone())
+    }
+    let login_path: Option<str> = if already_cached {
+        cached_path
+    } else if should_probe_login_shell_path(command, cwd, env, parent) {
+        eng.cached_login_shell_path()
+    } else {
+        .None
+    }
+    let _ = build_stdio_command_with_env(command, args.view_of(), cwd, env, parent, login_path) ?? fail ConfigError { message: COMMAND_UNAVAILABLE.clone() }
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let changed = "This server changed. Select it again to review the current command."
+        if !st.desktop_worker || !(st.statuses.get_view(repair.id) is .Some(.Error { missing_command: true, .. })) {
+            fail ConfigError { message: changed.clone() }
+        }
+        let candidate = st.config.clone_val()
+        let found = for srv in mut candidate.servers {
+            if srv.id != repair.id { continue }
+            if !srv.enabled || !transport_eq(srv.transport, repair.original) {
+                fail ConfigError { message: changed.clone() }
+            }
+            srv.transport = .Stdio { command: command.clone(), args: args.clone(), cwd: cwd.clone(), env: env.clone() }
+            break true
+        } else {
+            false
+        }
+        if !found { fail ConfigError { message: changed.clone() } }
+        st.commit_metadata(move candidate)?
+        enqueue_connection(mut st, repair.id)
+    }
+}
+
+pub fn GatewayEngine.repair_command(
+    eng: GatewayEngine,
+    repair: CommandRepair,
+) needs { std.sys.Fs, std.sys.Env, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    eng.repair_command_with_env(repair, snapshot_env())?
+}
+
+/// Apply the selected server state once using an explicit env snapshot (thread-safe).
+pub fn GatewayEngine.set_server_enabled_with_env(
+    eng: GatewayEngine,
+    server_id: str,
+    enabled: bool,
+    parent_env: Map<str, str>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    let scheduled = false
+    let found = false
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if st.desktop_worker && st.statuses.get_view(server_id) is .Some(.Starting) {
+            fail ConfigError { message: "Wait for this server to finish connecting." }
+        }
+        let candidate = st.config.clone_val()
+        for s in mut candidate.servers {
+            if s.id == server_id {
+                if s.enabled == enabled { break }
+                s.enabled = enabled
+                found = true
+                break
+            }
+        }
+        if found {
+            if !enabled {
+                st.save_candidate(candidate)?
+                st.config = candidate
+                st.http_retries.remove(server_id)
+                st.stdio_retries.remove(server_id)
+                st.crash_trackers.remove(server_id)
+                st.diagnostics.remove(server_id)
+                st.statuses.insert(server_id.clone(), .Stopped)
+                st.inventories.remove(server_id)
+                eng_retire_http_client(mut st, server_id)
+                let _ = eng_rebuild_catalog_checked(mut st, "set_server_enabled:$server_id")
+            } else {
+                st.commit_metadata(move candidate)?
+                if st.desktop_worker {
+                    enqueue_connection(mut st, server_id)
+                    scheduled = true
+                }
+            }
+        }
+    }
+    eng_close_retired_http_clients(eng)
+    if !found { return }
+    eng.notify_change()
+    if scheduled { return }
+    if enabled {
+        eng.connect_server_with_env(server_id, parent_env)
+    } else {
+        eng.stop_stdio_server(server_id)
+    }
+}
+
+/// Apply the selected server state once, even when duplicate clicks are queued.
+pub fn GatewayEngine.set_server_enabled(
+    eng: GatewayEngine,
+    server_id: str,
+    enabled: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    eng.set_server_enabled_with_env(server_id, enabled, snapshot_env())?
+}
+
+/// Bulk enables or disables all non-locked tools for a single server and persists cleanly.
+pub fn GatewayEngine.set_server_tools_bulk(
+    eng: GatewayEngine,
+    server_id: str,
+    enabled: bool,
+) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let candidate = st.config.clone_val()
+        let found = false
+        for s in mut candidate.servers {
+            if s.id != server_id { continue }
+            found = true
+            if enabled {
+                let kept: Vec<str> = []
+                let exclusions = std.mem.replace(mut s.filters.disabled_tools, [])
+                for pat in exclusions {
+                    if pat.contains("*") || pat.contains("?") {
+                        kept.push(pat.clone())
+                    }
+                }
+                s.filters.disabled_tools = move kept
+            } else {
+                if st.inventories.get_view(server_id) is .Some(inv) {
+                    for tool in inv.tools {
+                        let (_, locked) = tool_visibility(s.filters, tool.name)
+                        if !locked && !tool.name.contains("*") && !tool.name.contains("?") && !s.filters.disabled_tools.contains(tool.name) {
+                            s.filters.disabled_tools.push(tool.name.clone())
+                        }
+                    }
+                }
+            }
+            break
+        }
+        if !found {
+            fail ConfigError { message: "Server '$server_id' not found." }
+        }
+        st.commit_metadata(move candidate)?
+    }
+    eng.notify_change()
+}
+
+/// Save individual exclusions only. Policy rules and replaced accounts
+/// must never be modified by an action from an older screen.
+pub fn GatewayEngine.set_tool_enabled(
+    eng: GatewayEngine,
+    change: ToolChange,
+) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let .Some(route) = st.routes.tools.get_view(change.public_name) else {
+            fail ConfigError { message: "This tool is no longer available." }
+        }
+        if !change.targets(route) {
+            fail ConfigError { message: "The connection changed. Check the account and try again." }
+        }
+        if route.locked {
+            fail ConfigError { message: "This tool is off in the server configuration." }
+        }
+        if route.enabled != change.enabled {
+            let candidate = st.config.clone_val()
+            for s in mut candidate.servers {
+                if s.id != change.server_id { continue }
+                if change.enabled {
+                    let kept: Vec<str> = []
+                    let exclusions = std.mem.replace(mut s.filters.disabled_tools, [])
+                    for name in exclusions {
+                        if name != change.upstream_name { kept.push(name.clone()) }
+                    }
+                    s.filters.disabled_tools = move kept
+                } else {
+                    if change.upstream_name.contains("*") || change.upstream_name.contains("?") {
+                        fail ConfigError { message: "This name contains a wildcard. Switching it off could hide other tools." }
+                    }
+                    s.filters.disabled_tools.push(change.upstream_name.clone())
+                }
+                break
+            }
+            st.commit_metadata(move candidate)?
+        }
+    }
+    eng.notify_change()
+}
+
+/// Adds a new server config using an explicit env snapshot, persists, and connects it.
+pub fn GatewayEngine.add_server_with_env(
+    eng: GatewayEngine,
+    move srv: ServerConfig,
+    parent_env: Map<str, str>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    let candidate = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let c = st.config.clone_val()
+        c.servers.push(move srv)
+        c
+    }
+    eng.apply_config_persisted_with_env(move candidate, parent_env)?
+}
+
+/// Adds a new server config, persists, and connects it.
+pub fn GatewayEngine.add_server(
+    eng: GatewayEngine,
+    move srv: ServerConfig,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    eng.add_server_with_env(move srv, snapshot_env())?
+}
+
+/// Deletes a server config using an explicit env snapshot, stops its process, persists, and rebuilds the catalog.
+pub fn GatewayEngine.delete_server_with_env(
+    eng: GatewayEngine,
+    server_id: str,
+    parent_env: Map<str, str>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    let candidate = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if st.desktop_worker && st.statuses.get_view(server_id) is .Some(.Starting) {
+            fail ConfigError { message: "Wait for this server to finish connecting." }
+        }
+        let c = st.config.clone_val()
+        let next: Vec<ServerConfig> = []
+        for s in c.servers {
+            if s.id != server_id {
+                next.push(s.clone_val())
+            }
+        }
+        c.servers = next
+        c
+    }
+    eng.apply_config_persisted_with_env(move candidate, parent_env)?
+}
+
+/// Deletes a server config, stops its process, persists, and rebuilds the catalog.
+pub fn GatewayEngine.delete_server(
+    eng: GatewayEngine,
+    server_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    eng.delete_server_with_env(server_id, snapshot_env())?
+}
+
+/// Clears the live traffic inspector ring buffer.
+pub fn GatewayEngine.clear_traffic(eng: GatewayEngine) {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.traffic.clear()
+        st.revision = st.revision + 1
+        st.event_revision += 1
+    }
+    eng.notify_change()
+}
+
+/// Build a separate OAuth connection, preserving the source account's tool restrictions.
+pub fn GatewayConfig.new_account(cfg: GatewayConfig, base_server_id: str, account_label: str, custom_prefix: Option<str>) -> ServerConfig fails { ConfigError } {
+    let label = account_label.trim().clone()
+    if label.is_empty() {
+        fail ConfigError { field: .Some(.AccountLabel), message: "Account label is required." }
+    }
+    let existing_ids: Vec<str> = []
+    let base_opt: Option<ServerConfig> = .None
+    for s in cfg.servers {
+        existing_ids.push(s.id.clone())
+        if s.id == base_server_id {
+            base_opt = .Some(s.clone_val())
+        }
+    }
+    let .Some(base) = base_opt else {
+        fail ConfigError { message: "Base server '$base_server_id' not found." }
+    }
+    let .Http { url, headers, oauth_client_id, oauth_client_secret_env, oauth_scopes, .. } = base.transport else {
+        fail ConfigError { message: "Multiple accounts are only supported for Streamable HTTP servers." }
+    }
+    let clean_hdrs: Map<str, str> = Map.new()
+    for (hk, hv) in headers.entries() {
+        if !is_secret_header_name(hk) {
+            clean_hdrs.insert(hk.clone(), hv.clone())
+        }
+    }
+    let id = make_account_server_id(base.id, label, existing_ids.view_of())
+    let endpoint = normalize_endpoint_key(url)
+    let prefix = match custom_prefix { .Some(p) if !p.trim().is_empty() => p.trim(), _ => id.clone() }
+    for other in cfg.servers {
+        if other.effective_prefix() == prefix {
+            fail ConfigError { field: .Some(.Prefix), message: "Tool prefix already in use. Choose another prefix." }
+        }
+        if other.account is .Some(acc) && std.text.eq_ignore_ascii_case(acc.trim(), label)
+            && other.transport is .Http { url: other_url, .. } && normalize_endpoint_key(other_url) == endpoint {
+            fail ConfigError { field: .Some(.AccountLabel), message: "This account label is already in use. Choose another label." }
+        }
+    }
+    let display_name = base.name.clone()
+    let srv = ServerConfig {
+        id: id.clone()
+        name: display_name
+        enabled: true
+        transport: .Http {
+            url
+            headers: clean_hdrs
+            bearer_env: .None
+            oauth_client_id
+            oauth_client_secret_env
+            oauth_scopes
+        }
+        prefix: match custom_prefix { .Some(p) if !p.trim().is_empty() => .Some(p.trim().clone()), _ => .None }
+        account: .Some(label.clone())
+        filters: base.filters.clone()
+        auto_restart: base.auto_restart
+        lazy_start: false
+    }
+    srv
+}
+
+/// Clones an HTTP server config as a second account (e.g. `linear` + `"work"` -> `linear_work`),
+/// persists config, and starts its independent OAuth sign-in flow. Returns the new server ID.
+pub fn GatewayEngine.add_server_account(
+    eng: GatewayEngine,
+    base_server_id: str,
+    account_label: str,
+    custom_prefix: Option<str>,
+    open_browser: bool = true,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    let new_id = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let srv = st.config.new_account(base_server_id, account_label, custom_prefix)?
+        let new_id = srv.id.clone()
+        let candidate = st.config.clone_val()
+        candidate.servers.push(move srv)
+        st.commit_metadata(move candidate)?
+        st.statuses.insert(new_id.clone(), .NeedsAuth { message: "Sign in to connect this account" })
+        st.auth.insert(new_id.clone(), ServerAuthInfo {
+            kind: .OAuth
+            status: .NeedsAuth { reason: "Sign in to connect this account" }
+            account_label: .Some(account_label.trim())
+        })
+        st.metrics.insert(new_id.clone(), ServerMetrics.new())
+        new_id
+    }
+    eng.start_oauth_login(new_id.clone(), open_browser)
+    new_id
+}
+
+/// Updates theme/separator/hot_reload gateway settings and persists.
+pub fn GatewayEngine.update_settings(
+    eng: GatewayEngine,
+    separator: str,
+    hot_reload: bool,
+    theme: ThemeMode,
+) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let candidate = st.config.clone_val()
+        candidate.gateway.separator = separator.clone()
+        candidate.gateway.hot_reload = hot_reload
+        candidate.gateway.theme = theme
+        validate_config(candidate)?
+        st.commit_metadata(move candidate)?
+    }
+    eng.notify_change()
+}
+
+pub const MAX_UNDO_STACK: u64 = 25u64
+
+/// Records a reversible pre-edit configuration snapshot on the bounded in-memory undo stack.
+pub fn GatewayEngine.push_undo_snapshot(eng: GatewayEngine, label: str, prev_cfg: GatewayConfig) {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if st.undo_stack.len() >= MAX_UNDO_STACK {
+            let trimmed: Vec<ConfigUndoEntry> = []
+            for i in 1..st.undo_stack.len() {
+                trimmed.push(ConfigUndoEntry {
+                    label: st.undo_stack[i].label.clone()
+                    config: st.undo_stack[i].config.clone_val()
+                })
+            }
+            st.undo_stack = move trimmed
+        }
+        st.undo_stack.push(ConfigUndoEntry {
+            label: label.clone()
+            config: prev_cfg.clone_val()
+        })
+        st.revision += 1
+        st.event_revision += 1
+    }
+}
+
+/// Returns `(can_undo, top_undo_label)` from the in-memory undo stack.
+pub fn GatewayEngine.undo_info(eng: GatewayEngine) -> (bool, Option<str>) {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if st.undo_stack.is_empty() {
+            (false, .None)
+        } else {
+            let top = st.undo_stack[st.undo_stack.len() - 1u64].label.clone()
+            (true, .Some(top))
+        }
+    }
+}
+
+/// Pops the most recent reversible config change from the undo stack using an explicit env snapshot.
+pub fn GatewayEngine.undo_last_config_change_with_env(
+    eng: GatewayEngine,
+    parent_env: Map<str, str>,
+) -> (bool, Option<str>, bool, Option<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    let popped: Option<ConfigUndoEntry> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if st.undo_stack.is_empty() {
+            .None
+        } else {
+            let last_idx = st.undo_stack.len() - 1u64
+            let entry = ConfigUndoEntry {
+                label: st.undo_stack[last_idx].label.clone()
+                config: st.undo_stack[last_idx].config.clone_val()
+            }
+            let _ = try st.undo_stack.pop()
+            .Some(entry)
+        }
+    }
+    let .Some(entry) = popped else {
+        return (false, .None, false, .None)
+    }
+    let label = entry.label.clone()
+    let restore_cfg = entry.config.clone_val()
+    match try eng.apply_config_persisted_with_env(move restore_cfg, parent_env) {
+        .Ok(()) => {
+            let (can_more, next_lbl) = eng.undo_info()
+            (true, .Some(label), can_more, next_lbl)
+        }
+        .Err(e) => {
+            eng.push_undo_snapshot(label, entry.config)
+            fail e
+        }
+    }
+}
+
+/// Pops the most recent reversible config change from the undo stack and restores it on disk + live gateway.
+pub fn GatewayEngine.undo_last_config_change(
+    eng: GatewayEngine,
+) -> (bool, Option<str>, bool, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    eng.undo_last_config_change_with_env(snapshot_env())?
+}
+
+priv fn mut_tool_is_read_only(tool: mcp.Tool) -> bool {
+    if tool.annotations is .Some(ann) {
+        if ann.destructive_hint == .Some(true) {
+            return false
+        }
+        if ann.read_only_hint is .Some(ro) {
+            return ro
+        }
+    }
+    let low = std.text.ascii_lower_str(tool.name)
+    if low.starts_with("delete_") || low.starts_with("remove_") || low.starts_with("drop_")
+        || low.starts_with("create_") || low.starts_with("update_") || low.starts_with("write_")
+        || low.starts_with("put_") || low.starts_with("post_") || low.starts_with("patch_")
+        || low.starts_with("set_") || low.starts_with("add_") || low.starts_with("edit_")
+        || low.starts_with("run_") || low.starts_with("exec_") || low.starts_with("send_")
+    {
+        return false
+    }
+    low.starts_with("get_") || low.starts_with("list_") || low.starts_with("read_")
+        || low.starts_with("search_") || low.starts_with("find_") || low.starts_with("describe_")
+        || low.starts_with("fetch_") || low.starts_with("query_") || low.starts_with("inspect_")
+        || low.starts_with("view_") || low.starts_with("show_") || low.starts_with("count_")
+        || low.starts_with("check_") || low == "status" || low == "health"
+}
+
+/// Applies a bulk preset (`"all_on"`, `"read_only"`, `"all_off"`) to one server's tools,
+/// recording an undo entry and returning `(enabled_count, disabled_count, undo_label)`.
+pub fn GatewayEngine.set_server_tools_bulk_preset(
+    eng: GatewayEngine,
+    server_id: str,
+    preset: str,
+    profile: Option<str> = .None,
+) -> (u64, u64, str) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    let mode_norm = std.text.ascii_lower_str(preset.trim())
+    if mode_norm != "all_on" && mode_norm != "read_only" && mode_norm != "all_off" {
+        fail ConfigError { message: "Unknown bulk preset '$preset' (expected 'all_on', 'read_only', or 'all_off')." }
+    }
+    let _ = profile
+    let (prev_cfg, enabled_cnt, disabled_cnt, srv_name): (GatewayConfig, u64, u64, str) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let prev = st.config.clone_val()
+        let candidate = st.config.clone_val()
+        let found = false
+        let name_lbl = server_id.clone()
+        let en_c: u64 = 0u64
+        let dis_c: u64 = 0u64
+        for s in mut candidate.servers {
+            if s.id != server_id { continue }
+            found = true
+            name_lbl = s.name.clone()
+            let kept_wildcards: Vec<str> = []
+            let old_dis = std.mem.replace(mut s.filters.disabled_tools, [])
+            for pat in old_dis {
+                if pat.contains("*") || pat.contains("?") {
+                    kept_wildcards.push(pat.clone())
+                }
+            }
+            s.filters.disabled_tools = move kept_wildcards
+            if st.inventories.get_view(server_id) is .Some(inv) {
+                for tool in inv.tools {
+                    let (_, locked) = tool_visibility(s.filters, tool.name)
+                    if locked {
+                        dis_c += 1u64
+                        continue
+                    }
+                    let want_on = match mode_norm {
+                        "all_on" => true
+                        "all_off" => false
+                        "read_only" => mut_tool_is_read_only(tool)
+                        _ => true
+                    }
+                    if want_on {
+                        en_c += 1u64
+                    } else {
+                        if !tool.name.contains("*") && !tool.name.contains("?") && !s.filters.disabled_tools.contains(tool.name) {
+                            s.filters.disabled_tools.push(tool.name.clone())
+                        }
+                        dis_c += 1u64
+                    }
+                }
+            }
+            break
+        }
+        if !found {
+            fail ConfigError { message: "Server '$server_id' not found." }
+        }
+        st.commit_metadata(move candidate)?
+        (prev, en_c, dis_c, name_lbl)
+    }
+    let preset_lbl = match mode_norm {
+        "all_on" => "Enable all tools on $srv_name"
+        "read_only" => "Set $srv_name to read-only tools"
+        _ => "Disable all tools on $srv_name"
+    }
+    eng.push_undo_snapshot(preset_lbl.clone(), prev_cfg)
+    eng.notify_change()
+    (enabled_cnt, disabled_cnt, preset_lbl)
+}
+
+/// Optional per-field settings update patch validated atomically before persisting to disk.
+pub struct SettingsPatch {
+    pub theme: Option<ThemeMode> = .None
+    pub separator: Option<str> = .None
+    pub hot_reload: Option<bool> = .None
+    pub host: Option<str> = .None
+    pub port: Option<u16> = .None
+    pub debug: Option<bool> = .None
+    pub hide_dock_when_closed: Option<bool> = .None
+    pub default_profile: Option<Option<str>> = .None
+    pub auth_token_required: Option<bool> = .None
+}
+
+/// Applies a validated partial `SettingsPatch`, persists cleanly, syncs debug flags, and notifies listeners.
+pub fn GatewayEngine.apply_settings_patch(
+    eng: GatewayEngine,
+    patch: SettingsPatch,
+) -> (GatewayConfig, bool) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    let dbg_next: Option<bool> = .None
+    let res = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let candidate = st.config.clone_val()
+        if patch.theme is .Some(t) { candidate.gateway.theme = t }
+        if patch.separator is .Some(s) { candidate.gateway.separator = s.clone() }
+        if patch.hot_reload is .Some(hr) { candidate.gateway.hot_reload = hr }
+        if patch.host is .Some(h) { candidate.gateway.host = h.trim().clone() }
+        if patch.port is .Some(p) { candidate.gateway.port = p }
+        if patch.debug is .Some(d) {
+            candidate.gateway.debug = d
+            dbg_next = .Some(d)
+        }
+        if patch.hide_dock_when_closed is .Some(hd) {
+            candidate.gateway.hide_dock_when_closed = hd
+        }
+        if patch.auth_token_required is .Some(ar) {
+            candidate.gateway.auth_token_required = ar
+        }
+        if patch.default_profile is .Some(dp_opt) {
+            match dp_opt {
+                .Some(dp) if !dp.trim().is_empty() && dp.trim() != "default" => {
+                    candidate.default_profile = .Some(dp.trim().clone())
+                }
+                _ => {
+                    candidate.default_profile = .None
+                }
+            }
+        }
+        validate_config(candidate)?
+        let dbg_cfg_on = candidate.gateway.debug
+        let dbg_log = candidate.gateway.debug_log.clone()
+        let dbg_cap = candidate.gateway.debug_capacity
+        st.commit_metadata(candidate.clone_val())?
+        st.debug.configure(dbg_cfg_on, dbg_log, dbg_cap)
+        let restart_req = match st.listener {
+            .Some(active) => active.host != st.config.gateway.host
+                || active.port != st.config.gateway.port
+                || active.endpoint != st.config.gateway.endpoint
+                || active.max_message_bytes != st.config.gateway.max_message_bytes
+            .None => false
+        }
+        (st.config.clone_val(), restart_req)
+    }
+    if dbg_next is .Some(d) {
+        eng.sync_debug_flag(d)
+    }
+    eng.notify_change()
+    res
+}

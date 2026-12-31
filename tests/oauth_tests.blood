@@ -354,6 +354,7 @@ test "build_http_client_config_with_env supports Legacy protocol mode and HTTP c
         http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         ProcessMetricsSys,
+        DaemonIpcSys,
     } {
         let listener = http.listen_on(http.LOOPBACK, 0u16)?
         let port = std.sys.Net.local_port(listener) ?? 0u16
@@ -653,4 +654,450 @@ test "Account summaries display only the server origin" {
     assert display_server_origin("https://example.org/tenant/path?q=fixture#test") == "https://example.org"
     assert display_server_origin("http://127.0.0.1:9911/mcp") == "http://127.0.0.1:9911"
     assert display_server_origin("no url") == "Unavailable"
+}
+
+test "origin_of_url lowercases host and strips query and fragment without path slash" {
+    assert origin_of_url("https://MCP.Linear.App?foo=bar#frag") == .Some("https://mcp.linear.app")
+    assert origin_of_url("https://Example.COM:8443#top") == .Some("https://example.com:8443")
+    assert origin_of_url("http://LOCALHOST:7420/mcp?x=1") == .Some("http://localhost:7420")
+    assert origin_of_url("https://user:pass@example.com/mcp") == .None
+    assert origin_of_url("ftp://example.com/mcp") == .None
+}
+
+test "is_explicit_loopback_or_lan_url allows explicit local/LAN and blocks cloud metadata and public hosts" {
+    assert is_explicit_loopback_or_lan_url("http://127.0.0.1:7420/mcp")
+    assert is_explicit_loopback_or_lan_url("http://localhost:8080/mcp")
+    assert is_explicit_loopback_or_lan_url("http://[::1]:8080/mcp")
+    assert is_explicit_loopback_or_lan_url("http://192.168.1.20:3000/mcp")
+    assert is_explicit_loopback_or_lan_url("http://10.0.0.5:8080/mcp")
+    assert is_explicit_loopback_or_lan_url("http://172.16.4.2:8080/mcp")
+    assert is_explicit_loopback_or_lan_url("http://mybox.local:8080/mcp")
+
+    // Remote public URLs MUST return false so strict SSRF guard runs at dial time.
+    assert !is_explicit_loopback_or_lan_url("https://mcp.linear.app/mcp")
+    assert !is_explicit_loopback_or_lan_url("http://evil.example.com/mcp")
+
+    // Cloud metadata & link-local MUST ALWAYS return false!
+    assert !is_explicit_loopback_or_lan_url("http://169.254.169.254/latest/meta-data/")
+    assert !is_explicit_loopback_or_lan_url("https://169.254.169.254/latest/meta-data/")
+    assert !is_explicit_loopback_or_lan_url("http://metadata.google.internal/computeMetadata/v1/")
+    assert !is_explicit_loopback_or_lan_url("http://[fe80::1]/mcp")
+    assert !is_explicit_loopback_or_lan_url("http://[fd00:ec2::254]/latest")
+    assert !is_explicit_loopback_or_lan_url("http://0.0.0.0:7420/mcp")
+}
+
+test "parse_oauth_error_response classifies invalid_grant vs transient 5xx and step-up scopes merge" {
+    let perm = parse_oauth_error_response(
+        400u16,
+        r#"{"error":"invalid_grant","error_description":"refresh token revoked"}"#,
+        "token refresh failed"
+    )
+    assert perm.kind == .InvalidGrant
+    assert perm.oauth_error_code == .Some("invalid_grant")
+    assert perm.message.contains("invalid_grant")
+
+    let transient = parse_oauth_error_response(503u16, "Service Unavailable", "token refresh failed")
+    assert transient.kind == .Transient
+    assert transient.http_status == .Some(503u16)
+
+    let stepped = compute_step_up_scopes(
+        .Some("read"),
+        .Some("Bearer error=\"insufficient_scope\", scope=\"read write admin\""),
+        []
+    )
+    assert stepped.contains("read")
+    assert stepped.contains("write")
+    assert stepped.contains("admin")
+}
+
+test "can_reuse_stored_client enforces issuer, redirect_uri, and client_secret_expires_at" {
+    let rec = StoredOAuthRecord {
+        access_token: "tok"
+        issuer: "https://auth.example.com"
+        resource: "https://mcp.example.com/mcp"
+        token_endpoint: "https://auth.example.com/token"
+        client_id: "dcr-cid-1"
+        client_secret: .Some("dcr-sec")
+        auth_method: "client_secret_basic"
+        endpoint_url: "https://mcp.example.com/mcp"
+        client_secret_expires_at: .Some(2000i64)
+        redirect_uri: .Some("http://127.0.0.1:8765/callback")
+    }
+    assert can_reuse_stored_client(rec, "https://auth.example.com", "http://127.0.0.1:8765/callback", 1000i64)
+    assert !can_reuse_stored_client(rec, "https://auth.example.com", "http://127.0.0.1:8765/callback", 1950i64)
+    assert !can_reuse_stored_client(rec, "https://other.example.com", "http://127.0.0.1:8765/callback", 1000i64)
+    assert !can_reuse_stored_client(rec, "https://auth.example.com", "http://127.0.0.1:9999/callback", 1000i64)
+
+    // RFC 7591: client_secret_expires_at == 0 means never expires.
+    let never_exp = rec.clone_val()
+    never_exp.client_secret_expires_at = .Some(0i64)
+    assert can_reuse_stored_client(never_exp, "https://auth.example.com", "http://127.0.0.1:8765/callback", 99999999i64)
+}
+
+test "discover_oauth_metadata tries fallback authorization_servers and does not over-request as_meta scopes" {
+    let stub_cfg = http.ClientStubConfig {}
+    stub_cfg.routes.push(http.StubRoute {
+        method: .Some(.Get)
+        matcher: .Url { url: "http://127.0.0.1:18080/.well-known/oauth-protected-resource/mcp" }
+        reply: .Ok {
+            status: 200u16
+            headers: http.ClientHeaders.new()
+            body: std.bytes.of_str(r#"{"resource":"http://127.0.0.1:18080/mcp","authorization_servers":["http://127.0.0.1:18081","http://127.0.0.1:18082"]}"#)
+        }
+    })
+    // First AS returns 404; second AS succeeds and advertises broad scopes_supported.
+    stub_cfg.routes.push(http.StubRoute {
+        method: .Some(.Get)
+        matcher: .Url { url: "http://127.0.0.1:18081/.well-known/oauth-authorization-server" }
+        reply: .Ok { status: 404u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{}") }
+    })
+    stub_cfg.routes.push(http.StubRoute {
+        method: .Some(.Get)
+        matcher: .Url { url: "http://127.0.0.1:18081/.well-known/openid-configuration" }
+        reply: .Ok { status: 404u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{}") }
+    })
+    stub_cfg.routes.push(http.StubRoute {
+        method: .Some(.Get)
+        matcher: .Url { url: "http://127.0.0.1:18082/.well-known/oauth-authorization-server" }
+        reply: .Ok {
+            status: 200u16
+            headers: http.ClientHeaders.new()
+            body: std.bytes.of_str(r#"{"issuer":"http://127.0.0.1:18082","authorization_endpoint":"http://127.0.0.1:18082/authorize","token_endpoint":"http://127.0.0.1:18082/token","code_challenge_methods_supported":["S256"],"scopes_supported":["admin:all","billing:write","danger:root"],"token_endpoint_auth_methods_supported":["client_secret_basic"],"client_id_metadata_document_supported":true}"#)
+        }
+    })
+
+    provide { http.Client.Stub(move stub_cfg) } {
+        let (as_meta, resource, scope) = discover_oauth_metadata("http://127.0.0.1:18080/mcp", .None, [])?
+        assert as_meta.issuer == "http://127.0.0.1:18082"
+        assert resource == "http://127.0.0.1:18080/mcp"
+        // Must NOT over-request as_meta.scopes_supported!
+        assert scope.is_none()
+
+        // Confidential client respects as_meta.token_endpoint_auth_methods_supported (`client_secret_basic`).
+        assert pick_confidential_token_auth_method(as_meta) == .ClientSecretBasic
+
+        // CIMD registration uses oauth_client_metadata_url (HTTPS) when supported.
+        let cimd_reg = register_oauth_client_full(
+            as_meta,
+            "http://127.0.0.1:8765/callback",
+            .None,
+            .None,
+            .None,
+            .Some("https://hemogoblin.dev/oauth-client.json"),
+            .None,
+            1000i64
+        )?
+        assert cimd_reg.credentials.client_id == "https://hemogoblin.dev/oauth-client.json"
+        assert cimd_reg.credentials.auth_method == .Public
+    }
+}
+
+test "refresh_oauth_token_locked returns fresh disk token without re-calling token endpoint when already rotated" {
+    let stub_cfg = http.ClientStubConfig {}
+    // If token endpoint were called, it would fail 400 invalid_grant!
+    stub_cfg.routes.push(http.StubRoute {
+        method: .Some(.Post)
+        matcher: .Url { url: "http://127.0.0.1:18090/token" }
+        reply: .Ok {
+            status: 400u16
+            headers: http.ClientHeaders.new()
+            body: std.bytes.of_str(r#"{"error":"invalid_grant"}"#)
+        }
+    })
+    provide { std.sys.Host, http.Client.Stub(move stub_cfg), ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-oauth-sf")?
+        defer dir.close_quiet()
+        let store_path = "${dir.path()}/sub/oauth-tokens.json"
+
+        // Disk already holds a fresh token rotated by another process/thread.
+        let fresh_rec = StoredOAuthRecord {
+            access_token: "fresh-tok-2"
+            refresh_token: .Some("rt-2")
+            expires_at_secs: .Some(now_unix_secs() + 3600i64)
+            issuer: "http://127.0.0.1:18090"
+            resource: "http://127.0.0.1:18090/mcp"
+            token_endpoint: "http://127.0.0.1:18090/token"
+            client_id: "cid"
+            endpoint_url: "http://127.0.0.1:18090/mcp"
+        }
+        upsert_oauth_record(store_path, "linear", fresh_rec)?
+
+        // Verify store dir is 0700 and lockfile is 0600!
+        let dir_st = std.sys.Fs.lstat("${dir.path()}/sub")?
+        assert (dir_st.mode & 0o777u16) == 0o700u16
+        let lock_st = std.sys.Fs.lstat("$store_path.lock")?
+        assert (lock_st.mode & 0o777u16) == 0o600u16
+
+        // Stale caller holding old access_token/RT1 must reuse fresh-tok-2 from disk under lock.
+        let stale_rec = fresh_rec.clone_val()
+        stale_rec.access_token = "old-tok-1"
+        stale_rec.refresh_token = .Some("rt-1")
+        stale_rec.expires_at_secs = .Some(now_unix_secs() - 10i64)
+
+        let gate = OAuthRefreshGate.new()
+        defer gate.release()
+        let got = refresh_oauth_token_singleflight(gate, store_path, "linear", stale_rec)?
+        assert got.access_token == "fresh-tok-2"
+        assert got.refresh_token == .Some("rt-2")
+    }
+}
+
+priv fn oauth_test_raw_bad_host(port: u16) -> bool needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let fd = match try std.sys.Net.connect(addr, .None) {
+        .Ok(f) => move f
+        .Err(_) => return false
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let raw_req = "GET /callback?code=evil&state=st-guard HTTP/1.1\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n"
+    let req_bytes: [u8] = raw_req
+    if (try std.sys.Net.send(fd, req_bytes)) is .Err { return false }
+    let resp_buf = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv(fd, mut resp_buf)
+    let txt = resp_buf.to_str() ?? ""
+    txt.starts_with("HTTP/1.1 403")
+}
+
+priv fn oauth_test_callback_hardening_client(
+    port: u16,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys } {
+    std.sys.Clock.sleep(std.time.millis(150))
+    // 1. Raw wire DNS-rebinding Host header must be rejected with 403.
+    if !oauth_test_raw_bad_host(port) {
+        return false
+    }
+    provide {
+        tls.awslc.Live,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        // 2. First valid callback succeeds and sets CSP + X-Frame-Options: DENY.
+        let good = try http.Client.get("http://127.0.0.1:$port/callback?code=first-good-code&state=st-guard")
+        let good_ok = match move good {
+            .Ok(resp) => {
+                let xfo = resp.headers.get("x-frame-options") ?? ""
+                let csp = resp.headers.get("content-security-policy") ?? ""
+                resp.status == 200u16 && xfo == "DENY" && csp.contains("frame-ancestors 'none'")
+            }
+            .Err(_) => false
+        }
+        if !good_ok { return false }
+
+        // 3. Immediate duplicate/denial callback during drain window must NOT overwrite `.Ok("first-good-code")`.
+        let _ = try http.Client.get("http://127.0.0.1:$port/callback?error=access_denied&state=st-guard")
+        true
+    }
+}
+
+test "OAuthCallbackApp enforces Host check, CSP/X-Frame-Options, and never overwrites finalized code" {
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+    } {
+        let listener = http.listen_on(http.LOOPBACK, 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) ?? 0u16
+        let gens: Map<str, u64> = Map.new()
+        gens.insert("docs", 1u64)
+        let auth_gens = std.sync.Shared.new_mutex(move gens)
+        defer std.sync.Shared.release_mutex(move auth_gens)
+        let stop_flag = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+
+        let thr = std.sys.Thread.spawn(port) { move p =>
+            oauth_test_callback_hardening_client(p)
+        }
+        let code_res = try wait_oauth_callback(
+            listener,
+            "docs",
+            "Docs",
+            "st-guard",
+            "https://auth.example.com",
+            false,
+            5_000u64,
+            auth_gens,
+            1u64,
+            stop_flag
+        )
+        let client_ok = match move thr {
+            .Ok(t) => std.sys.Thread.join(move t)
+            .Err(_) => false
+        }
+        assert client_ok
+        let code = code_res?
+        assert code == "first-good-code"
+    }
+}
+
+priv layer PoisonedLocalHostLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        match std.text.ascii_lower_str(host) {
+            "evil.local" => ["169.254.169.254"]
+            "linklocal.local" => ["fe80::1"]
+            "imds6.local" => ["fd00:ec2::254"]
+            "mapped.local" => ["::ffff:169.254.169.254"]
+            "mappedhex.local" => ["::ffff:a9fe:a9fe"]
+            "spoof.localhost" => ["169.254.169.254"]
+            "pub.local" => ["93.184.216.34"]
+            _ => ["127.0.0.1"]
+        }
+    }
+}
+
+priv fn oauth_test_serve_single_redirect(
+    move listener: std.os.Fd,
+    location: str,
+) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move listener)
+    if (try std.sys.Net.accept(listener)) is .Ok(conn) {
+        defer std.sys.Net.close_quiet(move conn)
+        let req_buf = std.bytes.Bytes.new()
+        let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 4096u64)
+        let raw = "HTTP/1.1 302 Found\r\nLocation: $location\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let bytes: [u8] = raw
+        let _ = try std.sys.Net.send(conn, bytes)
+    }
+}
+
+test "SafeHttpClientFetch blocks *.local metadata DNS bypasses, origin escapes, and 3xx redirects to IMDS/private IPs" {
+    // 1. Strict URL classifier rejects multi-label *.local bypasses, metadata.local, IPv4-mapped IPv6, and integer IPs.
+    assert !is_explicit_loopback_or_lan_url("http://169.254.169.254.local/latest")
+    assert !is_explicit_loopback_or_lan_url("http://metadata.local/latest")
+    assert !is_explicit_loopback_or_lan_url("http://a.b.local/mcp")
+    assert !is_explicit_loopback_or_lan_url("http://..local/mcp")
+    assert !is_explicit_loopback_or_lan_url("http://[::ffff:169.254.169.254]/latest")
+    assert !is_explicit_loopback_or_lan_url("http://[::ffff:a9fe:a9fe]/latest")
+    assert !is_explicit_loopback_or_lan_url("http://2852039166/latest")
+    assert !is_explicit_loopback_or_lan_url("http://0xa9fea9fe/latest")
+    assert !is_explicit_loopback_or_lan_url("http://mybox.local./mcp")
+    assert oauth_is_blocked_metadata_or_link_local_ip("::")
+    assert oauth_is_blocked_metadata_or_link_local_ip("::0")
+    assert oauth_is_blocked_metadata_or_link_local_ip("0::")
+    assert oauth_is_blocked_metadata_or_link_local_ip("0::0")
+    assert oauth_is_blocked_metadata_or_link_local_ip("[::0]")
+    assert !oauth_is_blocked_metadata_or_link_local_ip("::1")
+    assert oauth_is_blocked_metadata_or_link_local_ip("0000::0000")
+    assert oauth_is_blocked_metadata_or_link_local_ip("0:0:0:0:0:0:0:0")
+
+    // 2. Redirect location validator blocks metadata, link-local, and remote->private/cleartext redirects.
+    assert oauth_validate_redirect_location("https://mcp.linear.app/mcp", "http://169.254.169.254/latest/meta-data/", false).is_err()
+    assert oauth_validate_redirect_location("https://mcp.linear.app/mcp", "http://127.0.0.1:7420/mcp", false).is_err()
+    assert oauth_validate_redirect_location("https://mcp.linear.app/mcp", "http://192.168.1.1/admin", false).is_err()
+    assert oauth_validate_redirect_location("https://mcp.linear.app/mcp", "//169.254.169.254/latest", false).is_err()
+    assert oauth_validate_redirect_location("http://127.0.0.1:8080/mcp", "http://169.254.169.254/latest", true).is_err()
+    assert oauth_validate_redirect_location("http://127.0.0.1:8080/mcp", "http://192.168.1.1/admin", true).is_err()
+    assert oauth_validate_redirect_location("https://mcp.linear.app/mcp", "/v2/mcp", false).is_ok()
+    assert oauth_validate_redirect_location("https://mcp.linear.app/mcp", "https://auth.linear.app/authorize", false).is_ok()
+
+    // 3. Dial-time DNS filter under SafeHttpClientFetch rejects *.local and *.localhost resolving to IMDS/link-local/public.
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        PoisonedLocalHostLookup,
+        SafeHttpClientFetch,
+    } {
+        let r_imds = try http.Client.get("http://evil.local:8080/latest/meta-data/")
+        assert r_imds is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+
+        let r_ll = try http.Client.get("http://linklocal.local:8080/mcp")
+        assert r_ll is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+
+        let r_imds6 = try http.Client.get("http://imds6.local:8080/latest")
+        assert r_imds6 is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+
+        let r_mapped = try http.Client.get("http://mapped.local:8080/latest")
+        assert r_mapped is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+
+        let r_mapped_hex = try http.Client.get("http://mappedhex.local:8080/latest")
+        assert r_mapped_hex is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+
+        let r_spoof_lo = try http.Client.get("http://spoof.localhost:8080/latest")
+        assert r_spoof_lo is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+
+        let r_pub_local = try http.Client.get("http://pub.local:8080/mcp")
+        assert r_pub_local is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+
+        let r_direct_imds = try http.Client.get("http://169.254.169.254/latest/meta-data/")
+        assert r_direct_imds is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+    }
+
+    // 4. Origin-scoped SafeHttpClientFetchForOrigin(remote HTTPS) refuses ALL local/LAN/metadata targets!
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        SafeHttpClientFetchForOrigin("https://mcp.linear.app/mcp"),
+    } {
+        let r_lo = try http.Client.get("http://127.0.0.1:7420/mcp")
+        assert r_lo is .Err(.Request { kind: .Insecure, .. })
+
+        let r_lan = try http.Client.get("http://192.168.1.20:3000/mcp")
+        assert r_lan is .Err(.Request { kind: .Insecure, .. })
+
+        let r_mdns = try http.Client.get("https://mybox.local/mcp")
+        assert r_mdns.is_err()
+
+        let r_imds = try http.Client.get("http://169.254.169.254/latest/meta-data/")
+        assert r_imds is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+    }
+
+    // 5. Live 302 redirect to 169.254.169.254 and 192.168.1.1 is refused with BadRedirect by SafeHttpClientFetch!
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        SafeHttpClientFetch,
+    } {
+        let l1 = http.listen_on(http.LOOPBACK, 0u16)?
+        let p1 = std.sys.Net.local_port(l1) ?? 0u16
+        let t1 = std.sys.Thread.spawn(move l1) { move fd =>
+            oauth_test_serve_single_redirect(move fd, "http://169.254.169.254/latest/meta-data/")
+        }
+        match move t1 {
+            .Ok(thr1) => {
+                let redir_imds = try http.Client.get("http://127.0.0.1:$p1/mcp")
+                std.sys.Thread.join(move thr1)
+                assert redir_imds is .Err(.Request { kind: .BadRedirect { .. }, .. })
+            }
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg: fd, .. } = move err
+                std.sys.Net.close_quiet(move fd)
+                assert false
+            }
+        }
+
+        let l2 = http.listen_on(http.LOOPBACK, 0u16)?
+        let p2 = std.sys.Net.local_port(l2) ?? 0u16
+        let t2 = std.sys.Thread.spawn(move l2) { move fd =>
+            oauth_test_serve_single_redirect(move fd, "http://192.168.1.1/admin")
+        }
+        match move t2 {
+            .Ok(thr2) => {
+                let redir_lan = try http.Client.get("http://127.0.0.1:$p2/mcp")
+                std.sys.Thread.join(move thr2)
+                assert redir_lan is .Err(.Request { kind: .BadRedirect { .. }, .. })
+            }
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg: fd, .. } = move err
+                std.sys.Net.close_quiet(move fd)
+                assert false
+            }
+        }
+    }
 }

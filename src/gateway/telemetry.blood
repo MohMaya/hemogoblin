@@ -38,6 +38,7 @@ pub struct TrafficEntry {
     pub request_preview: str
     pub response_preview: str
     pub error_message: Option<str>
+    pub client_name: Option<str> = .None
 }
 
 /// Fixed-capacity bounded ring buffer storing recent `TrafficEntry` records.
@@ -64,63 +65,349 @@ pub fn truncate_utf8(text: str, max_bytes: u64) -> str {
     out
 }
 
-priv fn find_bearer_ascii(bytes: [u8], from: u64) -> Option<u64> {
-    let n = bytes.len()
-    if n < 7u64 || from + 7u64 > n {
-        return .None
+priv fn tel_is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn tel_is_word_byte(b: u8) -> bool {
+    tel_is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+priv fn tel_is_token_stop(b: u8) -> bool {
+    b == '"' || b == '\'' || b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        || b == ',' || b == '}' || b == ']' || b == ')' || b == ';'
+}
+
+priv fn tel_is_token_char(b: u8) -> bool {
+    tel_is_ascii_alnum(b) || b == '_' || b == '-' || b == '.'
+}
+
+priv fn tel_is_b64url_byte(b: u8) -> bool {
+    tel_is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+priv fn tel_match_ci(bytes: [u8], at: u64, lit: [u8]) -> bool {
+    if at + lit.len() > bytes.len() {
+        return false
     }
-    let limit = n - 7u64
-    let i = from
-    while i <= limit {
-        if (bytes[i] | 0x20u8) == 'b'
-            && (bytes[i + 1u64] | 0x20u8) == 'e'
-            && (bytes[i + 2u64] | 0x20u8) == 'a'
-            && (bytes[i + 3u64] | 0x20u8) == 'r'
-            && (bytes[i + 4u64] | 0x20u8) == 'e'
-            && (bytes[i + 5u64] | 0x20u8) == 'r'
-            && bytes[i + 6u64] == ' '
-        {
-            return .Some(i)
+    for k in 0..lit.len() {
+        let a = bytes[at + k]
+        let b = lit[k]
+        let la = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if la != lb {
+            return false
         }
+    }
+    true
+}
+
+priv fn tel_match_exact(bytes: [u8], at: u64, lit: [u8]) -> bool {
+    if at + lit.len() > bytes.len() {
+        return false
+    }
+    for k in 0..lit.len() {
+        if bytes[at + k] != lit[k] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tel_slice_eq_ci(bytes: [u8], from: u64, to: u64, lit: [u8]) -> bool {
+    if to <= from || (to - from) != lit.len() {
+        return false
+    }
+    tel_match_ci(bytes, from, lit)
+}
+
+priv fn tel_is_secret_json_key(bytes: [u8], from: u64, to: u64) -> bool {
+    tel_slice_eq_ci(bytes, from, to, "api_key")
+        || tel_slice_eq_ci(bytes, from, to, "apikey")
+        || tel_slice_eq_ci(bytes, from, to, "api-key")
+        || tel_slice_eq_ci(bytes, from, to, "x-api-key")
+        || tel_slice_eq_ci(bytes, from, to, "access_token")
+        || tel_slice_eq_ci(bytes, from, to, "refresh_token")
+        || tel_slice_eq_ci(bytes, from, to, "id_token")
+        || tel_slice_eq_ci(bytes, from, to, "client_secret")
+        || tel_slice_eq_ci(bytes, from, to, "secret")
+        || tel_slice_eq_ci(bytes, from, to, "password")
+        || tel_slice_eq_ci(bytes, from, to, "passwd")
+        || tel_slice_eq_ci(bytes, from, to, "token")
+        || tel_slice_eq_ci(bytes, from, to, "authorization")
+        || tel_slice_eq_ci(bytes, from, to, "private_key")
+        || tel_slice_eq_ci(bytes, from, to, "auth_token")
+        || tel_slice_eq_ci(bytes, from, to, "session_token")
+}
+
+priv fn tel_skip_hws(bytes: [u8], from: u64) -> u64 {
+    let i = from
+    while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\t') {
         i = i + 1u64
     }
-    .None
+    i
 }
 
-/// Redacts bearer tokens in a JSON-RPC preview string with a zero-allocation fast path.
-pub fn redact_preview(raw: str) -> str {
-    let bounded = truncate_utf8(raw, MAX_TRAFFIC_PREVIEW_BYTES)
-    let raw_b: [u8] = bounded
-    let .Some(first_hit) = find_bearer_ascii(raw_b, 0u64) else {
-        return bounded
+priv fn tel_is_already_redacted(bytes: [u8], at: u64) -> bool {
+    // UTF-8 bullet '•' is 0xE2 0x80 0xA2
+    at + 2u64 < bytes.len() && bytes[at] == 0xE2u8 && bytes[at + 1u64] == 0x80u8 && bytes[at + 2u64] == 0xA2u8
+}
+
+priv fn tel_scan_jwt_end(bytes: [u8], at: u64) -> Option<u64> {
+    if !tel_match_exact(bytes, at, "eyJ") {
+        return .None
     }
-    let out = std.bytes.Bytes.with_capacity(raw_b.len() + 16u64)
+    let n = bytes.len()
+    let i = at + 3u64
+    let seg1: u64 = 3u64
+    while i < n && tel_is_b64url_byte(bytes[i]) {
+        i = i + 1u64
+        seg1 = seg1 + 1u64
+    }
+    if seg1 < 6u64 || i >= n || bytes[i] != '.' {
+        return .None
+    }
+    i = i + 1u64
+    let seg2: u64 = 0u64
+    while i < n && tel_is_b64url_byte(bytes[i]) {
+        i = i + 1u64
+        seg2 = seg2 + 1u64
+    }
+    if seg2 < 6u64 {
+        return .None
+    }
+    if i < n && bytes[i] == '.' {
+        i = i + 1u64
+        while i < n && tel_is_b64url_byte(bytes[i]) {
+            i = i + 1u64
+        }
+    }
+    .Some(i)
+}
+
+priv fn tel_redact_bytes(raw_b: [u8]) -> Option<str> {
+    let n = raw_b.len()
+    let out = std.bytes.Bytes.new()
+    let changed = false
     let pos: u64 = 0u64
-    let hit = first_hit
-    loop {
-        out.push_bytes(raw_b[pos..hit])
-        out.push_str("Bearer ••••••••")
-        let j = hit + 7u64
-        while j < raw_b.len() {
-            let b = raw_b[j]
-            if b == '"' || b == ' ' || b == '\n' || b == '\r' || b == ',' || b == '}' {
-                break
+    let i: u64 = 0u64
+
+    while i < n {
+        let word_boundary = i == 0u64 || !tel_is_word_byte(raw_b[i - 1u64])
+
+        // 1. JSON secret key: "<secret_key>" : "<value>"
+        if raw_b[i] == '"' {
+            let kstart = i + 1u64
+            let kend = kstart
+            while kend < n && kend - kstart <= 32u64 && raw_b[kend] != '"' && raw_b[kend] != '\n' && raw_b[kend] != '\r' {
+                kend = kend + 1u64
             }
-            j = j + 1u64
-        }
-        pos = j
-        match find_bearer_ascii(raw_b, pos) {
-            .Some(next_hit) => hit = next_hit
-            .None => {
-                out.push_bytes(raw_b[pos..raw_b.len()])
-                break
+            if kend < n && raw_b[kend] == '"' && tel_is_secret_json_key(raw_b, kstart, kend) {
+                let after_k = tel_skip_hws(raw_b, kend + 1u64)
+                if after_k < n && raw_b[after_k] == ':' {
+                    let after_c = tel_skip_hws(raw_b, after_k + 1u64)
+                    if after_c < n && raw_b[after_c] == '"' {
+                        let vstart = after_c + 1u64
+                        let vend = vstart
+                        while vend < n {
+                            if raw_b[vend] == '\\' && vend + 1u64 < n {
+                                vend = vend + 2u64
+                            } else if raw_b[vend] == '"' {
+                                break
+                            } else {
+                                vend = vend + 1u64
+                            }
+                        }
+                        if vend < n && raw_b[vend] == '"' && vend > vstart && !tel_is_already_redacted(raw_b, vstart) {
+                            if !changed {
+                                out.reserve(n + 32u64)
+                                changed = true
+                            }
+                            out.push_bytes(raw_b[pos..vstart])
+                            if tel_match_ci(raw_b, vstart, "bearer") && vstart + 6u64 < vend && (raw_b[vstart + 6u64] == ' ' || raw_b[vstart + 6u64] == '\t') {
+                                out.push_str("Bearer ••••••••")
+                            } else if tel_match_ci(raw_b, vstart, "basic") && vstart + 5u64 < vend && (raw_b[vstart + 5u64] == ' ' || raw_b[vstart + 5u64] == '\t') {
+                                out.push_str("Basic ••••••••")
+                            } else {
+                                out.push_str("••••••••")
+                            }
+                            out.push_byte('"')
+                            pos = vend + 1u64
+                            i = pos
+                            continue
+                        }
+                    }
+                }
             }
         }
+
+        // 2. Bearer / Basic auth scheme (handles single or multiple spaces/tabs)
+        if word_boundary && tel_match_ci(raw_b, i, "bearer") && i + 6u64 < n && (raw_b[i + 6u64] == ' ' || raw_b[i + 6u64] == '\t') {
+            let tok_start = tel_skip_hws(raw_b, i + 6u64)
+            if tok_start < n && !tel_is_token_stop(raw_b[tok_start]) && !tel_is_already_redacted(raw_b, tok_start) {
+                let tok_end = tok_start
+                while tok_end < n && !tel_is_token_stop(raw_b[tok_end]) {
+                    tok_end = tok_end + 1u64
+                }
+                if !changed {
+                    out.reserve(n + 32u64)
+                    changed = true
+                }
+                out.push_bytes(raw_b[pos..i])
+                out.push_str("Bearer ••••••••")
+                pos = tok_end
+                i = pos
+                continue
+            }
+        }
+        if word_boundary && tel_match_ci(raw_b, i, "basic") && i + 5u64 < n && (raw_b[i + 5u64] == ' ' || raw_b[i + 5u64] == '\t') {
+            let tok_start = tel_skip_hws(raw_b, i + 5u64)
+            if tok_start < n && !tel_is_token_stop(raw_b[tok_start]) && !tel_is_already_redacted(raw_b, tok_start) {
+                let tok_end = tok_start
+                while tok_end < n && !tel_is_token_stop(raw_b[tok_end]) {
+                    tok_end = tok_end + 1u64
+                }
+                if !changed {
+                    out.reserve(n + 32u64)
+                    changed = true
+                }
+                out.push_bytes(raw_b[pos..i])
+                out.push_str("Basic ••••••••")
+                pos = tok_end
+                i = pos
+                continue
+            }
+        }
+
+        // 3. Header / query-style x-api-key: <val> or x-api-key=<val>
+        if word_boundary && tel_match_ci(raw_b, i, "x-api-key") {
+            let sep = tel_skip_hws(raw_b, i + 9u64)
+            if sep < n && (raw_b[sep] == ':' || raw_b[sep] == '=') {
+                let vstart = tel_skip_hws(raw_b, sep + 1u64)
+                if vstart < n && !tel_is_token_stop(raw_b[vstart]) && !tel_is_already_redacted(raw_b, vstart) {
+                    let vend = vstart
+                    while vend < n && !tel_is_token_stop(raw_b[vend]) && raw_b[vend] != '&' {
+                        vend = vend + 1u64
+                    }
+                    if !changed {
+                        out.reserve(n + 32u64)
+                        changed = true
+                    }
+                    out.push_bytes(raw_b[pos..vstart])
+                    out.push_str("••••••••")
+                    pos = vend
+                    i = pos
+                    continue
+                }
+            }
+        }
+
+        // 4. Standalone secret token prefixes: github_pat_, ghp_, sk-, JWT eyJ...
+        if word_boundary {
+            if tel_match_exact(raw_b, i, "github_pat_") {
+                let tend = i + 11u64
+                while tend < n && tel_is_token_char(raw_b[tend]) {
+                    tend = tend + 1u64
+                }
+                if tend >= i + 17u64 {
+                    if !changed {
+                        out.reserve(n + 32u64)
+                        changed = true
+                    }
+                    out.push_bytes(raw_b[pos..i])
+                    out.push_str("github_pat_••••••••")
+                    pos = tend
+                    i = pos
+                    continue
+                }
+            }
+            if tel_match_exact(raw_b, i, "ghp_") {
+                let tend = i + 4u64
+                while tend < n && tel_is_token_char(raw_b[tend]) {
+                    tend = tend + 1u64
+                }
+                if tend >= i + 10u64 {
+                    if !changed {
+                        out.reserve(n + 32u64)
+                        changed = true
+                    }
+                    out.push_bytes(raw_b[pos..i])
+                    out.push_str("ghp_••••••••")
+                    pos = tend
+                    i = pos
+                    continue
+                }
+            }
+            if tel_match_exact(raw_b, i, "sk-") {
+                let tend = i + 3u64
+                while tend < n && tel_is_token_char(raw_b[tend]) {
+                    tend = tend + 1u64
+                }
+                if tend >= i + 9u64 {
+                    if !changed {
+                        out.reserve(n + 32u64)
+                        changed = true
+                    }
+                    out.push_bytes(raw_b[pos..i])
+                    out.push_str("sk-••••••••")
+                    pos = tend
+                    i = pos
+                    continue
+                }
+            }
+            if tel_scan_jwt_end(raw_b, i) is .Some(jend) {
+                if !changed {
+                    out.reserve(n + 32u64)
+                    changed = true
+                }
+                out.push_bytes(raw_b[pos..i])
+                out.push_str("eyJ••••••••")
+                pos = jend
+                i = pos
+                continue
+            }
+        }
+
+        i = i + 1u64
     }
-    out.to_str() ?? bounded
+
+    if !changed {
+        return .None
+    }
+    out.push_bytes(raw_b[pos..n])
+    .Some(out.to_str() ?? "")
 }
 
-/// Appends a `TrafficEntry`, redacting and bounding previews and evicting the oldest entry when full.
+/// Redacts secrets and bounds text to at most `max_bytes` UTF-8 bytes without allocating full huge inputs.
+pub fn redact_and_bound(raw: str, max_bytes: u64 = MAX_TRAFFIC_PREVIEW_BYTES) -> str {
+    let win_limit = max_bytes.saturating_add(256u64)
+    let window: view str = if raw.len() > win_limit {
+        let cut = raw.floor_char_boundary(win_limit)
+        raw[0..cut]
+    } else {
+        raw[0..raw.len()]
+    }
+    let raw_b: [u8] = window
+    match tel_redact_bytes(raw_b) {
+        .Some(redacted) => truncate_utf8(redacted, max_bytes)
+        .None => truncate_utf8(raw, max_bytes)
+    }
+}
+
+/// Redacts and bounds an optional error/stderr string to `MAX_TRAFFIC_PREVIEW_BYTES`.
+pub fn redact_bounded_opt(raw: Option<str>, max_bytes: u64 = MAX_TRAFFIC_PREVIEW_BYTES) -> Option<str> {
+    match raw {
+        .Some(s) => .Some(redact_and_bound(s, max_bytes))
+        .None => .None
+    }
+}
+
+/// Redacts bearer, basic, API-key, JSON secret values, provider tokens, and JWTs with a zero-allocation fast path.
+pub fn redact_preview(raw: str) -> str {
+    redact_and_bound(raw, MAX_TRAFFIC_PREVIEW_BYTES)
+}
+
+/// Appends a `TrafficEntry`, redacting and bounding previews and error messages, evicting the oldest entry when full.
 pub fn TrafficRing.record(mut r: TrafficRing, move entry: TrafficEntry) -> u64 {
     let seq = r.next_seq
     r.next_seq = r.next_seq + 1
@@ -138,13 +425,39 @@ pub fn TrafficRing.record(mut r: TrafficRing, move entry: TrafficEntry) -> u64 {
         est_tokens: entry.est_tokens
         request_preview: redact_preview(entry.request_preview)
         response_preview: redact_preview(entry.response_preview)
-        error_message: entry.error_message
+        error_message: redact_bounded_opt(entry.error_message)
+        client_name: entry.client_name
     }
     if r.len() >= r.capacity {
         let _ = r.items.pop_front()
     }
     r.items.push_back(move stored)
     seq
+}
+
+/// Resizes the capacity of `TrafficRing`, evicting oldest entries if shrunk.
+pub fn TrafficRing.set_capacity(mut r: TrafficRing, capacity: u64) {
+    let cap = if capacity == 0u64 { 1u64 } else { capacity }
+    r.capacity = cap
+    while r.items.len() > cap {
+        let _ = r.items.pop_front()
+    }
+}
+
+/// Returns entries recorded strictly after `after_seq`, ordered newest-first (for incremental delta UI sync).
+pub fn TrafficRing.snapshot_since(r: TrafficRing, after_seq: u64) -> Vec<TrafficEntry> {
+    let out: Vec<TrafficEntry> = []
+    let i = r.items.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if r.items.get(i) is .Some(entry) {
+            if entry.seq <= after_seq {
+                break
+            }
+            out.push(entry.to_owned())
+        }
+    }
+    out
 }
 
 /// Clears all recorded traffic entries.
@@ -177,6 +490,8 @@ pub struct ServerMetrics {
     pub rss_kb: Option<u64> = .None
     pub pid: Option<i32> = .None
     pub last_error: Option<str> = .None
+    pub last_cause: Option<DiagnosticCause> = .None
+    pub last_suggested_fix: Option<str> = .None
     pub restarts: u64 = 0u64
     priv latencies: Vec<u64> = []
     priv write_idx: u64 = 0u64
@@ -197,13 +512,15 @@ pub fn ServerMetrics.clone_val(m: ServerMetrics) -> ServerMetrics {
         rss_kb: m.rss_kb
         pid: m.pid
         last_error: m.last_error.clone()
+        last_cause: m.last_cause
+        last_suggested_fix: m.last_suggested_fix.clone()
         restarts: m.restarts
         latencies: m.latencies.clone()
         write_idx: m.write_idx
     }
 }
 
-/// Records one completed call in `ServerMetrics`.
+/// Records one completed call in `ServerMetrics`, redacting and bounding `last_error`.
 pub fn ServerMetrics.record_call(
     mut m: ServerMetrics,
     status: CallStatus,
@@ -217,7 +534,7 @@ pub fn ServerMetrics.record_call(
     m.bytes_out = m.bytes_out + res_bytes
     if status != .Ok {
         m.error_calls = m.error_calls + 1
-        m.last_error = err.clone()
+        m.last_error = redact_bounded_opt(err)
     }
     if m.latencies.len() < LATENCY_RING_CAP {
         m.latencies.push(latency_us)
@@ -228,16 +545,22 @@ pub fn ServerMetrics.record_call(
     }
 }
 
-/// Returns the percentile latency (`pct` in 0..=100) in microseconds, or 0 if no samples exist.
+/// Returns the nearest-rank percentile latency (`pct` in 0..=100) in microseconds, or 0 if no samples exist.
 pub fn ServerMetrics.percentile_us(m: ServerMetrics, pct: u64) -> u64 {
     if m.latencies.is_empty() {
         return 0u64
     }
     let sorted = m.latencies.clone()
     sorted.sort()
-    let clamped = if pct > 100 { 100u64 } else { pct }
+    let clamped = if pct > 100u64 { 100u64 } else { pct }
     let n = sorted.len()
-    let rank = ((n - 1) * clamped) / 100u64
+    let rank = if clamped == 0u64 {
+        0u64
+    } else {
+        let ceil_idx = ((n * clamped) + 99u64) / 100u64
+        let idx = ceil_idx.saturating_sub(1u64)
+        if idx >= n { n - 1u64 } else { idx }
+    }
     sorted[rank]
 }
 

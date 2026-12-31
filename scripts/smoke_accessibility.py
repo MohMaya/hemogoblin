@@ -17,6 +17,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def check(root):
+    if not (ROOT / "src/ui/app.blood").is_file():
+        raise SystemExit(
+            "smoke_accessibility.py is deprecated: the legacy Blood UI (src/ui/app.blood) "
+            "was replaced by the native WKWebView + React shell. "
+            "Run `make web-test`, `make smoke`, and `make test-login` instead."
+        )
     for name in ("package.blood", "package.lock"):
         shutil.copy2(ROOT / name, root / name)
     for directory in ("native", "src"):

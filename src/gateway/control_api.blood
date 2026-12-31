@@ -1,0 +1,4282 @@
+namespace hemogoblin
+
+/// Native macOS WKWebView + NSPopover + AppKit helpers FFI seam (`native/macos_webview.m`).
+pub shareable extern service WebViewSys {
+    @target(os: "macos")
+    fn abi_version() -> i32 = "hemo_webview_abi_version"
+    @target(os: "macos")
+    fn init() -> i32 = "hemo_webview_init"
+    @target(os: "macos")
+    fn set_asset_root(dir: [u8]) -> i32 = "hemo_webview_set_asset_root"
+    @target(os: "macos")
+    fn set_dev_url(url: [u8]) -> i32 = "hemo_webview_set_dev_url"
+    @target(os: "macos")
+    fn set_appearance(mode: [u8]) -> i32 = "hemo_webview_set_appearance"
+    @target(os: "macos")
+    fn set_hide_dock_when_closed(enabled: i32) -> i32 = "hemo_webview_set_hide_dock_when_closed"
+    @target(os: "macos")
+    fn install_status_popover() -> i32 = "hemo_webview_install_status_popover"
+    @target(os: "macos")
+    fn update_popover(json: [u8]) -> i32 = "hemo_webview_update_popover"
+    @target(os: "macos")
+    fn was_login_launch() -> i32 = "hemo_webview_was_login_launch"
+    @target(os: "macos")
+    fn open() -> i32 = "hemo_webview_open"
+    @target(os: "macos")
+    fn close() -> i32 = "hemo_webview_close"
+    @target(os: "macos")
+    fn is_open() -> i32 = "hemo_webview_is_open"
+    @target(os: "macos")
+    fn quit_requested() -> i32 = "hemo_webview_quit_requested"
+    @target(os: "macos")
+    fn run() = "hemo_webview_run"
+    @target(os: "macos")
+    fn stop() = "hemo_webview_stop"
+    @target(os: "macos")
+    fn recv_rpc(mut req_id: u64, mut buf: [u8], mut out_len: u64, timeout_ms: i32) -> i32 = "hemo_webview_recv_rpc_u64"
+    @target(os: "macos")
+    fn reply_rpc(req_id: u64, ok: i32, payload: [u8]) -> i32 = "hemo_webview_reply_rpc"
+    @target(os: "macos")
+    fn emit_event(json: [u8]) -> i32 = "hemo_webview_emit_event"
+    @target(os: "macos")
+    fn pick_folder(title: [u8], default_path: [u8], mut out: [u8]) -> i64 = "hemo_macos_pick_folder"
+    @target(os: "macos")
+    fn reveal_in_finder(path: [u8]) -> i32 = "hemo_macos_reveal_in_finder"
+    @target(os: "macos")
+    fn is_in_applications() -> i32 = "hemo_macos_is_in_applications"
+    @target(os: "macos")
+    fn move_to_applications(mut out: [u8]) -> i64 = "hemo_macos_move_to_applications"
+    @target(os: "macos")
+    fn open_at_login_status() -> i32 = "hemo_macos_open_at_login_status"
+    @target(os: "macos")
+    fn set_open_at_login(enabled: i32) -> i32 = "hemo_macos_set_open_at_login"
+}
+
+/// Environment/context passed to `dispatch_control_rpc` so desktop, `--web`, and unit tests
+/// share 100% identical logic with full filesystem/UI isolation and zero thread-unsafe `std.sys.Env` capture.
+pub struct ControlRuntime {
+    pub home_dir: str = ""
+    pub workspace_dir: Option<str> = .None
+    pub backup_dir: str = ""
+    pub executable_path: str = "hemogoblin"
+    pub oauth_store_path: str = ""
+    pub parent_env: Map<str, str> = Map.new()
+    pub native_ui: bool = false
+    pub allow_network_probe: bool = true
+}
+
+/// Builds a `ControlRuntime` from the live process environment on the main thread.
+pub fn ControlRuntime.from_env(executable_path: str, native_ui: bool) -> ControlRuntime needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    ControlRuntime {
+        home_dir: home.clone()
+        workspace_dir: .Some(".")
+        backup_dir: if home.is_empty() { "backups" } else { default_client_backup_dir(home) }
+        executable_path: executable_path.clone()
+        oauth_store_path: default_oauth_store_path()
+        parent_env: snapshot_env()
+        native_ui
+        allow_network_probe: true
+    }
+}
+
+pub fn ControlRuntime.clone_val(r: ControlRuntime) -> ControlRuntime {
+    ControlRuntime {
+        home_dir: r.home_dir.clone()
+        workspace_dir: r.workspace_dir.clone()
+        backup_dir: r.backup_dir.clone()
+        executable_path: r.executable_path.clone()
+        oauth_store_path: r.oauth_store_path.clone()
+        parent_env: clone_str_map(r.parent_env)
+        native_ui: r.native_ui
+        allow_network_probe: r.allow_network_probe
+    }
+}
+
+priv fn ctrl_start_oauth_with_env(
+    eng: GatewayEngine,
+    server_id: str,
+    runtime: ControlRuntime,
+    open_browser: bool,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let my_gen: u64 = std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+        let next = match gm.get_view(server_id) { .Some(v) => v + 1u64, .None => 1u64 }
+        gm.insert(server_id.clone(), next)
+        next
+    }
+    let cur_store = std.sync.Shared.with_mutex(eng.state) { mut st => st.oauth_store_path.clone() }
+    let resolved_store = if !cur_store.is_empty() {
+        cur_store
+    } else if !runtime.oauth_store_path.is_empty() {
+        runtime.oauth_store_path.clone()
+    } else {
+        "oauth-tokens.json"
+    }
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let acc: Option<str> = match st.auth.get_view(server_id) { .Some(a) => a.account_label.clone(), .None => Option.None }
+        let www: Option<str> = match st.auth.get_view(server_id) { .Some(a) => a.www_authenticate.clone(), .None => Option.None }
+        st.statuses.insert(server_id.clone(), .Authorizing)
+        st.auth.insert(server_id.clone(), ServerAuthInfo {
+            kind: .OAuth
+            status: .Authorizing { auth_url: "" }
+            account_label: acc
+            www_authenticate: www
+        })
+        st.revision = st.revision + 1u64
+        st.event_revision = st.event_revision + 1u64
+    }
+    let empty_othreads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let dbg_copy: Option<std.sync.Shared<std.sync.Atomic<bool>>> = match eng.debug_flag {
+        .Some(f) => .Some(f.share())
+        .None => .None
+    }
+    let wake_copy: Option<std.sync.Shared<std.sync.Mutex<WakeHub>>> = match eng.wake_hub {
+        .Some(h) => .Some(h.share())
+        .None => .None
+    }
+    let gate_copy: Option<OAuthRefreshGate> = match eng.oauth_refresh_gate {
+        .Some(g) => .Some(g.share())
+        .None => .None
+    }
+    let w_eng = GatewayEngine {
+        state: eng.state.share()
+        stdio_pool: eng.stdio_pool.share()
+        stop_flag: eng.stop_flag.share()
+        auth_gens: eng.auth_gens.share()
+        oauth_threads: std.sync.Shared.new_mutex(move empty_othreads)
+        debug_flag: move dbg_copy
+        wake_hub: move wake_copy
+        oauth_refresh_gate: move gate_copy
+    }
+    let sid = server_id.clone()
+    let env_snap = clone_str_map(runtime.parent_env)
+    let spawned = std.sys.Thread.spawn((move w_eng, sid, my_gen, env_snap, resolved_store, open_browser)) { move args_tup =>
+        let (e, id, gen, env_m, spath, launch) = move args_tup
+        run_oauth_worker(e, id, gen, env_m, spath, launch)
+        e.release()
+    }
+    match move spawned {
+        .Ok(thr) => {
+            std.sync.Shared.with_mutex(eng.oauth_threads) { mut threads =>
+                threads.push_linear(move thr)
+            }
+        }
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: (e, _, _, _, _, _), .. } = move err
+            e.release()
+        }
+    }
+}
+
+priv fn ctrl_disconnect_oauth_with_store(
+    eng: GatewayEngine,
+    server_id: str,
+    runtime: ControlRuntime,
+) needs { std.sys.Fs, ProcessMetricsSys } fails { ConfigError } {
+    eng.cancel_oauth_login(server_id)
+    let store_path = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if !st.oauth_store_path.is_empty() { st.oauth_store_path.clone() } else { runtime.oauth_store_path.clone() }
+    }
+    if !store_path.is_empty() {
+        delete_oauth_record(store_path, server_id)?
+    }
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.oauth_records.remove(server_id)
+        st.http_clients.remove(server_id)
+        st.inventories.remove(server_id)
+        let acc: Option<str> = match st.auth.get_view(server_id) { .Some(a) => a.account_label.clone(), .None => Option.None }
+        let www: Option<str> = match st.auth.get_view(server_id) { .Some(a) => a.www_authenticate.clone(), .None => Option.None }
+        st.statuses.insert(server_id.clone(), .NeedsAuth { message: "Signed out" })
+        st.auth.insert(server_id.clone(), ServerAuthInfo {
+            kind: .OAuth
+            status: .NeedsAuth { reason: "Signed out" }
+            account_label: acc
+            www_authenticate: www
+        })
+        let _ = try st.rebuild_catalog()
+    }
+}
+
+priv const MASKED_SECRET_SENTINEL: str = "••••••••"
+
+// ============================================================================
+// JSON Encoding Helpers (100% aligned to wire contract #38)
+// ============================================================================
+
+priv fn ctrl_ok_raw(result_json: str) -> str {
+    "{\"ok\":true,\"result\":$result_json}"
+}
+
+priv fn ctrl_err(code: str, message: str, field: Option<str> = .None) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"ok\":false,\"error\":{\"code\":")
+    std.json.push_str(mut buf, code)
+    buf.push_str(",\"message\":")
+    std.json.push_str(mut buf, message)
+    buf.push_str(",\"field\":")
+    ctrl_push_opt_str(mut buf, field)
+    buf.push_str("}}")
+    buf.to_str() ?? "{\"ok\":false,\"error\":{\"code\":\"internal_error\",\"message\":\"encode error\",\"field\":null}}"
+}
+
+priv fn ctrl_config_field_name(f: Option<ConfigField>) -> Option<str> {
+    match f {
+        .Some(.ServerId) => .Some("id")
+        .Some(.Target) => .Some("target")
+        .Some(.Arguments) => .Some("args")
+        .Some(.AccountLabel) => .Some("account")
+        .Some(.Prefix) => .Some("prefix")
+        .None => .None
+    }
+}
+
+priv fn ctrl_push_opt_str(mut buf: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => std.json.push_str(mut buf, s)
+        .None => buf.push_str("null")
+    }
+}
+
+priv fn ctrl_push_opt_u64(mut buf: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(n) => buf.push_u64(n)
+        .None => buf.push_str("null")
+    }
+}
+
+priv fn ctrl_push_opt_i64(mut buf: std.bytes.Bytes, v: Option<i64>) {
+    match v {
+        .Some(n) => buf.push_i64(n)
+        .None => buf.push_str("null")
+    }
+}
+
+priv fn ctrl_push_opt_i32(mut buf: std.bytes.Bytes, v: Option<i32>) {
+    match v {
+        .Some(n) => buf.push_i64(n.to_i64())
+        .None => buf.push_str("null")
+    }
+}
+
+priv fn ctrl_push_opt_u16(mut buf: std.bytes.Bytes, v: Option<u16>) {
+    match v {
+        .Some(n) => buf.push_u64(n.to_u64())
+        .None => buf.push_str("null")
+    }
+}
+
+priv fn ctrl_push_opt_bool(mut buf: std.bytes.Bytes, v: Option<bool>) {
+    match v {
+        .Some(b) => buf.push_str(if b { "true" } else { "false" })
+        .None => buf.push_str("null")
+    }
+}
+
+priv fn ctrl_push_str_array(mut buf: std.bytes.Bytes, items: [str]) {
+    buf.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        std.json.push_str(mut buf, items[i])
+    }
+    buf.push_byte(']')
+}
+
+priv fn ctrl_theme_str(t: ThemeMode) -> str {
+    match t {
+        .System => "system"
+        .Dark => "dark"
+        .Light => "light"
+    }
+}
+
+priv fn ctrl_status_kind_str(s: ServerStatus) -> str {
+    match s {
+        .Stopped => "stopped"
+        .Starting => "starting"
+        .Authorizing => "authorizing"
+        .NeedsAuth { .. } => "needs_auth"
+        .Connected => "connected"
+        .Error { .. } => "error"
+    }
+}
+
+priv fn ctrl_auth_kind_str(k: AuthKind) -> str {
+    match k {
+        .None => "none"
+        .HeaderKey => "header_key"
+        .BearerEnv => "bearer_env"
+        .OAuth => "oauth"
+    }
+}
+
+priv fn ctrl_auth_status_str(s: AuthStatus) -> str {
+    match s {
+        .NotRequired => "not_required"
+        .Configured { .. } => "configured"
+        .NeedsAuth { .. } => "needs_auth"
+        .Authorizing { .. } => "authorizing"
+        .Authenticated => "authenticated"
+        .Expired { .. } => "expired"
+    }
+}
+
+priv fn ctrl_diag_cause_str(c: DiagnosticCause) -> str {
+    match c {
+        .MissingCommand => "missing_command"
+        .StdoutNotJsonRpc => "stdout_not_jsonrpc"
+        .ProcessExited => "process_exited"
+        .AuthExpired => "auth_expired"
+        .InsufficientScope => "insufficient_scope"
+        .ConnectionRefused => "connection_refused"
+        .RateLimited => "rate_limited"
+        .Timeout => "timeout"
+        .Unknown => "unknown"
+    }
+}
+
+priv fn ctrl_client_status_str(s: ClientConnectionStatus) -> str {
+    match s {
+        .NotFound => "not_found"
+        .Connected => "connected"
+        .Standalone => "standalone"
+        .Mixed => "mixed"
+        .Empty => "empty"
+    }
+}
+
+priv fn ctrl_scope_str(s: ConfigScope) -> str {
+    match s {
+        .Global => "global"
+        .Workspace => "workspace"
+    }
+}
+
+priv fn ctrl_profile_mode_str(m: ProfileMode) -> str {
+    match m {
+        .Explicit => "explicit"
+        .Dynamic => "dynamic"
+    }
+}
+
+priv fn ctrl_platform_str() -> str {
+    match std.os.target() {
+        .MacOs => "macos"
+        .Linux => "linux"
+        .Windows => "windows"
+        _ => "linux"
+    }
+}
+
+priv fn ctrl_is_secret_env_name(name: str) -> bool {
+    if is_secret_header_name(name) { return true }
+    let up = std.text.ascii_lower_str(name)
+    up.contains("database_url") || up.contains("connection_string") || up.contains("dsn")
+        || up.contains("private") || up.contains("apikey") || up.contains("api_key")
+        || up.contains("access_key") || up.contains("client_secret") || up.contains("pat")
+}
+
+priv fn ctrl_is_env_ref_value(val: str) -> bool {
+    let t = val.trim()
+    t.starts_with(r"${") && t.ends_with("}") && t.len() >= 4u64
+}
+
+priv fn ctrl_push_session(mut buf: std.bytes.Bytes, s: ClientSession) {
+    buf.push_str("{\"session_id\":")
+    std.json.push_str(mut buf, s.session_id)
+    buf.push_str(",\"client_name\":")
+    std.json.push_str(mut buf, s.client_name)
+    buf.push_str(",\"client_version\":")
+    std.json.push_str(mut buf, s.client_version)
+    buf.push_str(",\"transport\":")
+    std.json.push_str(mut buf, match s.transport { .Http => "http", .Stdio => "stdio" })
+    buf.push_str(",\"connected_at_ms\":")
+    buf.push_u64(s.connected_at_ms)
+    buf.push_str(",\"last_seen_ms\":")
+    buf.push_u64(s.last_seen_ms)
+    buf.push_str(",\"call_count\":")
+    buf.push_u64(s.call_count)
+    buf.push_byte('}')
+}
+
+priv fn ctrl_open_at_login_info(runtime: ControlRuntime) -> (bool, bool) needs { WebViewSys } {
+    if runtime.native_ui && std.os.target() is .MacOs {
+        let st = WebViewSys.open_at_login_status()
+        if st < 0i32 { (false, false) } else { (st == 1i32, true) }
+    } else {
+        (false, false)
+    }
+}
+
+priv fn ctrl_is_in_applications(runtime: ControlRuntime) -> bool needs { WebViewSys } {
+    if runtime.native_ui && std.os.target() is .MacOs {
+        WebViewSys.is_in_applications() == 1i32
+    } else {
+        false
+    }
+}
+
+priv fn ctrl_cli_symlink_status(runtime: ControlRuntime) -> (bool, Option<str>) needs { std.sys.Fs } {
+    if runtime.home_dir.is_empty() {
+        return (false, .None)
+    }
+    let link_path = "${runtime.home_dir}/.local/bin/hemogoblin"
+    let exists = std.sys.Fs.exists(link_path) ?? false
+    if exists { (true, .Some(link_path)) } else { (false, .Some(link_path)) }
+}
+
+priv fn ctrl_effective_default_profile_name(cfg: GatewayConfig) -> str {
+    match cfg.default_profile {
+        .Some(dp) if !dp.trim().is_empty() => dp.trim().clone()
+        _ => "default"
+    }
+}
+
+priv fn ctrl_push_settings(
+    mut buf: std.bytes.Bytes,
+    cfg: GatewayConfig,
+    runtime: ControlRuntime,
+) needs { WebViewSys } {
+    let (login_on, login_supported) = ctrl_open_at_login_info(runtime)
+    let g = cfg.gateway
+    buf.push_str("{\"theme\":")
+    std.json.push_str(mut buf, ctrl_theme_str(g.theme))
+    buf.push_str(",\"separator\":")
+    std.json.push_str(mut buf, g.separator)
+    buf.push_str(",\"hot_reload\":")
+    buf.push_str(if g.hot_reload { "true" } else { "false" })
+    buf.push_str(",\"host\":")
+    std.json.push_str(mut buf, g.host)
+    buf.push_str(",\"port\":")
+    buf.push_u64(g.port.to_u64())
+    buf.push_str(",\"endpoint\":")
+    std.json.push_str(mut buf, g.endpoint)
+    buf.push_str(",\"debug\":")
+    buf.push_str(if g.debug { "true" } else { "false" })
+    buf.push_str(",\"debug_log\":")
+    ctrl_push_opt_str(mut buf, g.debug_log)
+    buf.push_str(",\"open_at_login\":")
+    buf.push_str(if login_on { "true" } else { "false" })
+    buf.push_str(",\"open_at_login_supported\":")
+    buf.push_str(if login_supported { "true" } else { "false" })
+    buf.push_str(",\"hide_dock_when_closed\":")
+    buf.push_str(if g.hide_dock_when_closed { "true" } else { "false" })
+    buf.push_str(",\"default_profile\":")
+    std.json.push_str(mut buf, ctrl_effective_default_profile_name(cfg))
+    buf.push_str(",\"auth_token_required\":")
+    buf.push_str(if g.auth_token_required { "true" } else { "false" })
+    buf.push_byte('}')
+}
+
+priv struct CtrlAttentionItem {
+    pub id: str
+    pub kind: str
+    pub server_id: Option<str> = .None
+    pub tool_name: Option<str> = .None
+    pub title: str
+    pub detail: str
+    pub suggested_fix: Option<str> = .None
+    pub action: str
+}
+
+priv fn ctrl_collect_attention_items(snap: GatewaySnapshot) -> Vec<CtrlAttentionItem> {
+    let out: Vec<CtrlAttentionItem> = []
+    if snap.last_reload_error is .Some(err_msg) {
+        out.push(CtrlAttentionItem {
+            id: "config_error"
+            kind: "config_error"
+            title: "Configuration file error"
+            detail: err_msg.clone()
+            suggested_fix: .Some("Fix the syntax issue in your config file and click Reload config.")
+            action: "reload_config"
+        })
+    }
+    for srv in snap.config.servers {
+        if !srv.enabled { continue }
+        let label = match srv.account {
+            .Some(acc) if !acc.trim().is_empty() => "${srv.name} · $acc"
+            _ => srv.name.clone()
+        }
+        match snap.statuses.get_view(srv.id) {
+            .Some(sv) => {
+                match sv.to_owned() {
+                    .NeedsAuth { message } => {
+                        out.push(CtrlAttentionItem {
+                            id: "auth:${srv.id}"
+                            kind: "auth_expired"
+                            server_id: .Some(srv.id.clone())
+                            title: "$label · Needs sign-in"
+                            detail: message
+                            suggested_fix: .Some(DiagnosticCause.AuthExpired.suggested_fix())
+                            action: "sign_in"
+                        })
+                    }
+                    .Error { message, missing_command } => {
+                        let low = std.text.ascii_lower_str(message)
+                        let (kind, action) = if missing_command {
+                            ("missing_command", "fix_path")
+                        } else if low.contains("crash-loop") {
+                            ("crash_loop", "restart")
+                        } else {
+                            ("server_error", "restart")
+                        }
+                        let clean_fix: Option<str> = match snap.diagnostics.get_view(srv.id) {
+                            .Some(d) if !d.suggested_fix.is_empty() => .Some(d.suggested_fix.clone())
+                            _ => match snap.statuses.get_view(srv.id) {
+                                .Some(s) => s.to_owned().suggested_fix()
+                                .None => .None
+                            }
+                        }
+                        out.push(CtrlAttentionItem {
+                            id: "err:${srv.id}"
+                            kind
+                            server_id: .Some(srv.id.clone())
+                            title: if missing_command { "$label · Command not found" } else { "$label · Connection issue" }
+                            detail: message
+                            suggested_fix: clean_fix
+                            action
+                        })
+                    }
+                    _ => ()
+                }
+            }
+            .None => ()
+        }
+    }
+    for tr in snap.routes.tool_list {
+        if tr.schema_changed {
+            let detail_text = match tr.schema_diff {
+                .Some(d) => d.clone()
+                .None => "Tool description or input schema changed since approval."
+            }
+            out.push(CtrlAttentionItem {
+                id: "schema:${tr.public_name}"
+                kind: "schema_changed"
+                server_id: .Some(tr.server_id.clone())
+                tool_name: .Some(tr.public_name.clone())
+                title: "Tool schema changed: ${tr.public_name}"
+                detail: detail_text
+                suggested_fix: .Some("Review the tool definition before approving the change.")
+                action: "review_schema"
+            })
+        }
+    }
+    out
+}
+
+priv fn ctrl_push_attention_item(mut buf: std.bytes.Bytes, item: CtrlAttentionItem) {
+    buf.push_str("{\"id\":")
+    std.json.push_str(mut buf, item.id)
+    buf.push_str(",\"kind\":")
+    std.json.push_str(mut buf, item.kind)
+    buf.push_str(",\"server_id\":")
+    ctrl_push_opt_str(mut buf, item.server_id)
+    buf.push_str(",\"tool_name\":")
+    ctrl_push_opt_str(mut buf, item.tool_name)
+    buf.push_str(",\"title\":")
+    std.json.push_str(mut buf, item.title)
+    buf.push_str(",\"detail\":")
+    std.json.push_str(mut buf, item.detail)
+    buf.push_str(",\"suggested_fix\":")
+    ctrl_push_opt_str(mut buf, item.suggested_fix)
+    buf.push_str(",\"action\":")
+    std.json.push_str(mut buf, item.action)
+    buf.push_byte('}')
+}
+
+priv fn ctrl_push_profile_dto(
+    mut buf: std.bytes.Bytes,
+    st: GatewayState,
+    prof: ProfileConfig,
+    is_implicit: bool,
+    dyn_meta_toks: u64,
+) {
+    let default_name = ctrl_effective_default_profile_name(st.config)
+    let is_default = prof.name == default_name
+    let (active_tools, active_tokens): (u64, u64) = match try build_profile_catalog_with_state(
+        st.config, st.inventories, st.approved_tool_hashes, st.tool_usage, .Some(prof.name.clone())
+    ) {
+        .Ok(b) => (b.routes.context.active_tools, b.routes.context.total_active_tokens)
+        .Err(_) => (0u64, 0u64)
+    }
+    let host = match st.listener { .Some(l) => gateway_client_host(l.host), .None => gateway_client_host(st.config.gateway.host) }
+    let port = if st.bound_port > 0u16 { st.bound_port } else { st.config.gateway.port }
+    let ep = match st.listener { .Some(l) => l.endpoint, .None => st.config.gateway.endpoint }
+    let ep_url = if is_default && prof.name == "default" {
+        effective_gateway_url(host, port, ep, .None)
+    } else {
+        effective_gateway_url(host, port, ep, .Some(prof.name.clone()))
+    }
+    let disp = if prof.display_name.trim().is_empty() {
+        if prof.name == "default" { "Default" } else { prof.name.clone() }
+    } else {
+        prof.display_name.clone()
+    }
+
+    buf.push_str("{\"name\":")
+    std.json.push_str(mut buf, prof.name)
+    buf.push_str(",\"display_name\":")
+    std.json.push_str(mut buf, disp)
+    buf.push_str(",\"mode\":")
+    std.json.push_str(mut buf, ctrl_profile_mode_str(prof.mode))
+    buf.push_str(",\"servers\":")
+    ctrl_push_str_array(mut buf, prof.servers.view_of())
+    buf.push_str(",\"disabled_tools\":")
+    ctrl_push_str_array(mut buf, prof.disabled_tools.view_of())
+    buf.push_str(",\"allow_tools\":")
+    ctrl_push_str_array(mut buf, prof.allow_tools.view_of())
+    buf.push_str(",\"deny_tools\":")
+    ctrl_push_str_array(mut buf, prof.deny_tools.view_of())
+    buf.push_str(",\"is_default\":")
+    buf.push_str(if is_default { "true" } else { "false" })
+    buf.push_str(",\"is_implicit\":")
+    buf.push_str(if is_implicit { "true" } else { "false" })
+    buf.push_str(",\"active_tools\":")
+    buf.push_u64(active_tools)
+    buf.push_str(",\"active_tokens\":")
+    buf.push_u64(active_tokens)
+    buf.push_str(",\"dynamic_meta_tokens\":")
+    buf.push_u64(dyn_meta_toks)
+    buf.push_str(",\"endpoint_url\":")
+    std.json.push_str(mut buf, ep_url)
+    buf.push_byte('}')
+}
+
+priv fn ctrl_push_all_profiles(mut buf: std.bytes.Bytes, st: GatewayState) {
+    let dyn_meta_toks = dynamic_meta_tools_est_tokens()
+    let has_explicit_default = false
+    for p in st.config.profiles {
+        if p.name == "default" {
+            has_explicit_default = true
+            break
+        }
+    }
+    buf.push_byte('[')
+    let emitted: u64 = 0u64
+    if !has_explicit_default {
+        ctrl_push_profile_dto(
+            mut buf,
+            st,
+            ProfileConfig { name: "default", display_name: "Default", mode: .Explicit },
+            true,
+            dyn_meta_toks,
+        )
+        emitted += 1u64
+    }
+    for p in st.config.profiles {
+        if emitted > 0u64 { buf.push_byte(',') }
+        ctrl_push_profile_dto(mut buf, st, p, false, dyn_meta_toks)
+        emitted += 1u64
+    }
+    buf.push_byte(']')
+}
+
+priv fn ctrl_server_name_and_account(cfg: GatewayConfig, server_id: str) -> (str, Option<str>) {
+    for s in cfg.servers {
+        if s.id == server_id {
+            return (s.name.clone(), s.account.clone())
+        }
+    }
+    if server_id == "hemogoblin" {
+        return ("Hemogoblin", .None)
+    }
+    (server_id.clone(), .None)
+}
+
+priv fn ctrl_pretty_if_json(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("{") || t.starts_with("[") {
+        std.json.format_pretty(t) ?? raw.clone()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn ctrl_push_activity_entry(mut buf: std.bytes.Bytes, cfg: GatewayConfig, e: TrafficEntry) {
+    let (srv_name, acct) = ctrl_server_name_and_account(cfg, e.server_id)
+    let req_pretty = ctrl_pretty_if_json(e.request_preview)
+    let res_pretty = ctrl_pretty_if_json(e.response_preview)
+    buf.push_str("{\"seq\":")
+    buf.push_u64(e.seq)
+    buf.push_str(",\"timestamp_ms\":")
+    buf.push_u64(e.timestamp_ms)
+    buf.push_str(",\"transport\":")
+    std.json.push_str(mut buf, match e.transport { .Http => "http", .Stdio => "stdio" })
+    buf.push_str(",\"server_id\":")
+    std.json.push_str(mut buf, e.server_id)
+    buf.push_str(",\"server_name\":")
+    std.json.push_str(mut buf, srv_name)
+    buf.push_str(",\"account_label\":")
+    ctrl_push_opt_str(mut buf, acct)
+    buf.push_str(",\"client_name\":")
+    ctrl_push_opt_str(mut buf, e.client_name)
+    buf.push_str(",\"method\":")
+    std.json.push_str(mut buf, e.method)
+    buf.push_str(",\"target\":")
+    std.json.push_str(mut buf, e.target)
+    buf.push_str(",\"status\":")
+    std.json.push_str(mut buf, match e.status { .Ok => "ok", .Error => "error", .Timeout => "timeout" })
+    buf.push_str(",\"latency_us\":")
+    buf.push_u64(e.latency_us)
+    buf.push_str(",\"req_bytes\":")
+    buf.push_u64(e.req_bytes)
+    buf.push_str(",\"res_bytes\":")
+    buf.push_u64(e.res_bytes)
+    buf.push_str(",\"est_tokens\":")
+    buf.push_u64(e.est_tokens)
+    buf.push_str(",\"request_preview\":")
+    std.json.push_str(mut buf, req_pretty)
+    buf.push_str(",\"response_preview\":")
+    std.json.push_str(mut buf, res_pretty)
+    buf.push_str(",\"error_message\":")
+    ctrl_push_opt_str(mut buf, redact_bounded_opt(e.error_message))
+    buf.push_byte('}')
+}
+
+priv fn ctrl_session_matches_client(client: ClientKind, sess: ClientSession) -> bool {
+    let low = std.text.ascii_lower_str(sess.client_name)
+    match client {
+        .OpenCode => low.contains("opencode")
+        .ClaudeDesktop => low.contains("claude-ai") || low.contains("claude desktop") || low == "claude"
+        .ClaudeCode => low.contains("claude-code") || low.contains("claude code")
+        .Cursor => low.contains("cursor")
+        .VsCode => low.contains("vscode") || low.contains("vs code") || low.contains("visual studio code") || low.contains("copilot")
+        .Codex => low.contains("codex")
+        .Windsurf => low.contains("windsurf") || low.contains("codeium")
+        .Zed => low.contains("zed")
+        .Antigravity => low.contains("antigravity") || low.contains("gemini")
+    }
+}
+
+priv fn ctrl_derive_id_slug(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    let out = ""
+    let last_dash = false
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push(low[i..i + 1u64])
+            last_dash = false
+        } else if !last_dash && !out.is_empty() {
+            out.push("-")
+            last_dash = true
+        }
+    }
+    while out.ends_with("-") {
+        out = out[0..out.len() - 1u64].clone()
+    }
+    if out.is_empty() { "server" } else { out }
+}
+
+priv fn ctrl_capitalize_first(s: str) -> str {
+    if s.is_empty() { return "" }
+    let b = s.byte(0u64)
+    if b >= 'a' && b <= 'z' {
+        let up_byte = b - 32u8
+        let buf = std.bytes.Bytes.with_capacity(s.len())
+        buf.push_byte(up_byte)
+        if s.len() > 1u64 {
+            buf.push_str(s[1..s.len()])
+        }
+        buf.to_str() ?? s.clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn ctrl_derive_name_from_url(url: str) -> (str, str) {
+    if catalog_match_url(url) is .Some(c) {
+        return (c.name, c.slug)
+    }
+    let host = match try std.url.parse(url.trim()) {
+        .Ok(u) => std.text.ascii_lower_str(u.host)
+        .Err(_) => ""
+    }
+    if host.is_empty() {
+        return ("Remote Server", "remote")
+    }
+    let parts = host.split(".")
+    let picked = ""
+    for p in parts {
+        if p.is_empty() || p == "mcp" || p == "api" || p == "www" || p == "app" || p == "docs"
+            || p == "com" || p == "io" || p == "dev" || p == "ai" || p == "org" || p == "net" || p == "co"
+        {
+            continue
+        }
+        picked = p.clone()
+        break
+    }
+    if picked.is_empty() {
+        picked = parts[0].clone()
+    }
+    let id = ctrl_derive_id_slug(picked)
+    let name = ctrl_capitalize_first(id)
+    (name, id)
+}
+
+priv fn ctrl_unique_server_id(cfg: GatewayConfig, base: str) -> str {
+    let taken: Map<str, bool> = Map.new()
+    for s in cfg.servers {
+        taken.insert(s.id.clone(), true)
+    }
+    let clean = ctrl_derive_id_slug(base)
+    if !taken.contains(clean) {
+        return clean
+    }
+    let n: u64 = 2u64
+    loop {
+        let cand = "${clean}_$n"
+        if !taken.contains(cand) {
+            return cand
+        }
+        n += 1u64
+    }
+}
+
+// ============================================================================
+// Parameter Parsing Helpers
+// ============================================================================
+
+priv fn ctrl_param_str(params: std.json.DocNode, key: str) -> Option<str> {
+    match params.get(key) {
+        .Some(v) if !v.is_null() => v.as_str()
+        _ => .None
+    }
+}
+
+priv fn ctrl_param_bool(params: std.json.DocNode, key: str) -> Option<bool> {
+    match params.get(key) {
+        .Some(v) if !v.is_null() => v.as_bool()
+        _ => .None
+    }
+}
+
+priv fn ctrl_param_u64(params: std.json.DocNode, key: str) -> Option<u64> {
+    match params.get(key) {
+        .Some(v) if !v.is_null() => v.as_u64()
+        _ => .None
+    }
+}
+
+priv fn ctrl_param_str_vec(params: std.json.DocNode, key: str) -> Option<Vec<str>> {
+    let .Some(v) = params.get(key) else { return .None }
+    if v.is_null() || !v.is_array() { return .None }
+    let out: Vec<str> = []
+    let it = v.elems()
+    while it.next(v) is .Some(el) {
+        if el.as_str() is .Some(s) {
+            out.push(s)
+        }
+    }
+    .Some(out)
+}
+
+priv fn ctrl_parse_kv_entries(
+    node: std.json.DocNode,
+    prev_map: Option<Map<str, str>>,
+) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if node.is_array() {
+        let it = node.elems()
+        while it.next(node) is .Some(el) {
+            if !el.is_object() { continue }
+            let k = match el.get("key") { .Some(kv) => (kv.as_str() ?? "").trim().clone(), .None => "" }
+            if k.is_empty() { continue }
+            let v = match el.get("value") { .Some(vv) => vv.as_str() ?? "", .None => "" }
+            let masked = match el.get("masked") { .Some(mv) => mv.as_bool() ?? false, .None => false }
+            if masked || v == MASKED_SECRET_SENTINEL {
+                if prev_map is .Some(pm) {
+                    if pm.get_view(k) is .Some(old_val) {
+                        out.insert(k.clone(), old_val.to_owned())
+                        continue
+                    }
+                }
+            }
+            out.insert(k, v)
+        }
+    } else if node.is_object() {
+        let it = node.fields()
+        while it.next(node) is .Some(f) {
+            let k = f.key_str().trim().clone()
+            if k.is_empty() { continue }
+            let v = f.value.as_str() ?? ""
+            if v == MASKED_SECRET_SENTINEL {
+                if prev_map is .Some(pm) {
+                    if pm.get_view(k) is .Some(old_val) {
+                        out.insert(k.clone(), old_val.to_owned())
+                        continue
+                    }
+                }
+            }
+            out.insert(k, v)
+        }
+    }
+    out
+}
+
+priv fn ctrl_parse_transport_input(
+    node: std.json.DocNode,
+    prev_transport: Option<TransportConfig>,
+) -> Result<TransportConfig, str> {
+    if !node.is_object() {
+        return .Err("transport must be a JSON object")
+    }
+    let kind = std.text.ascii_lower_str((ctrl_param_str(node, "kind") ?? "").trim())
+    if kind == "http" {
+        let url = (ctrl_param_str(node, "url") ?? "").trim().clone()
+        if url.is_empty() {
+            return .Err("HTTP server url is required")
+        }
+        let prev_hdrs: Option<Map<str, str>> = match prev_transport {
+            .Some(.Http { headers, .. }) => .Some(clone_str_map(headers))
+            _ => .None
+        }
+        let headers: Map<str, str> = match node.get("headers") {
+            .Some(hn) if !hn.is_null() => ctrl_parse_kv_entries(hn, prev_hdrs)
+            _ => Map.new()
+        }
+        let bearer_env: Option<str> = match ctrl_param_str(node, "bearer_env") {
+            .Some(s) if !s.trim().is_empty() => .Some(s.trim().clone())
+            _ => .None
+        }
+        let oauth_client_id: Option<str> = match ctrl_param_str(node, "oauth_client_id") {
+            .Some(s) if !s.trim().is_empty() => .Some(s.trim().clone())
+            _ => .None
+        }
+        let oauth_client_secret_env: Option<str> = match ctrl_param_str(node, "oauth_client_secret_env") {
+            .Some(s) if !s.trim().is_empty() => .Some(s.trim().clone())
+            _ => .None
+        }
+        let oauth_scopes = ctrl_param_str_vec(node, "oauth_scopes") ?? []
+        return .Ok(.Http {
+            url
+            headers
+            bearer_env
+            oauth_client_id
+            oauth_client_secret_env
+            oauth_scopes
+        })
+    }
+    if kind == "stdio" {
+        let command = (ctrl_param_str(node, "command") ?? "").trim().clone()
+        if command.is_empty() {
+            return .Err("Stdio server command is required")
+        }
+        let args = ctrl_param_str_vec(node, "args") ?? []
+        let cwd: Option<str> = match ctrl_param_str(node, "cwd") {
+            .Some(s) if !s.trim().is_empty() => .Some(s.trim().clone())
+            _ => .None
+        }
+        let prev_env: Option<Map<str, str>> = match prev_transport {
+            .Some(.Stdio { env, .. }) => .Some(clone_str_map(env))
+            _ => .None
+        }
+        let env: Map<str, str> = match node.get("env") {
+            .Some(en) if !en.is_null() => ctrl_parse_kv_entries(en, prev_env)
+            _ => Map.new()
+        }
+        return .Ok(.Stdio { command, args, cwd, env })
+    }
+    .Err("transport.kind must be 'http' or 'stdio'")
+}
+
+// ============================================================================
+// RPC Method Handlers (all 42 methods in wire contract #38)
+// ============================================================================
+
+priv fn rpc_get_bootstrap(
+    eng: GatewayEngine,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, ProcessMetricsSys, WebViewSys } {
+    let snap = eng.snapshot_for_http()
+    let attention = ctrl_collect_attention_items(snap)
+    let (can_undo, undo_label) = eng.undo_info()
+    let (cli_installed, cli_symlink_path) = ctrl_cli_symlink_status(runtime)
+    let in_apps = ctrl_is_in_applications(runtime)
+
+    let discovered = if !runtime.home_dir.is_empty() {
+        discover_all_clients(
+            runtime.home_dir,
+            runtime.workspace_dir,
+            snap.client_host(),
+            snap.bound_port,
+            snap.client_path(),
+        )
+    } else {
+        []
+    }
+    let clients_detected: u64 = 0u64
+    let clients_connected: u64 = 0u64
+    for d in discovered {
+        if d.found { clients_detected += 1u64 }
+        if d.has_hemogoblin { clients_connected += 1u64 }
+    }
+
+    let servers_connected: u64 = 0u64
+    let servers_error: u64 = 0u64
+    let servers_needs_auth: u64 = 0u64
+    for s in snap.config.servers {
+        match snap.statuses.get_view(s.id) {
+            .Some(.Connected) => servers_connected += 1u64
+            .Some(.Error { .. }) => servers_error += 1u64
+            .Some(.NeedsAuth { .. }) => servers_needs_auth += 1u64
+            _ => ()
+        }
+    }
+    let act_errors: u64 = 0u64
+    for tr in snap.traffic {
+        if tr.status != .Ok { act_errors += 1u64 }
+    }
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"version\":")
+    std.json.push_str(mut buf, VERSION)
+    buf.push_str(",\"config_path\":")
+    ctrl_push_opt_str(mut buf, snap.config_path)
+    buf.push_str(",\"platform\":")
+    std.json.push_str(mut buf, ctrl_platform_str())
+    buf.push_str(",\"is_in_applications\":")
+    buf.push_str(if in_apps { "true" } else { "false" })
+    buf.push_str(",\"cli_installed\":")
+    buf.push_str(if cli_installed { "true" } else { "false" })
+    buf.push_str(",\"cli_symlink_path\":")
+    ctrl_push_opt_str(mut buf, cli_symlink_path)
+    buf.push_str(",\"settings\":")
+    ctrl_push_settings(mut buf, snap.config, runtime)
+    buf.push_str(",\"gateway\":{\"listening\":")
+    buf.push_str(if snap.listening { "true" } else { "false" })
+    buf.push_str(",\"host\":")
+    std.json.push_str(mut buf, snap.config.gateway.host)
+    buf.push_str(",\"port\":")
+    buf.push_u64(snap.config.gateway.port.to_u64())
+    buf.push_str(",\"bound_port\":")
+    buf.push_u64(snap.bound_port.to_u64())
+    buf.push_str(",\"endpoint\":")
+    std.json.push_str(mut buf, snap.client_path())
+    buf.push_str(",\"mcp_url\":")
+    std.json.push_str(mut buf, snap.client_url())
+    buf.push_str(",\"restart_required\":")
+    buf.push_str(if snap.restart_required() { "true" } else { "false" })
+    buf.push_str(",\"listener_error\":")
+    ctrl_push_opt_str(mut buf, snap.listener_error)
+    buf.push_str(",\"retrying_port\":")
+    ctrl_push_opt_u16(mut buf, snap.retrying_port)
+    buf.push_str(",\"connecting\":")
+    buf.push_str(if snap.connecting { "true" } else { "false" })
+    buf.push_str(",\"started_at_ms\":")
+    buf.push_u64(snap.started_at_ms)
+    buf.push_str(",\"revision\":")
+    buf.push_u64(snap.revision)
+    buf.push_str(",\"catalog_revision\":")
+    buf.push_u64(snap.catalog_revision)
+    buf.push_str(",\"event_revision\":")
+    buf.push_u64(snap.event_revision)
+    buf.push_str("},\"default_profile\":")
+    std.json.push_str(mut buf, ctrl_effective_default_profile_name(snap.config))
+    buf.push_str(",\"profiles\":")
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        ctrl_push_all_profiles(mut buf, st)
+    }
+    buf.push_str(",\"active_sessions\":[")
+    for i in 0..snap.client_sessions.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        ctrl_push_session(mut buf, snap.client_sessions[i])
+    }
+    buf.push_str("],\"counts\":{\"servers_total\":")
+    buf.push_u64(snap.config.servers.len())
+    buf.push_str(",\"servers_connected\":")
+    buf.push_u64(servers_connected)
+    buf.push_str(",\"servers_error\":")
+    buf.push_u64(servers_error)
+    buf.push_str(",\"servers_needs_auth\":")
+    buf.push_u64(servers_needs_auth)
+    buf.push_str(",\"tools_active\":")
+    buf.push_u64(snap.routes.context.active_tools)
+    buf.push_str(",\"tools_total\":")
+    buf.push_u64(snap.routes.context.active_tools + snap.routes.context.suppressed_tools)
+    buf.push_str(",\"tools_suppressed\":")
+    buf.push_u64(snap.routes.context.suppressed_tools)
+    buf.push_str(",\"active_tokens\":")
+    buf.push_u64(snap.routes.context.total_active_tokens)
+    buf.push_str(",\"saved_tokens\":")
+    buf.push_u64(snap.routes.context.total_saved_tokens)
+    buf.push_str(",\"clients_connected\":")
+    buf.push_u64(clients_connected)
+    buf.push_str(",\"clients_detected\":")
+    buf.push_u64(clients_detected)
+    buf.push_str(",\"activity_count\":")
+    buf.push_u64(snap.traffic.len())
+    buf.push_str(",\"activity_errors\":")
+    buf.push_u64(act_errors)
+    buf.push_str("},\"reload_error\":")
+    ctrl_push_opt_str(mut buf, snap.last_reload_error)
+    buf.push_str(",\"needs_attention_count\":")
+    buf.push_u64(attention.len())
+    buf.push_str(",\"attention_items\":[")
+    for i in 0..attention.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        ctrl_push_attention_item(mut buf, attention[i])
+    }
+    buf.push_str("],\"can_undo\":")
+    buf.push_str(if can_undo { "true" } else { "false" })
+    buf.push_str(",\"undo_label\":")
+    ctrl_push_opt_str(mut buf, undo_label)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_get_diagnostics(eng: GatewayEngine) -> str needs { std.sys.Fs, ProcessMetricsSys } {
+    eng.refresh_rss()
+    let snap = eng.snapshot_for_http()
+    let dsnap = eng.debug_snapshot()
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"gateway_rss_kb\":")
+    ctrl_push_opt_u64(mut buf, dsnap.gateway_rss_kb)
+    buf.push_str(",\"physical_footprint_kb\":")
+    ctrl_push_opt_u64(mut buf, dsnap.physical_footprint_kb)
+    buf.push_str(",\"peak_rss_kb\":")
+    ctrl_push_opt_u64(mut buf, dsnap.peak_rss_kb)
+    buf.push_str(",\"total_server_rss_kb\":")
+    buf.push_u64(dsnap.total_server_rss_kb)
+    buf.push_str(",\"uptime_ms\":")
+    buf.push_u64(dsnap.uptime_ms)
+    buf.push_str(",\"debug_enabled\":")
+    buf.push_str(if dsnap.debug_enabled { "true" } else { "false" })
+    buf.push_str(",\"debug_log_path\":")
+    ctrl_push_opt_str(mut buf, dsnap.log_path)
+    buf.push_str(",\"active_sessions\":[")
+    for i in 0..snap.client_sessions.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        ctrl_push_session(mut buf, snap.client_sessions[i])
+    }
+    buf.push_str("],\"servers\":[")
+    for i in 0..snap.config.servers.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let s = snap.config.servers[i]
+        let st_kind = match snap.statuses.get_view(s.id) {
+            .Some(v) => ctrl_status_kind_str(v.to_owned())
+            .None => "stopped"
+        }
+        let m = match snap.metrics.get_view(s.id) {
+            .Some(mv) => mv.clone_val()
+            .None => ServerMetrics.new()
+        }
+        buf.push_str("{\"id\":")
+        std.json.push_str(mut buf, s.id)
+        buf.push_str(",\"name\":")
+        std.json.push_str(mut buf, s.name)
+        buf.push_str(",\"status\":")
+        std.json.push_str(mut buf, st_kind)
+        buf.push_str(",\"pid\":")
+        ctrl_push_opt_i32(mut buf, m.pid)
+        buf.push_str(",\"rss_kb\":")
+        ctrl_push_opt_u64(mut buf, m.rss_kb)
+        buf.push_str(",\"total_calls\":")
+        buf.push_u64(m.total_calls)
+        buf.push_str(",\"error_calls\":")
+        buf.push_u64(m.error_calls)
+        buf.push_str(",\"p50_us\":")
+        buf.push_u64(m.p50_us())
+        buf.push_str(",\"p95_us\":")
+        buf.push_u64(m.p95_us())
+        buf.push_str(",\"bytes_in\":")
+        buf.push_u64(m.bytes_in)
+        buf.push_str(",\"bytes_out\":")
+        buf.push_u64(m.bytes_out)
+        buf.push_str(",\"restarts\":")
+        buf.push_u64(m.restarts)
+        buf.push_str(",\"last_error\":")
+        ctrl_push_opt_str(mut buf, m.last_error)
+        buf.push_byte('}')
+    }
+    buf.push_str("],\"debug_profile\":[")
+    for i in 0..dsnap.ops.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let op = dsnap.ops[i]
+        buf.push_str("{\"op\":")
+        std.json.push_str(mut buf, op.op)
+        buf.push_str(",\"category\":")
+        std.json.push_str(mut buf, op.category)
+        buf.push_str(",\"count\":")
+        buf.push_u64(op.count)
+        buf.push_str(",\"errors\":")
+        buf.push_u64(op.errors)
+        buf.push_str(",\"total_us\":")
+        buf.push_u64(op.total_us)
+        buf.push_str(",\"avg_us\":")
+        buf.push_u64(op.avg_us())
+        buf.push_str(",\"p50_us\":")
+        buf.push_u64(op.p50_us())
+        buf.push_str(",\"p95_us\":")
+        buf.push_u64(op.p95_us())
+        buf.push_str(",\"max_us\":")
+        buf.push_u64(op.max_us)
+        buf.push_str(",\"total_allocs\":")
+        buf.push_u64(op.total_allocs)
+        buf.push_str(",\"avg_allocs\":")
+        buf.push_u64(op.avg_allocs())
+        buf.push_str(",\"total_alloc_bytes\":")
+        buf.push_u64(op.total_alloc_bytes)
+        buf.push_str(",\"total_buf_copies\":")
+        buf.push_u64(op.total_buf_copies)
+        buf.push_byte('}')
+    }
+    buf.push_str("],\"debug_events\":[")
+    let max_ev = std.num.min(dsnap.events.len(), 200u64)
+    for i in 0..max_ev {
+        if i > 0u64 { buf.push_byte(',') }
+        let ev = dsnap.events[i]
+        buf.push_str("{\"seq\":")
+        buf.push_u64(ev.seq)
+        buf.push_str(",\"uptime_us\":")
+        buf.push_u64(ev.uptime_us)
+        buf.push_str(",\"category\":")
+        std.json.push_str(mut buf, ev.category)
+        buf.push_str(",\"op\":")
+        std.json.push_str(mut buf, ev.op)
+        buf.push_str(",\"target\":")
+        std.json.push_str(mut buf, ev.target)
+        buf.push_str(",\"status\":")
+        std.json.push_str(mut buf, ev.status)
+        buf.push_str(",\"dur_us\":")
+        buf.push_u64(ev.dur_us)
+        buf.push_str(",\"allocs\":")
+        buf.push_u64(ev.allocs)
+        buf.push_str(",\"alloc_bytes\":")
+        buf.push_u64(ev.alloc_bytes)
+        buf.push_str(",\"buf_copies\":")
+        buf.push_u64(ev.buf_copies)
+        buf.push_str(",\"detail\":")
+        std.json.push_str(mut buf, ev.detail)
+        buf.push_byte('}')
+    }
+    buf.push_str("]}")
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_list_clients(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs } {
+    let snap = eng.snapshot_for_http()
+    let ws_dir: Option<str> = match ctrl_param_str(params, "workspace_dir") {
+        .Some(w) if !w.trim().is_empty() => .Some(w.trim().clone())
+        _ => runtime.workspace_dir.clone()
+    }
+    let host = snap.client_host()
+    let port = if snap.bound_port > 0u16 { snap.bound_port } else { snap.config.gateway.port }
+    let ep = snap.client_path()
+    let discovered = discover_all_clients(runtime.home_dir, ws_dir, host, port, ep)
+    let all_backups: Vec<ClientBackupInfo> = if !runtime.backup_dir.is_empty() {
+        match try list_client_backups(runtime.backup_dir, .None) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    } else {
+        []
+    }
+    let existing_ids: Map<str, bool> = Map.new()
+    for s in snap.config.servers {
+        existing_ids.insert(s.id.clone(), true)
+    }
+    let assigned_map: Map<str, str> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        clone_str_map(st.client_profiles)
+    }
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"clients\":[")
+    for i in 0..discovered.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let d = discovered[i]
+        let slug = d.client.slug()
+        let status: ClientConnectionStatus = if !d.found {
+            .NotFound
+        } else if d.has_hemogoblin && !d.servers.is_empty() {
+            .Mixed
+        } else if d.has_hemogoblin {
+            .Connected
+        } else if !d.servers.is_empty() {
+            .Standalone
+        } else {
+            .Empty
+        }
+        let assigned_prof: Option<str> = match assigned_map.get_view(slug) {
+            .Some(p) if !p.is_empty() => .Some(p.to_owned())
+            _ => .None
+        }
+        let snippet = generate_snippet_for_client(
+            d.client,
+            host,
+            port,
+            ep,
+            d.client.default_stdio(),
+            runtime.executable_path,
+            snap.config_path,
+            assigned_prof,
+            .None,
+        )
+
+        buf.push_str("{\"slug\":")
+        std.json.push_str(mut buf, slug)
+        buf.push_str(",\"label\":")
+        std.json.push_str(mut buf, d.client.label())
+        buf.push_str(",\"config_format\":")
+        std.json.push_str(mut buf, match d.client.config_format() { .Jsonc => "jsonc", .Toml => "toml" })
+        buf.push_str(",\"supports_http\":")
+        buf.push_str(if d.client.supports_http() { "true" } else { "false" })
+        buf.push_str(",\"default_stdio\":")
+        buf.push_str(if d.client.default_stdio() { "true" } else { "false" })
+        buf.push_str(",\"found\":")
+        buf.push_str(if d.found { "true" } else { "false" })
+        buf.push_str(",\"status\":")
+        std.json.push_str(mut buf, ctrl_client_status_str(status))
+        buf.push_str(",\"primary_path\":")
+        std.json.push_str(mut buf, d.primary_path)
+        buf.push_str(",\"primary_scope\":")
+        std.json.push_str(mut buf, ctrl_scope_str(d.primary_scope))
+        buf.push_str(",\"assigned_profile\":")
+        ctrl_push_opt_str(mut buf, assigned_prof)
+
+        // Matching live sessions
+        buf.push_str(",\"live_sessions\":[")
+        let s_emitted: u64 = 0u64
+        for sess in snap.client_sessions {
+            if ctrl_session_matches_client(d.client, sess) {
+                if s_emitted > 0u64 { buf.push_byte(',') }
+                ctrl_push_session(mut buf, sess)
+                s_emitted += 1u64
+            }
+        }
+        buf.push_str("],\"files\":[")
+        for fi in 0..d.files.len() {
+            if fi > 0u64 { buf.push_byte(',') }
+            let f = d.files[fi]
+            let sids: Vec<str> = []
+            for fs in f.servers { sids.push(fs.id.clone()) }
+            buf.push_str("{\"path\":")
+            std.json.push_str(mut buf, f.path)
+            buf.push_str(",\"scope\":")
+            std.json.push_str(mut buf, ctrl_scope_str(f.scope))
+            buf.push_str(",\"has_hemogoblin\":")
+            buf.push_str(if f.has_hemogoblin { "true" } else { "false" })
+            buf.push_str(",\"hemogoblin_ids\":")
+            ctrl_push_str_array(mut buf, f.hemogoblin_ids.view_of())
+            buf.push_str(",\"server_count\":")
+            buf.push_u64(f.servers.len())
+            buf.push_str(",\"server_ids\":")
+            ctrl_push_str_array(mut buf, sids.view_of())
+            buf.push_str(",\"workspace_scoped_server_ids\":")
+            ctrl_push_str_array(mut buf, f.workspace_scoped_server_ids.view_of())
+            buf.push_str(",\"warnings\":")
+            ctrl_push_str_array(mut buf, f.warnings.view_of())
+            buf.push_byte('}')
+        }
+        buf.push_str("],\"importable_servers\":[")
+        let imp_cnt: u64 = 0u64
+        let seen_imp: Map<str, bool> = Map.new()
+        for f in d.files {
+            for srv in f.servers {
+                if seen_imp.contains(srv.id) { continue }
+                seen_imp.insert(srv.id.clone(), true)
+                if imp_cnt > 0u64 { buf.push_byte(',') }
+                let (tk, tgt) = match srv.transport {
+                    .Http { url, .. } => ("http", url.clone())
+                    .Stdio { command, args, .. } => (
+                        "stdio",
+                        if args.is_empty() { command.clone() } else { "$command ${std.text.join(args, " ")}" }
+                    )
+                }
+                let ws_bound = f.workspace_scoped_server_ids.contains(srv.id)
+                buf.push_str("{\"id\":")
+                std.json.push_str(mut buf, srv.id)
+                buf.push_str(",\"name\":")
+                std.json.push_str(mut buf, srv.name)
+                buf.push_str(",\"transport_kind\":")
+                std.json.push_str(mut buf, tk)
+                buf.push_str(",\"target\":")
+                std.json.push_str(mut buf, tgt)
+                buf.push_str(",\"already_imported\":")
+                buf.push_str(if existing_ids.contains(srv.id) { "true" } else { "false" })
+                buf.push_str(",\"workspace_bound\":")
+                buf.push_str(if ws_bound { "true" } else { "false" })
+                buf.push_str(",\"source_path\":")
+                std.json.push_str(mut buf, f.path)
+                buf.push_str(",\"scope\":")
+                std.json.push_str(mut buf, ctrl_scope_str(f.scope))
+                buf.push_byte('}')
+                imp_cnt += 1u64
+            }
+        }
+        buf.push_str("],\"warnings\":")
+        ctrl_push_str_array(mut buf, d.warnings.view_of())
+        buf.push_str(",\"manual_snippet\":")
+        std.json.push_str(mut buf, snippet)
+        buf.push_str(",\"backups\":[")
+        let b_cnt: u64 = 0u64
+        for bk in all_backups {
+            if bk.client != d.client { continue }
+            if b_cnt > 0u64 { buf.push_byte(',') }
+            buf.push_str("{\"backup_path\":")
+            std.json.push_str(mut buf, bk.backup_path)
+            buf.push_str(",\"file_name\":")
+            std.json.push_str(mut buf, bk.file_name)
+            buf.push_str(",\"timestamp\":")
+            std.json.push_str(mut buf, bk.timestamp)
+            buf.push_str(",\"target_path\":")
+            ctrl_push_opt_str(mut buf, bk.target_path)
+            buf.push_str(",\"size_bytes\":")
+            buf.push_u64(bk.size_bytes)
+            buf.push_byte('}')
+            b_cnt += 1u64
+        }
+        buf.push_str("]}")
+    }
+    buf.push_str("]}")
+    ctrl_ok_raw(buf.to_str() ?? "{\"clients\":[]}")
+}
+
+priv fn ctrl_build_sync_options(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    default_mode: SyncMode,
+    runtime: ControlRuntime,
+) -> Result<ClientSyncOptions, str> {
+    let slug = (ctrl_param_str(params, "client_slug") ?? "").trim().clone()
+    let .Some(client) = ClientKind.from_slug(slug) else {
+        return .Err("Unknown client_slug '$slug'.")
+    }
+    let mode: SyncMode = match ctrl_param_str(params, "mode") {
+        .Some(m) => match std.text.ascii_lower_str(m.trim()) {
+            "connect_and_migrate" => .ConnectAndMigrate
+            "connect_only" => .ConnectOnly
+            "disconnect" => .Disconnect
+            other => return .Err("Invalid sync mode '$other'.")
+        }
+        .None => default_mode
+    }
+    let ws_policy: WorkspaceMigrationPolicy = match ctrl_param_str(params, "workspace_policy") {
+        .Some(wp) => match std.text.ascii_lower_str(wp.trim()) {
+            "pin_absolute_paths" => .PinAbsolutePaths
+            "skip_repo_local" | "" => .SkipRepoLocal
+            other => return .Err("Invalid workspace_policy '$other'.")
+        }
+        .None => .SkipRepoLocal
+    }
+    let profile: Option<str> = match ctrl_param_str(params, "profile") {
+        .Some(p) if !p.trim().is_empty() && p.trim() != "default" => .Some(p.trim().clone())
+        _ => .None
+    }
+    let file_path: Option<str> = match ctrl_param_str(params, "file_path") {
+        .Some(p) if !p.trim().is_empty() => .Some(p.trim().clone())
+        _ => .None
+    }
+    let ws_dir: Option<str> = match ctrl_param_str(params, "workspace_dir") {
+        .Some(w) if !w.trim().is_empty() => .Some(w.trim().clone())
+        _ => runtime.workspace_dir.clone()
+    }
+    let use_stdio = ctrl_param_bool(params, "use_stdio") ?? client.default_stdio()
+    let migrate_ids = ctrl_param_str_vec(params, "migrate_server_ids")
+    let snap = eng.snapshot_for_http()
+    let port = if snap.bound_port > 0u16 { snap.bound_port } else { snap.config.gateway.port }
+    .Ok(ClientSyncOptions {
+        client
+        target_path: file_path
+        scope: .Global
+        mode
+        workspace_policy: ws_policy
+        gateway_host: snap.client_host()
+        gateway_port: port
+        gateway_endpoint: snap.client_path()
+        profile
+        use_stdio
+        launcher_path: runtime.executable_path.clone()
+        config_path: snap.config_path.clone()
+        migrate_server_ids: migrate_ids
+        workspace_dir: ws_dir
+    })
+}
+
+priv fn rpc_preview_client_sync(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs } {
+    let opts = match ctrl_build_sync_options(eng, params, .ConnectAndMigrate, runtime) {
+        .Ok(o) => o
+        .Err(msg) => return ctrl_err("invalid_params", msg)
+    }
+    let plan = match try preview_client_sync(opts, runtime.home_dir) {
+        .Ok(p) => p
+        .Err(e) => return ctrl_err("io_error", e.message)
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"client_slug\":")
+    std.json.push_str(mut buf, plan.client.slug())
+    buf.push_str(",\"target_path\":")
+    std.json.push_str(mut buf, plan.target_path)
+    buf.push_str(",\"scope\":")
+    std.json.push_str(mut buf, ctrl_scope_str(plan.scope))
+    buf.push_str(",\"status\":")
+    std.json.push_str(mut buf, ctrl_client_status_str(plan.status))
+    buf.push_str(",\"file_existed\":")
+    buf.push_str(if plan.file_existed { "true" } else { "false" })
+    buf.push_str(",\"changed\":")
+    buf.push_str(if plan.changed { "true" } else { "false" })
+    buf.push_str(",\"diff\":")
+    std.json.push_str(mut buf, plan.diff)
+    buf.push_str(",\"migrated_server_ids\":")
+    ctrl_push_str_array(mut buf, plan.migrated_server_ids.view_of())
+    buf.push_str(",\"skipped_server_ids\":")
+    ctrl_push_str_array(mut buf, plan.skipped_server_ids.view_of())
+    buf.push_str(",\"warnings\":")
+    ctrl_push_str_array(mut buf, plan.warnings.view_of())
+    buf.push_str(",\"suggested_profile\":")
+    ctrl_push_opt_str(mut buf, plan.suggested_profile)
+    buf.push_str(",\"contains_secret\":")
+    buf.push_str(if plan.contains_secret { "true" } else { "false" })
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_connect_client(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let opts = match ctrl_build_sync_options(eng, params, .ConnectAndMigrate, runtime) {
+        .Ok(o) => o
+        .Err(msg) => return ctrl_err("invalid_params", msg)
+    }
+    let stage_migrated = ctrl_param_bool(params, "stage_migrated_servers") ?? true
+    let assigned_prof = opts.profile.clone()
+    let plan = match try preview_client_sync(opts, runtime.home_dir) {
+        .Ok(p) => p
+        .Err(e) => return ctrl_err("io_error", e.message)
+    }
+    let applied = match try apply_client_sync(plan, runtime.backup_dir) {
+        .Ok(a) => a
+        .Err(e) => return ctrl_err("io_error", e.message)
+    }
+    let staged_added: Vec<str> = []
+    let staged_skipped: Vec<str> = []
+    if stage_migrated && !applied.migrated_servers.is_empty() {
+        let prev_cfg = std.sync.Shared.with_mutex(eng.state) { mut st => st.config.clone_val() }
+        let candidate = prev_cfg.clone_val()
+        let summary = stage_client_servers(mut candidate, applied.migrated_servers.view_of(), .None)
+        staged_added = summary.added
+        staged_skipped = summary.skipped
+        if !staged_added.is_empty() {
+            match try eng.apply_config_persisted_with_env(move candidate, runtime.parent_env) {
+                .Ok(()) => {
+                    eng.push_undo_snapshot("Migrate ${staged_added.len()} server(s) from ${applied.client.label()}", prev_cfg)
+                }
+                .Err(e) => return ctrl_err("io_error", "Client file updated, but staging servers failed: ${e.message}")
+            }
+        }
+    }
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        match assigned_prof {
+            .Some(p) => st.client_profiles.insert(applied.client.slug(), p)
+            .None => { let _ = st.client_profiles.remove(applied.client.slug()) }
+        }
+        st.revision += 1
+        st.event_revision += 1
+    }
+    eng.notify_change()
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"client_slug\":")
+    std.json.push_str(mut buf, applied.client.slug())
+    buf.push_str(",\"target_path\":")
+    std.json.push_str(mut buf, applied.target_path)
+    buf.push_str(",\"scope\":")
+    std.json.push_str(mut buf, ctrl_scope_str(applied.scope))
+    buf.push_str(",\"changed\":")
+    buf.push_str(if applied.changed { "true" } else { "false" })
+    buf.push_str(",\"backup_path\":")
+    ctrl_push_opt_str(mut buf, applied.backup_path)
+    buf.push_str(",\"created_new_file\":")
+    buf.push_str(if applied.created_new_file { "true" } else { "false" })
+    buf.push_str(",\"migrated_server_ids\":")
+    ctrl_push_str_array(mut buf, applied.migrated_server_ids.view_of())
+    buf.push_str(",\"skipped_server_ids\":")
+    ctrl_push_str_array(mut buf, applied.skipped_server_ids.view_of())
+    buf.push_str(",\"warnings\":")
+    ctrl_push_str_array(mut buf, applied.warnings.view_of())
+    buf.push_str(",\"staged_added\":")
+    ctrl_push_str_array(mut buf, staged_added.view_of())
+    buf.push_str(",\"staged_skipped\":")
+    ctrl_push_str_array(mut buf, staged_skipped.view_of())
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_disconnect_client(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, std.sys.Clock, ProcessMetricsSys } {
+    let opts = match ctrl_build_sync_options(eng, params, .Disconnect, runtime) {
+        .Ok(o) => o
+        .Err(msg) => return ctrl_err("invalid_params", msg)
+    }
+    opts.mode = .Disconnect
+    let plan = match try preview_client_sync(opts, runtime.home_dir) {
+        .Ok(p) => p
+        .Err(e) => return ctrl_err("io_error", e.message)
+    }
+    let applied = match try apply_client_sync(plan, runtime.backup_dir) {
+        .Ok(a) => a
+        .Err(e) => return ctrl_err("io_error", e.message)
+    }
+    eng.notify_change()
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"client_slug\":")
+    std.json.push_str(mut buf, applied.client.slug())
+    buf.push_str(",\"target_path\":")
+    std.json.push_str(mut buf, applied.target_path)
+    buf.push_str(",\"changed\":")
+    buf.push_str(if applied.changed { "true" } else { "false" })
+    buf.push_str(",\"backup_path\":")
+    ctrl_push_opt_str(mut buf, applied.backup_path)
+    buf.push_str(",\"warnings\":")
+    ctrl_push_str_array(mut buf, applied.warnings.view_of())
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_restore_client_backup(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, ProcessMetricsSys } {
+    let backup_path = (ctrl_param_str(params, "backup_path") ?? "").trim().clone()
+    if backup_path.is_empty() {
+        return ctrl_err("invalid_params", "backup_path is required")
+    }
+    if runtime.backup_dir.trim().is_empty() {
+        return ctrl_err("invalid_params", "backup directory is not configured")
+    }
+    let target_override = ctrl_param_str(params, "target_path")
+    let res = match try restore_client_sync(
+        backup_path,
+        target_override,
+        .Some(runtime.backup_dir.clone()),
+        .Some(runtime.home_dir.clone()),
+        runtime.workspace_dir,
+    ) {
+        .Ok(r) => r
+        .Err(e) => {
+            let code = if e.message.starts_with("refused ") || e.message.starts_with("invalid ") {
+                "invalid_params"
+            } else {
+                "io_error"
+            }
+            return ctrl_err(code, e.message)
+        }
+    }
+    eng.notify_change()
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"client_slug\":")
+    std.json.push_str(mut buf, res.client.slug())
+    buf.push_str(",\"backup_path\":")
+    std.json.push_str(mut buf, res.backup_path)
+    buf.push_str(",\"target_path\":")
+    std.json.push_str(mut buf, res.target_path)
+    buf.push_str(",\"restored_bytes\":")
+    buf.push_u64(res.restored_bytes)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_import_client_servers(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let slug = (ctrl_param_str(params, "client_slug") ?? "").trim().clone()
+    let .Some(client) = ClientKind.from_slug(slug) else {
+        return ctrl_err("invalid_params", "Unknown client_slug '$slug'.")
+    }
+    let ws_dir: Option<str> = match ctrl_param_str(params, "workspace_dir") {
+        .Some(w) if !w.trim().is_empty() => .Some(w.trim().clone())
+        _ => runtime.workspace_dir.clone()
+    }
+    let want_ids = ctrl_param_str_vec(params, "server_ids")
+    let enable = ctrl_param_bool(params, "enable") ?? false
+    let snap = eng.snapshot_for_http()
+    let port = if snap.bound_port > 0u16 { snap.bound_port } else { snap.config.gateway.port }
+    let disc = probe_client(client, runtime.home_dir, ws_dir, snap.client_host(), port, snap.client_path())
+
+    let prev_cfg = snap.config.clone_val()
+    let candidate = prev_cfg.clone_val()
+    let incoming: Vec<ServerConfig> = []
+    for srv in disc.servers {
+        if want_ids is .Some(w) && !w.contains(srv.id) { continue }
+        let next = srv.clone_val()
+        next.enabled = enable
+        incoming.push(move next)
+    }
+    let summary = merge_imported_servers(mut candidate, incoming, false)
+    let undo_label: Option<str> = .None
+    if !summary.added.is_empty() {
+        match try eng.apply_config_persisted_with_env(move candidate, runtime.parent_env) {
+            .Ok(()) => {
+                let lbl = "Import ${summary.added.len()} server(s) from ${client.label()}"
+                eng.push_undo_snapshot(lbl.clone(), prev_cfg)
+                undo_label = .Some(lbl)
+            }
+            .Err(e) => return ctrl_err("validation_error", e.message, ctrl_config_field_name(e.field))
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"added\":")
+    ctrl_push_str_array(mut buf, summary.added.view_of())
+    buf.push_str(",\"skipped\":")
+    ctrl_push_str_array(mut buf, summary.skipped.view_of())
+    buf.push_str(",\"warnings\":")
+    ctrl_push_str_array(mut buf, disc.warnings.view_of())
+    buf.push_str(",\"undo_label\":")
+    ctrl_push_opt_str(mut buf, undo_label)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv struct ConnectionGroupAcc {
+    pub group_key: str
+    pub display_name: str
+    pub icon_slug: str
+    pub endpoint_key: Option<str> = .None
+    pub transport_kind: str
+    pub server_indices: Vec<u64> = []
+}
+
+priv fn ctrl_push_secret_kv_array(mut buf: std.bytes.Bytes, m: Map<str, str>, is_env: bool) {
+    let keys = sorted_map_keys(m)
+    buf.push_byte('[')
+    for i in 0..keys.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let k = keys[i]
+        let raw_v = match m.get_view(k) { .Some(v) => v.to_owned(), .None => "" }
+        let is_sec = if is_env { ctrl_is_secret_env_name(k) } else { is_secret_header_name(k) }
+        let masked = is_sec && !raw_v.is_empty() && !ctrl_is_env_ref_value(raw_v)
+        let shown = if masked { MASKED_SECRET_SENTINEL.clone() } else { raw_v }
+        buf.push_str("{\"key\":")
+        std.json.push_str(mut buf, k)
+        buf.push_str(",\"value\":")
+        std.json.push_str(mut buf, shown)
+        buf.push_str(",\"is_secret\":")
+        buf.push_str(if is_sec { "true" } else { "false" })
+        buf.push_str(",\"masked\":")
+        buf.push_str(if masked { "true" } else { "false" })
+        buf.push_byte('}')
+    }
+    buf.push_byte(']')
+}
+
+priv fn rpc_list_connections(eng: GatewayEngine) -> str {
+    let snap = eng.snapshot_for_http()
+    let stats_by_id: Map<str, ServerContextStats> = Map.new()
+    for ps in snap.routes.context.per_server {
+        stats_by_id.insert(ps.server_id.clone(), ps.clone())
+    }
+
+    // Group HTTP multi-account servers sharing an endpoint URL under one integration group.
+    let groups: Vec<ConnectionGroupAcc> = []
+    let group_idx_by_key: Map<str, u64> = Map.new()
+    for idx in 0..snap.config.servers.len() {
+        let s = snap.config.servers[idx]
+        let (gkey, ep_key, tk): (str, Option<str>, str) = match s.transport {
+            .Http { url, .. } => {
+                let norm = normalize_endpoint_key(url)
+                ("http:$norm", .Some(norm), "http")
+            }
+            .Stdio { .. } => ("stdio:${s.id}", .None, "stdio")
+        }
+        match group_idx_by_key.get_view(gkey) {
+            .Some(gi) => {
+                groups[gi].server_indices.push(idx)
+            }
+            .None => {
+                let gi = groups.len()
+                group_idx_by_key.insert(gkey.clone(), gi)
+                groups.push(ConnectionGroupAcc {
+                    group_key: gkey
+                    display_name: s.name.clone()
+                    icon_slug: catalog_icon_for_server(s)
+                    endpoint_key: ep_key
+                    transport_kind: tk
+                    server_indices: [idx]
+                })
+            }
+        }
+    }
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"groups\":[")
+    for gi in 0..groups.len() {
+        if gi > 0u64 { buf.push_byte(',') }
+        let grp = groups[gi]
+        let connected_cnt: u64 = 0u64
+        let attention_cnt: u64 = 0u64
+        let total_tools: u64 = 0u64
+        let active_tools: u64 = 0u64
+        let active_tokens: u64 = 0u64
+
+        for si in grp.server_indices {
+            let s = snap.config.servers[si]
+            match snap.statuses.get_view(s.id) {
+                .Some(.Connected) => connected_cnt += 1u64
+                .Some(.NeedsAuth { .. }) | .Some(.Error { .. }) if s.enabled => attention_cnt += 1u64
+                _ => ()
+            }
+            if stats_by_id.get_view(s.id) is .Some(cs) {
+                total_tools += cs.total_tool_count
+                active_tools += cs.active_tool_count
+                active_tokens += cs.active_tokens
+            }
+        }
+
+        buf.push_str("{\"group_key\":")
+        std.json.push_str(mut buf, grp.group_key)
+        buf.push_str(",\"display_name\":")
+        std.json.push_str(mut buf, grp.display_name)
+        buf.push_str(",\"icon_slug\":")
+        std.json.push_str(mut buf, grp.icon_slug)
+        buf.push_str(",\"endpoint_key\":")
+        ctrl_push_opt_str(mut buf, grp.endpoint_key)
+        buf.push_str(",\"transport_kind\":")
+        std.json.push_str(mut buf, grp.transport_kind)
+        buf.push_str(",\"connected_count\":")
+        buf.push_u64(connected_cnt)
+        buf.push_str(",\"attention_count\":")
+        buf.push_u64(attention_cnt)
+        buf.push_str(",\"total_tools\":")
+        buf.push_u64(total_tools)
+        buf.push_str(",\"active_tools\":")
+        buf.push_u64(active_tools)
+        buf.push_str(",\"active_tokens\":")
+        buf.push_u64(active_tokens)
+        buf.push_str(",\"accounts\":[")
+
+        for ai in 0..grp.server_indices.len() {
+            if ai > 0u64 { buf.push_byte(',') }
+            let s = snap.config.servers[grp.server_indices[ai]]
+            let st_val: ServerStatus = match snap.statuses.get_view(s.id) {
+                .Some(v) => v.to_owned()
+                .None => .Stopped
+            }
+            let (st_msg, missing_cmd): (Option<str>, bool) = match st_val {
+                .NeedsAuth { message } => (.Some(message.clone()), false)
+                .Error { message, missing_command } => (.Some(message.clone()), missing_command)
+                _ => (.None, false)
+            }
+            let auth_val: ServerAuthInfo = match snap.auth.get_view(s.id) {
+                .Some(a) => a.to_owned()
+                .None => ServerAuthInfo {}
+            }
+            let auth_url: Option<str> = match auth_val.status {
+                .Authorizing { auth_url: u } if !u.is_empty() => .Some(u.clone())
+                _ => .None
+            }
+            let (diag_cause_s, diag_label, diag_msg, sug_fix): (str, Option<str>, Option<str>, Option<str>) =
+                match snap.diagnostics.get_view(s.id) {
+                    .Some(d) => (
+                        ctrl_diag_cause_str(d.cause),
+                        .Some(d.cause.label()),
+                        if d.message.is_empty() { .None } else { .Some(d.message.clone()) },
+                        if d.suggested_fix.is_empty() { .None } else { .Some(d.suggested_fix.clone()) },
+                    )
+                    .None => match st_val {
+                        .NeedsAuth { message } => (
+                            "auth_expired",
+                            .Some(DiagnosticCause.AuthExpired.label()),
+                            .Some(message.clone()),
+                            .Some(DiagnosticCause.AuthExpired.suggested_fix()),
+                        )
+                        .Error { message, missing_command } => {
+                            let c = classify_diagnostic_cause(message, missing_command)
+                            (ctrl_diag_cause_str(c), .Some(c.label()), .Some(message.clone()), .Some(c.suggested_fix()))
+                        }
+                        _ => ("none", .None, .None, .None)
+                    }
+                }
+            let cstats = match stats_by_id.get_view(s.id) {
+                .Some(cs) => cs.to_owned()
+                .None => ServerContextStats { server_id: s.id.clone() }
+            }
+            let m = match snap.metrics.get_view(s.id) {
+                .Some(mv) => mv.clone_val()
+                .None => ServerMetrics.new()
+            }
+            let stderr_opt: Option<str> = match snap.stderr_tails.get_view(s.id) {
+                .Some(t) if !t.trim().is_empty() => .Some(t.to_owned())
+                _ => .None
+            }
+            let pv_opt: Option<str> = match snap.protocol_versions.get_view(s.id) {
+                .Some(pv) if !pv.is_empty() => .Some(pv.to_owned())
+                _ => .None
+            }
+            let acct_lbl: Option<str> = match s.account {
+                .Some(a) if !a.trim().is_empty() => .Some(a.clone())
+                _ => auth_val.account_label.clone()
+            }
+
+            buf.push_str("{\"id\":")
+            std.json.push_str(mut buf, s.id)
+            buf.push_str(",\"name\":")
+            std.json.push_str(mut buf, s.name)
+            buf.push_str(",\"account_label\":")
+            ctrl_push_opt_str(mut buf, acct_lbl)
+            buf.push_str(",\"prefix\":")
+            std.json.push_str(mut buf, s.effective_prefix())
+            buf.push_str(",\"custom_prefix\":")
+            ctrl_push_opt_str(mut buf, s.prefix)
+            buf.push_str(",\"enabled\":")
+            buf.push_str(if s.enabled { "true" } else { "false" })
+            buf.push_str(",\"auto_restart\":")
+            buf.push_str(if s.auto_restart { "true" } else { "false" })
+            buf.push_str(",\"lazy_start\":")
+            buf.push_str(if s.lazy_start { "true" } else { "false" })
+            buf.push_str(",\"transport_kind\":")
+            match s.transport {
+                .Http { url, headers, bearer_env, oauth_client_id, oauth_client_secret_env, oauth_scopes } => {
+                    buf.push_str("\"http\",\"transport\":{\"kind\":\"http\",\"url\":")
+                    std.json.push_str(mut buf, url)
+                    buf.push_str(",\"headers\":")
+                    ctrl_push_secret_kv_array(mut buf, headers, false)
+                    buf.push_str(",\"bearer_env\":")
+                    ctrl_push_opt_str(mut buf, bearer_env)
+                    buf.push_str(",\"oauth_client_id\":")
+                    ctrl_push_opt_str(mut buf, oauth_client_id)
+                    buf.push_str(",\"oauth_client_secret_env\":")
+                    ctrl_push_opt_str(mut buf, oauth_client_secret_env)
+                    buf.push_str(",\"oauth_scopes\":")
+                    ctrl_push_str_array(mut buf, oauth_scopes.view_of())
+                    buf.push_str(",\"oauth_client_metadata_url\":")
+                    ctrl_push_opt_str(mut buf, s.oauth_client_metadata_url)
+                    buf.push_str(",\"oauth_redirect_port\":")
+                    ctrl_push_opt_u16(mut buf, s.oauth_redirect_port)
+                    buf.push_byte('}')
+                }
+                .Stdio { command, args, cwd, env } => {
+                    buf.push_str("\"stdio\",\"transport\":{\"kind\":\"stdio\",\"command\":")
+                    std.json.push_str(mut buf, command)
+                    buf.push_str(",\"args\":")
+                    ctrl_push_str_array(mut buf, args.view_of())
+                    buf.push_str(",\"cwd\":")
+                    ctrl_push_opt_str(mut buf, cwd)
+                    buf.push_str(",\"env\":")
+                    ctrl_push_secret_kv_array(mut buf, env, true)
+                    buf.push_byte('}')
+                }
+            }
+            let status_lbl = match st_val {
+                .Stopped if !s.enabled => "Paused"
+                _ => st_val.label()
+            }
+            buf.push_str(",\"status\":")
+            std.json.push_str(mut buf, ctrl_status_kind_str(st_val))
+            buf.push_str(",\"status_label\":")
+            std.json.push_str(mut buf, status_lbl)
+            buf.push_str(",\"status_message\":")
+            ctrl_push_opt_str(mut buf, st_msg)
+            buf.push_str(",\"missing_command\":")
+            buf.push_str(if missing_cmd { "true" } else { "false" })
+            buf.push_str(",\"auth_kind\":")
+            std.json.push_str(mut buf, ctrl_auth_kind_str(auth_val.kind))
+            buf.push_str(",\"auth_status\":")
+            std.json.push_str(mut buf, ctrl_auth_status_str(auth_val.status))
+            buf.push_str(",\"auth_status_label\":")
+            std.json.push_str(mut buf, auth_val.status.label())
+            buf.push_str(",\"auth_url\":")
+            ctrl_push_opt_str(mut buf, auth_url)
+            buf.push_str(",\"auth_scope\":")
+            ctrl_push_opt_str(mut buf, auth_val.scope)
+            buf.push_str(",\"auth_issuer\":")
+            ctrl_push_opt_str(mut buf, auth_val.issuer)
+            buf.push_str(",\"auth_expires_at_secs\":")
+            ctrl_push_opt_i64(mut buf, auth_val.expires_at_secs)
+            buf.push_str(",\"auth_has_refresh_token\":")
+            buf.push_str(if auth_val.has_refresh_token { "true" } else { "false" })
+            buf.push_str(",\"auth_permission_denied\":")
+            buf.push_str(if auth_val.permission_denied { "true" } else { "false" })
+            buf.push_str(",\"auth_last_error\":")
+            ctrl_push_opt_str(mut buf, auth_val.last_error)
+            buf.push_str(",\"diagnostic_cause\":")
+            std.json.push_str(mut buf, diag_cause_s)
+            buf.push_str(",\"diagnostic_label\":")
+            ctrl_push_opt_str(mut buf, diag_label)
+            buf.push_str(",\"diagnostic_message\":")
+            ctrl_push_opt_str(mut buf, diag_msg)
+            buf.push_str(",\"suggested_fix\":")
+            ctrl_push_opt_str(mut buf, sug_fix)
+            buf.push_str(",\"tool_count\":")
+            buf.push_u64(cstats.total_tool_count)
+            buf.push_str(",\"active_tool_count\":")
+            buf.push_u64(cstats.active_tool_count)
+            buf.push_str(",\"active_tokens\":")
+            buf.push_u64(cstats.active_tokens)
+            buf.push_str(",\"suppressed_tokens\":")
+            buf.push_u64(cstats.suppressed_tokens)
+            buf.push_str(",\"stderr_tail\":")
+            ctrl_push_opt_str(mut buf, stderr_opt)
+            buf.push_str(",\"protocol_version\":")
+            ctrl_push_opt_str(mut buf, pv_opt)
+            buf.push_str(",\"pid\":")
+            ctrl_push_opt_i32(mut buf, m.pid)
+            buf.push_str(",\"rss_kb\":")
+            ctrl_push_opt_u64(mut buf, m.rss_kb)
+            buf.push_str(",\"total_calls\":")
+            buf.push_u64(m.total_calls)
+            buf.push_str(",\"error_calls\":")
+            buf.push_u64(m.error_calls)
+            buf.push_str(",\"p50_us\":")
+            buf.push_u64(m.p50_us())
+            buf.push_str(",\"p95_us\":")
+            buf.push_u64(m.p95_us())
+            buf.push_str(",\"restarts\":")
+            buf.push_u64(m.restarts)
+            buf.push_str(",\"filters\":{\"allow_tools\":")
+            ctrl_push_str_array(mut buf, s.filters.allow_tools.view_of())
+            buf.push_str(",\"deny_tools\":")
+            ctrl_push_str_array(mut buf, s.filters.deny_tools.view_of())
+            buf.push_str(",\"disabled_tools\":")
+            ctrl_push_str_array(mut buf, s.filters.disabled_tools.view_of())
+            buf.push_str(",\"allow_resources\":")
+            ctrl_push_str_array(mut buf, s.filters.allow_resources.view_of())
+            buf.push_str(",\"deny_resources\":")
+            ctrl_push_str_array(mut buf, s.filters.deny_resources.view_of())
+            buf.push_str(",\"allow_prompts\":")
+            ctrl_push_str_array(mut buf, s.filters.allow_prompts.view_of())
+            buf.push_str(",\"deny_prompts\":")
+            ctrl_push_str_array(mut buf, s.filters.deny_prompts.view_of())
+            buf.push_str("}}")
+        }
+        buf.push_str("]}")
+    }
+    buf.push_str("]}")
+    ctrl_ok_raw(buf.to_str() ?? "{\"groups\":[]}")
+}
+
+priv fn rpc_probe_url(
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { http.Client } {
+    let url = (ctrl_param_str(params, "url") ?? "").trim().clone()
+    if url.is_empty() || (!url.starts_with("https://") && !url.starts_with("http://")) {
+        return ctrl_err("validation_error", "Enter a valid http:// or https:// MCP endpoint URL.", .Some("url"))
+    }
+    let cat_match = catalog_match_url(url)
+    let (derived_name, derived_id) = ctrl_derive_name_from_url(url)
+    let cat_slug: Option<str> = match cat_match { .Some(c) => .Some(c.slug.clone()), .None => .None }
+    let auth_hint = match cat_match { .Some(c) => c.auth_hint.clone(), .None => "none" }
+    let requires_oauth = auth_hint == "oauth"
+    let reachable = false
+    let http_status: Option<u64> = .None
+    let www_auth: Option<str> = .None
+    let msg: Option<str> = .None
+
+    if runtime.allow_network_probe {
+        let opts = http.RequestOptions {
+            headers: [("Accept", "application/json, text/event-stream")]
+        }
+        let body = http.ClientBody.Bytes { data: std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"hemogoblin-probe\",\"version\":\"$VERSION\"}}}") }
+        match try http.Client.post(url, move body, opts) {
+            .Ok(resp) => {
+                reachable = true
+                http_status = .Some(resp.status.to_u64())
+                www_auth = resp.headers.get("www-authenticate")
+                if resp.status == 401u16 {
+                    let is_bearer = match www_auth {
+                        .Some(w) => std.text.ascii_lower_str(w).contains("bearer") || std.text.ascii_lower_str(w).contains("resource_metadata")
+                        .None => true
+                    }
+                    if is_bearer {
+                        requires_oauth = true
+                        auth_hint = "oauth"
+                        msg = .Some("OAuth 2.1 sign-in detected (HTTP 401).")
+                    } else {
+                        auth_hint = "api_key"
+                        msg = .Some("Authentication required (HTTP 401).")
+                    }
+                } else if resp.status >= 200u16 && resp.status < 300u16 {
+                    msg = .Some("Endpoint reachable (HTTP ${resp.status}).")
+                } else {
+                    msg = .Some("Endpoint responded with HTTP ${resp.status}.")
+                }
+            }
+            .Err(ce) => {
+                reachable = false
+                msg = .Some(redact_and_bound("Could not reach endpoint: $ce", 256u64))
+            }
+        }
+    } else {
+        msg = .Some("Derived settings from URL.")
+    }
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"url\":")
+    std.json.push_str(mut buf, url)
+    buf.push_str(",\"reachable\":")
+    buf.push_str(if reachable { "true" } else { "false" })
+    buf.push_str(",\"http_status\":")
+    ctrl_push_opt_u64(mut buf, http_status)
+    buf.push_str(",\"requires_oauth\":")
+    buf.push_str(if requires_oauth { "true" } else { "false" })
+    buf.push_str(",\"auth_hint\":")
+    std.json.push_str(mut buf, auth_hint)
+    buf.push_str(",\"www_authenticate\":")
+    ctrl_push_opt_str(mut buf, www_auth)
+    buf.push_str(",\"derived_name\":")
+    std.json.push_str(mut buf, derived_name)
+    buf.push_str(",\"derived_id\":")
+    std.json.push_str(mut buf, derived_id)
+    buf.push_str(",\"derived_prefix\":")
+    std.json.push_str(mut buf, derived_id)
+    buf.push_str(",\"catalog_slug\":")
+    ctrl_push_opt_str(mut buf, cat_slug)
+    buf.push_str(",\"message\":")
+    ctrl_push_opt_str(mut buf, msg)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_test_server_connection(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, ProcessMetricsSys, DaemonIpcSys } {
+    let .Some(tnode) = params.get("transport") else {
+        return ctrl_err("invalid_params", "transport is required")
+    }
+    let transport = match ctrl_parse_transport_input(tnode, .None) {
+        .Ok(t) => t
+        .Err(msg) => return ctrl_err("validation_error", msg)
+    }
+    let parent_env = runtime.parent_env
+    let (startup_ms, call_ms, max_bytes) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        (st.config.gateway.startup_timeout_ms, st.config.gateway.call_timeout_ms, st.config.gateway.max_message_bytes)
+    }
+    let start_ns = std.sys.Clock.now()
+
+    let ok = false
+    let status = "error"
+    let tool_count: u64 = 0u64
+    let resource_count: u64 = 0u64
+    let prompt_count: u64 = 0u64
+    let protocol_version: Option<str> = .None
+    let diag_cause = "none"
+    let message = ""
+    let suggested_fix: Option<str> = .None
+    let www_auth: Option<str> = .None
+
+    match transport {
+        .Http { url, headers, bearer_env, .. } => {
+            match attempt_http_connect(url, headers, bearer_env, startup_ms, call_ms, max_bytes, parent_env, .None) {
+                .Ok((hc, disc)) => {
+                    ok = true
+                    status = "connected"
+                    tool_count = disc.inventory.tools.len()
+                    resource_count = disc.inventory.resources.len()
+                    prompt_count = disc.inventory.prompts.len()
+                    protocol_version = disc.protocol_version
+                    message = "Connected cleanly ($tool_count tools discovered)."
+                    hc.close()
+                }
+                .Err(df) => {
+                    www_auth = df.challenge.clone()
+                    if df.code == .Some(401u16) {
+                        status = "needs_auth"
+                        diag_cause = "auth_expired"
+                        message = "Server requires sign-in (HTTP 401)."
+                        suggested_fix = .Some(DiagnosticCause.AuthExpired.suggested_fix())
+                    } else {
+                        let c = classify_diagnostic_cause(df.message, false, false, df.code, df.challenge)
+                        diag_cause = ctrl_diag_cause_str(c)
+                        message = redact_and_bound(df.message, 512u64)
+                        suggested_fix = .Some(c.suggested_fix())
+                    }
+                }
+            }
+        }
+        .Stdio { command, args, cwd, env } => {
+            let login_path: Option<str> = if should_probe_login_shell_path(command, cwd, env, parent_env) {
+                eng.cached_login_shell_path()
+            } else {
+                .None
+            }
+            match try open_stdio_upstream_with_env(command, args.view_of(), cwd, env, startup_ms, call_ms, max_bytes, parent_env, login_path) {
+                .Ok((child, client, disc)) => {
+                    ok = true
+                    status = "connected"
+                    tool_count = disc.inventory.tools.len()
+                    resource_count = disc.inventory.resources.len()
+                    prompt_count = disc.inventory.prompts.len()
+                    protocol_version = disc.protocol_version
+                    message = "Connected cleanly ($tool_count tools discovered)."
+                    let _ = child.close(mut client)
+                }
+                .Err(ue) => {
+                    let c = classify_diagnostic_cause(ue.message, ue.missing_command, ue.is_timeout)
+                    diag_cause = ctrl_diag_cause_str(c)
+                    message = redact_and_bound(ue.message, 512u64)
+                    suggested_fix = .Some(c.suggested_fix())
+                }
+            }
+        }
+    }
+
+    let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"ok\":")
+    buf.push_str(if ok { "true" } else { "false" })
+    buf.push_str(",\"status\":")
+    std.json.push_str(mut buf, status)
+    buf.push_str(",\"tool_count\":")
+    buf.push_u64(tool_count)
+    buf.push_str(",\"resource_count\":")
+    buf.push_u64(resource_count)
+    buf.push_str(",\"prompt_count\":")
+    buf.push_u64(prompt_count)
+    buf.push_str(",\"latency_us\":")
+    buf.push_u64(lat_us)
+    buf.push_str(",\"protocol_version\":")
+    ctrl_push_opt_str(mut buf, protocol_version)
+    buf.push_str(",\"diagnostic_cause\":")
+    std.json.push_str(mut buf, diag_cause)
+    buf.push_str(",\"message\":")
+    std.json.push_str(mut buf, message)
+    buf.push_str(",\"suggested_fix\":")
+    ctrl_push_opt_str(mut buf, suggested_fix)
+    buf.push_str(",\"www_authenticate\":")
+    ctrl_push_opt_str(mut buf, www_auth)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_add_server(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let .Some(tnode) = params.get("transport") else {
+        return ctrl_err("invalid_params", "transport is required")
+    }
+    let transport = match ctrl_parse_transport_input(tnode, .None) {
+        .Ok(t) => t
+        .Err(msg) => return ctrl_err("validation_error", msg)
+    }
+    let prev_cfg = std.sync.Shared.with_mutex(eng.state) { mut st => st.config.clone_val() }
+    let raw_name = (ctrl_param_str(params, "name") ?? "").trim().clone()
+    let name = if raw_name.is_empty() {
+        match transport {
+            .Http { url, .. } => {
+                let (dn, _) = ctrl_derive_name_from_url(url)
+                dn
+            }
+            .Stdio { command, .. } => ctrl_capitalize_first(ctrl_derive_id_slug(command))
+        }
+    } else {
+        raw_name
+    }
+    let id = match ctrl_param_str(params, "id") {
+        .Some(i) if !i.trim().is_empty() => i.trim().clone()
+        _ => ctrl_unique_server_id(prev_cfg, name)
+    }
+    let enabled = ctrl_param_bool(params, "enabled") ?? true
+    let account: Option<str> = match ctrl_param_str(params, "account") {
+        .Some(a) if !a.trim().is_empty() => .Some(a.trim().clone())
+        _ => .None
+    }
+    let prefix: Option<str> = match params.get("prefix") {
+        .Some(pv) if !pv.is_null() => match pv.as_str() {
+            .Some(ps) => .Some(ps.trim().clone())
+            .None => .None
+        }
+        _ => .None
+    }
+    let auto_restart = ctrl_param_bool(params, "auto_restart") ?? true
+    let lazy_start = ctrl_param_bool(params, "lazy_start") ?? false
+    let cimd: Option<str> = match ctrl_param_str(params, "oauth_client_metadata_url") {
+        .Some(c) if !c.trim().is_empty() => .Some(c.trim().clone())
+        _ => .None
+    }
+    let redir_port: Option<u16> = match ctrl_param_u64(params, "oauth_redirect_port") {
+        .Some(p) if p >= 1u64 && p <= 65535u64 => .Some(p.to_u16())
+        .Some(_) => return ctrl_err("validation_error", "oauth_redirect_port must be between 1 and 65535", .Some("oauth_redirect_port"))
+        .None => .None
+    }
+    let start_oauth = ctrl_param_bool(params, "start_oauth") ?? false
+
+    let srv = ServerConfig {
+        id: id.clone()
+        name: name.clone()
+        enabled
+        transport
+        prefix
+        account
+        auto_restart
+        lazy_start
+        oauth_client_metadata_url: cimd
+        oauth_redirect_port: redir_port
+    }
+    if (try eng.add_server_with_env(move srv, runtime.parent_env)) is .Err(e) {
+        return ctrl_err("validation_error", e.message, ctrl_config_field_name(e.field))
+    }
+    let undo_label = "Add $name"
+    eng.push_undo_snapshot(undo_label.clone(), prev_cfg)
+    if start_oauth {
+        ctrl_start_oauth_with_env(eng, id.clone(), runtime, true)
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"server_id\":")
+    std.json.push_str(mut buf, id)
+    buf.push_str(",\"undo_label\":")
+    std.json.push_str(mut buf, undo_label)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_add_server_account(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let base_id = (ctrl_param_str(params, "base_server_id") ?? "").trim().clone()
+    let label = (ctrl_param_str(params, "account_label") ?? "").trim().clone()
+    let custom_prefix = ctrl_param_str(params, "custom_prefix")
+    let open_browser = ctrl_param_bool(params, "open_browser") ?? true
+    if base_id.is_empty() || label.is_empty() {
+        return ctrl_err("invalid_params", "base_server_id and account_label are required")
+    }
+    let prev_cfg = std.sync.Shared.with_mutex(eng.state) { mut st => st.config.clone_val() }
+    let created: Result<str, ConfigError> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        try {
+            let srv = st.config.new_account(base_id, label, custom_prefix)?
+            let new_id = srv.id.clone()
+            let candidate = st.config.clone_val()
+            candidate.servers.push(move srv)
+            mut_commit_metadata(mut st, move candidate)?
+            st.statuses.insert(new_id.clone(), .NeedsAuth { message: "Sign in to connect this account" })
+            st.auth.insert(new_id.clone(), ServerAuthInfo {
+                kind: .OAuth
+                status: .NeedsAuth { reason: "Sign in to connect this account" }
+                account_label: .Some(label.trim().clone())
+            })
+            st.metrics.insert(new_id.clone(), ServerMetrics.new())
+            new_id
+        }
+    }
+    let new_id = match created {
+        .Ok(nid) => nid
+        .Err(e) => return ctrl_err("validation_error", e.message, ctrl_config_field_name(e.field))
+    }
+    ctrl_start_oauth_with_env(eng, new_id.clone(), runtime, open_browser)
+    let undo_label = "Add account $label"
+    eng.push_undo_snapshot(undo_label.clone(), prev_cfg)
+    eng.notify_change()
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"server_id\":")
+    std.json.push_str(mut buf, new_id)
+    buf.push_str(",\"undo_label\":")
+    std.json.push_str(mut buf, undo_label)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_update_server(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let id = (ctrl_param_str(params, "id") ?? "").trim().clone()
+    if id.is_empty() {
+        return ctrl_err("invalid_params", "id is required")
+    }
+    let prev_cfg = std.sync.Shared.with_mutex(eng.state) { mut st => st.config.clone_val() }
+    let candidate = prev_cfg.clone_val()
+    let found = false
+    let srv_name = id.clone()
+    for s in mut candidate.servers {
+        if s.id != id { continue }
+        found = true
+        if ctrl_param_str(params, "name") is .Some(n) && !n.trim().is_empty() {
+            s.name = n.trim().clone()
+        }
+        srv_name = s.name.clone()
+        if ctrl_param_bool(params, "enabled") is .Some(en) { s.enabled = en }
+        if ctrl_param_bool(params, "auto_restart") is .Some(ar) { s.auto_restart = ar }
+        if ctrl_param_bool(params, "lazy_start") is .Some(ls) { s.lazy_start = ls }
+        if params.get("account") is .Some(an) {
+            if an.is_null() {
+                s.account = .None
+            } else if an.as_str() is .Some(a) {
+                s.account = if a.trim().is_empty() { .None } else { .Some(a.trim().clone()) }
+            }
+        }
+        if params.get("prefix") is .Some(pn) {
+            if pn.is_null() {
+                s.prefix = .None
+            } else if pn.as_str() is .Some(p) {
+                s.prefix = .Some(p.trim().clone())
+            }
+        }
+        if params.get("oauth_client_metadata_url") is .Some(cn) {
+            if cn.is_null() {
+                s.oauth_client_metadata_url = .None
+            } else if cn.as_str() is .Some(c) {
+                s.oauth_client_metadata_url = if c.trim().is_empty() { .None } else { .Some(c.trim().clone()) }
+            }
+        }
+        if params.get("oauth_redirect_port") is .Some(rn) {
+            if rn.is_null() {
+                s.oauth_redirect_port = .None
+            } else if rn.as_u64() is .Some(p) {
+                if p == 0u64 || p > 65535u64 {
+                    return ctrl_err("validation_error", "oauth_redirect_port must be between 1 and 65535", .Some("oauth_redirect_port"))
+                }
+                s.oauth_redirect_port = .Some(p.to_u16())
+            }
+        }
+        if params.get("transport") is .Some(tn) && !tn.is_null() {
+            match ctrl_parse_transport_input(tn, .Some(s.transport.clone_val())) {
+                .Ok(next_t) => s.transport = next_t
+                .Err(msg) => return ctrl_err("validation_error", msg)
+            }
+        }
+        if params.get("filters") is .Some(fn_node) && fn_node.is_object() {
+            if ctrl_param_str_vec(fn_node, "allow_tools") is .Some(v) { s.filters.allow_tools = v }
+            if ctrl_param_str_vec(fn_node, "deny_tools") is .Some(v) { s.filters.deny_tools = v }
+            if ctrl_param_str_vec(fn_node, "disabled_tools") is .Some(v) { s.filters.disabled_tools = v }
+            if ctrl_param_str_vec(fn_node, "allow_resources") is .Some(v) { s.filters.allow_resources = v }
+            if ctrl_param_str_vec(fn_node, "deny_resources") is .Some(v) { s.filters.deny_resources = v }
+            if ctrl_param_str_vec(fn_node, "allow_prompts") is .Some(v) { s.filters.allow_prompts = v }
+            if ctrl_param_str_vec(fn_node, "deny_prompts") is .Some(v) { s.filters.deny_prompts = v }
+        }
+        break
+    }
+    if !found {
+        return ctrl_err("not_found", "Server '$id' not found.")
+    }
+    if (try eng.apply_config_persisted_with_env(move candidate, runtime.parent_env)) is .Err(e) {
+        return ctrl_err("validation_error", e.message, ctrl_config_field_name(e.field))
+    }
+    let undo_label = "Update $srv_name"
+    eng.push_undo_snapshot(undo_label.clone(), prev_cfg)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"server_id\":")
+    std.json.push_str(mut buf, id)
+    buf.push_str(",\"undo_label\":")
+    std.json.push_str(mut buf, undo_label)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_delete_server(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let id = (ctrl_param_str(params, "id") ?? "").trim().clone()
+    if id.is_empty() {
+        return ctrl_err("invalid_params", "id is required")
+    }
+    let (prev_cfg, srv_name_opt) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let found_name: Option<str> = .None
+        for s in st.config.servers {
+            if s.id == id {
+                found_name = .Some(s.name.clone())
+                break
+            }
+        }
+        (st.config.clone_val(), found_name)
+    }
+    let .Some(srv_name) = srv_name_opt else {
+        return ctrl_err("not_found", "Server '$id' not found.")
+    }
+    if (try eng.delete_server_with_env(id, runtime.parent_env)) is .Err(e) {
+        return ctrl_err("conflict", e.message)
+    }
+    let undo_label = "Delete $srv_name"
+    eng.push_undo_snapshot(undo_label.clone(), prev_cfg)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"server_id\":")
+    std.json.push_str(mut buf, id)
+    buf.push_str(",\"undo_label\":")
+    std.json.push_str(mut buf, undo_label)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_undo_last_config_change(
+    eng: GatewayEngine,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    match try eng.undo_last_config_change_with_env(runtime.parent_env) {
+        .Ok((undone, lbl, can_more, next_lbl)) => {
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("{\"undone\":")
+            buf.push_str(if undone { "true" } else { "false" })
+            buf.push_str(",\"label\":")
+            ctrl_push_opt_str(mut buf, lbl)
+            buf.push_str(",\"can_undo\":")
+            buf.push_str(if can_more { "true" } else { "false" })
+            buf.push_str(",\"next_undo_label\":")
+            ctrl_push_opt_str(mut buf, next_lbl)
+            buf.push_byte('}')
+            ctrl_ok_raw(buf.to_str() ?? "{}")
+        }
+        .Err(e) => ctrl_err("conflict", e.message)
+    }
+}
+
+priv fn rpc_toggle_server(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let id = (ctrl_param_str(params, "id") ?? "").trim().clone()
+    let .Some(enabled) = ctrl_param_bool(params, "enabled") else {
+        return ctrl_err("invalid_params", "id and enabled are required")
+    }
+    if id.is_empty() {
+        return ctrl_err("invalid_params", "id is required")
+    }
+    let exists = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let ok = false
+        for s in st.config.servers { if s.id == id { ok = true; break } }
+        ok
+    }
+    if !exists {
+        return ctrl_err("not_found", "Server '$id' not found.")
+    }
+    if (try eng.set_server_enabled_with_env(id, enabled, runtime.parent_env)) is .Err(e) {
+        return ctrl_err("conflict", e.message)
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"id\":")
+    std.json.push_str(mut buf, id)
+    buf.push_str(",\"enabled\":")
+    buf.push_str(if enabled { "true" } else { "false" })
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_restart_server(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let id = (ctrl_param_str(params, "id") ?? "").trim().clone()
+    if id.is_empty() { return ctrl_err("invalid_params", "id is required") }
+    let queued = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let found = false
+        for s in st.config.servers { if s.id == id { found = true; break } }
+        if !found { return -1i32 }
+        st.crash_trackers.remove(id)
+        if st.desktop_worker {
+            enqueue_connection(mut st, id)
+            1i32
+        } else {
+            0i32
+        }
+    }
+    if queued < 0i32 {
+        return ctrl_err("not_found", "Server '$id' not found.")
+    }
+    if queued == 0i32 {
+        eng.connect_server_with_env(id, runtime.parent_env)
+    } else {
+        eng.notify_change()
+    }
+    let st_kind = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        match st.statuses.get_view(id) {
+            .Some(v) => ctrl_status_kind_str(v.to_owned())
+            .None => "starting"
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"id\":")
+    std.json.push_str(mut buf, id)
+    buf.push_str(",\"status\":")
+    std.json.push_str(mut buf, st_kind)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_repair_server_command(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } {
+    let id = (ctrl_param_str(params, "id") ?? "").trim().clone()
+    let replacement = (ctrl_param_str(params, "replacement_command") ?? "").trim().clone()
+    if id.is_empty() || replacement.is_empty() {
+        return ctrl_err("invalid_params", "id and replacement_command are required")
+    }
+    let (prev_cfg, orig_opt) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let orig: Option<TransportConfig> = .None
+        for s in st.config.servers {
+            if s.id == id {
+                orig = .Some(s.transport.clone_val())
+                break
+            }
+        }
+        (st.config.clone_val(), orig)
+    }
+    let .Some(orig) = orig_opt else {
+        return ctrl_err("not_found", "Server '$id' not found.")
+    }
+    if (try eng.repair_command_with_env(CommandRepair { id: id.clone(), original: orig, replacement: replacement.clone() }, runtime.parent_env)) is .Err(e) {
+        return ctrl_err("validation_error", e.message)
+    }
+    eng.push_undo_snapshot("Repair command for $id", prev_cfg)
+    eng.notify_change()
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"id\":")
+    std.json.push_str(mut buf, id)
+    buf.push_str(",\"command\":")
+    std.json.push_str(mut buf, replacement)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_start_oauth(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let sid = (ctrl_param_str(params, "server_id") ?? "").trim().clone()
+    if sid.is_empty() { return ctrl_err("invalid_params", "server_id is required") }
+    let open_browser = ctrl_param_bool(params, "open_browser") ?? true
+    let is_http = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        for s in st.config.servers {
+            if s.id == sid {
+                return match s.transport { .Http { .. } => 1i32, .Stdio { .. } => 0i32 }
+            }
+        }
+        -1i32
+    }
+    if is_http < 0i32 { return ctrl_err("not_found", "Server '$sid' not found.") }
+    if is_http == 0i32 { return ctrl_err("validation_error", "OAuth sign-in is only supported for HTTP servers.") }
+    ctrl_start_oauth_with_env(eng, sid.clone(), runtime, open_browser)
+    eng.notify_change()
+    let auth_url: Option<str> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        match st.auth.get_view(sid) {
+            .Some(a) => match a.status {
+                .Authorizing { auth_url: u } if !u.is_empty() => .Some(u.clone())
+                _ => .None
+            }
+            .None => .None
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"server_id\":")
+    std.json.push_str(mut buf, sid)
+    buf.push_str(",\"status\":\"authorizing\",\"auth_url\":")
+    ctrl_push_opt_str(mut buf, auth_url)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_get_oauth_link(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let sid = (ctrl_param_str(params, "server_id") ?? "").trim().clone()
+    if sid.is_empty() { return ctrl_err("invalid_params", "server_id is required") }
+    let (exists, already_auth, existing_url) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let ok = false
+        for s in st.config.servers { if s.id == sid { ok = true; break } }
+        let (is_a, u): (bool, Option<str>) = match st.auth.get_view(sid) {
+            .Some(a) => match a.status {
+                .Authorizing { auth_url } if !auth_url.is_empty() => (true, .Some(auth_url.clone()))
+                .Authorizing { .. } => (true, .None)
+                _ => (false, .None)
+            }
+            .None => (false, .None)
+        }
+        (ok, is_a, u)
+    }
+    if !exists { return ctrl_err("not_found", "Server '$sid' not found.") }
+    if existing_url.is_none() {
+        if !already_auth {
+            ctrl_start_oauth_with_env(eng, sid.clone(), runtime, false)
+            eng.notify_change()
+        }
+        let waited: u64 = 0u64
+        while waited < 3000u64 && !eng.should_stop() {
+            let cur_u: Option<str> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+                match st.auth.get_view(sid) {
+                    .Some(a) => match a.status {
+                        .Authorizing { auth_url } if !auth_url.is_empty() => .Some(auth_url.clone())
+                        _ => .None
+                    }
+                    .None => .None
+                }
+            }
+            if cur_u.is_some() {
+                existing_url = cur_u
+                break
+            }
+            std.time.sleep(std.time.millis(50))
+            waited += 50u64
+        }
+    }
+    let auth_st = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        match st.auth.get_view(sid) {
+            .Some(a) => ctrl_auth_status_str(a.status.clone())
+            .None => "not_required"
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"server_id\":")
+    std.json.push_str(mut buf, sid)
+    buf.push_str(",\"auth_url\":")
+    ctrl_push_opt_str(mut buf, existing_url)
+    buf.push_str(",\"status\":")
+    std.json.push_str(mut buf, auth_st)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_sign_out_oauth(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, ProcessMetricsSys } {
+    let sid = (ctrl_param_str(params, "server_id") ?? "").trim().clone()
+    if sid.is_empty() { return ctrl_err("invalid_params", "server_id is required") }
+    if (try ctrl_disconnect_oauth_with_store(eng, sid, runtime)) is .Err(e) {
+        return ctrl_err("io_error", e.message)
+    }
+    eng.notify_change()
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"server_id\":")
+    std.json.push_str(mut buf, sid)
+    buf.push_str(",\"signed_out\":true}")
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_list_tools(eng: GatewayEngine, params: std.json.DocNode) -> str {
+    let req_prof: Option<str> = match ctrl_param_str(params, "profile") {
+        .Some(p) if !p.trim().is_empty() => .Some(p.trim().clone())
+        _ => .None
+    }
+    let (built_res, cfg) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let r = try build_profile_catalog_with_state(
+            st.config, st.inventories, st.approved_tool_hashes, st.tool_usage, req_prof
+        )
+        (move r, st.config.clone_val())
+    }
+    let built = match move built_res {
+        .Ok(b) => b
+        .Err(e) => return ctrl_err("not_found", e.message)
+    }
+    let dyn_meta_toks = dynamic_meta_tools_est_tokens()
+    let cap_warnings = compute_client_cap_warnings(built.routes.context.active_tools, built.profile.mode)
+
+    let tools = built.routes.tool_list.clone()
+    tools.sort_by({ (a: ToolRoute, b: ToolRoute) -> Ordering =>
+        if a.est_tokens > b.est_tokens { .Less }
+        else if a.est_tokens < b.est_tokens { .Greater }
+        else if a.public_name < b.public_name { .Less }
+        else if a.public_name > b.public_name { .Greater }
+        else { .Equal }
+    })
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"profile\":")
+    std.json.push_str(mut buf, built.profile.name)
+    buf.push_str(",\"profile_mode\":")
+    std.json.push_str(mut buf, ctrl_profile_mode_str(built.profile.mode))
+    buf.push_str(",\"context\":{\"total_active_tokens\":")
+    buf.push_u64(built.routes.context.total_active_tokens)
+    buf.push_str(",\"total_saved_tokens\":")
+    buf.push_u64(built.routes.context.total_saved_tokens)
+    buf.push_str(",\"active_tools\":")
+    buf.push_u64(built.routes.context.active_tools)
+    buf.push_str(",\"suppressed_tools\":")
+    buf.push_u64(built.routes.context.suppressed_tools)
+    buf.push_str(",\"dynamic_meta_tokens\":")
+    buf.push_u64(dyn_meta_toks)
+    buf.push_str(",\"per_server\":[")
+    for i in 0..built.routes.context.per_server.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let ps = built.routes.context.per_server[i]
+        let (sname, acct) = ctrl_server_name_and_account(cfg, ps.server_id)
+        buf.push_str("{\"server_id\":")
+        std.json.push_str(mut buf, ps.server_id)
+        buf.push_str(",\"server_name\":")
+        std.json.push_str(mut buf, sname)
+        buf.push_str(",\"account_label\":")
+        ctrl_push_opt_str(mut buf, acct)
+        buf.push_str(",\"active_tokens\":")
+        buf.push_u64(ps.active_tokens)
+        buf.push_str(",\"suppressed_tokens\":")
+        buf.push_u64(ps.suppressed_tokens)
+        buf.push_str(",\"active_tool_count\":")
+        buf.push_u64(ps.active_tool_count)
+        buf.push_str(",\"total_tool_count\":")
+        buf.push_u64(ps.total_tool_count)
+        buf.push_byte('}')
+    }
+    buf.push_str("]},\"client_cap_warnings\":[")
+    for i in 0..cap_warnings.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let cw = cap_warnings[i]
+        buf.push_str("{\"client_slug\":")
+        std.json.push_str(mut buf, cw.client_slug)
+        buf.push_str(",\"client_label\":")
+        std.json.push_str(mut buf, cw.client_label)
+        buf.push_str(",\"limit\":")
+        buf.push_u64(cw.limit)
+        buf.push_str(",\"current_active\":")
+        buf.push_u64(cw.current_active)
+        buf.push_str(",\"severity\":")
+        std.json.push_str(mut buf, cw.severity)
+        buf.push_str(",\"message\":")
+        std.json.push_str(mut buf, cw.message)
+        buf.push_byte('}')
+    }
+    buf.push_str("],\"tools\":[")
+    for i in 0..tools.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let t = tools[i]
+        let (sname, acct) = ctrl_server_name_and_account(cfg, t.server_id)
+        buf.push_str("{\"public_name\":")
+        std.json.push_str(mut buf, t.public_name)
+        buf.push_str(",\"server_id\":")
+        std.json.push_str(mut buf, t.server_id)
+        buf.push_str(",\"server_name\":")
+        std.json.push_str(mut buf, sname)
+        buf.push_str(",\"account_label\":")
+        ctrl_push_opt_str(mut buf, acct)
+        buf.push_str(",\"upstream_name\":")
+        std.json.push_str(mut buf, t.upstream_name)
+        buf.push_str(",\"title\":")
+        ctrl_push_opt_str(mut buf, t.title)
+        buf.push_str(",\"description\":")
+        std.json.push_str(mut buf, t.description)
+        buf.push_str(",\"enabled\":")
+        buf.push_str(if t.enabled { "true" } else { "false" })
+        buf.push_str(",\"locked_by_config\":")
+        buf.push_str(if t.locked { "true" } else { "false" })
+        buf.push_str(",\"connection_id\":")
+        buf.push_u64(t.connection_id)
+        buf.push_str(",\"schema_bytes\":")
+        buf.push_u64(t.schema_bytes)
+        buf.push_str(",\"est_tokens\":")
+        buf.push_u64(t.est_tokens)
+        buf.push_str(",\"input_schema_json\":")
+        std.json.push_str(mut buf, t.input_schema_json)
+        buf.push_str(",\"output_schema_json\":")
+        ctrl_push_opt_str(mut buf, t.output_schema_json)
+        buf.push_str(",\"annotations\":")
+        match t.annotations {
+            .Some(ann) => {
+                buf.push_str("{\"title\":")
+                ctrl_push_opt_str(mut buf, ann.title)
+                buf.push_str(",\"read_only\":")
+                ctrl_push_opt_bool(mut buf, ann.read_only_hint)
+                buf.push_str(",\"destructive\":")
+                ctrl_push_opt_bool(mut buf, ann.destructive_hint)
+                buf.push_str(",\"idempotent\":")
+                ctrl_push_opt_bool(mut buf, ann.idempotent_hint)
+                buf.push_str(",\"open_world\":")
+                ctrl_push_opt_bool(mut buf, ann.open_world_hint)
+                buf.push_byte('}')
+            }
+            .None => buf.push_str("null")
+        }
+        buf.push_str(",\"call_count\":")
+        buf.push_u64(t.call_count)
+        buf.push_str(",\"last_called_ms\":")
+        ctrl_push_opt_u64(mut buf, t.last_called_ms)
+        buf.push_str(",\"schema_hash\":")
+        std.json.push_str(mut buf, t.schema_hash)
+        buf.push_str(",\"schema_changed\":")
+        buf.push_str(if t.schema_changed { "true" } else { "false" })
+        buf.push_str(",\"schema_diff\":")
+        ctrl_push_opt_str(mut buf, t.schema_diff)
+        buf.push_str(",\"llm_name_valid\":")
+        buf.push_str(if t.name_valid { "true" } else { "false" })
+        buf.push_str(",\"llm_name_warning\":")
+        ctrl_push_opt_str(mut buf, t.name_warning)
+        buf.push_byte('}')
+    }
+    buf.push_str("],\"resources\":[")
+    let r_idx: u64 = 0u64
+    for (_, rr) in built.routes.resources.entries() {
+        if r_idx > 0u64 { buf.push_byte(',') }
+        let (sname, _) = ctrl_server_name_and_account(cfg, rr.server_id)
+        buf.push_str("{\"public_uri\":")
+        std.json.push_str(mut buf, rr.public_uri)
+        buf.push_str(",\"server_id\":")
+        std.json.push_str(mut buf, rr.server_id)
+        buf.push_str(",\"server_name\":")
+        std.json.push_str(mut buf, sname)
+        buf.push_str(",\"upstream_uri\":")
+        std.json.push_str(mut buf, rr.upstream_uri)
+        buf.push_str(",\"name\":")
+        std.json.push_str(mut buf, rr.name)
+        buf.push_byte('}')
+        r_idx += 1u64
+    }
+    buf.push_str("],\"prompts\":[")
+    let p_idx: u64 = 0u64
+    for (_, pr) in built.routes.prompts.entries() {
+        if p_idx > 0u64 { buf.push_byte(',') }
+        let (sname, _) = ctrl_server_name_and_account(cfg, pr.server_id)
+        buf.push_str("{\"public_name\":")
+        std.json.push_str(mut buf, pr.public_name)
+        buf.push_str(",\"server_id\":")
+        std.json.push_str(mut buf, pr.server_id)
+        buf.push_str(",\"server_name\":")
+        std.json.push_str(mut buf, sname)
+        buf.push_str(",\"upstream_name\":")
+        std.json.push_str(mut buf, pr.upstream_name)
+        buf.push_str(",\"description\":")
+        std.json.push_str(mut buf, pr.description)
+        buf.push_byte('}')
+        p_idx += 1u64
+    }
+    buf.push_str("]}")
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_toggle_tool(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+) -> str needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } {
+    let public_name = (ctrl_param_str(params, "public_name") ?? "").trim().clone()
+    let server_id = (ctrl_param_str(params, "server_id") ?? "").trim().clone()
+    let upstream_name = (ctrl_param_str(params, "upstream_name") ?? "").trim().clone()
+    let connection_id = ctrl_param_u64(params, "connection_id") ?? 0u64
+    let .Some(enabled) = ctrl_param_bool(params, "enabled") else {
+        return ctrl_err("invalid_params", "enabled is required")
+    }
+    if public_name.is_empty() || server_id.is_empty() || upstream_name.is_empty() {
+        return ctrl_err("invalid_params", "public_name, server_id, and upstream_name are required")
+    }
+    let change = ToolChange { public_name: public_name.clone(), server_id, upstream_name, connection_id, enabled }
+    if (try eng.set_tool_enabled(change)) is .Err(e) {
+        return ctrl_err("conflict", e.message)
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"public_name\":")
+    std.json.push_str(mut buf, public_name)
+    buf.push_str(",\"enabled\":")
+    buf.push_str(if enabled { "true" } else { "false" })
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_set_server_tools_bulk(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+) -> str needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } {
+    let server_id = (ctrl_param_str(params, "server_id") ?? "").trim().clone()
+    let preset = (ctrl_param_str(params, "preset") ?? "").trim().clone()
+    let profile = ctrl_param_str(params, "profile")
+    if server_id.is_empty() || preset.is_empty() {
+        return ctrl_err("invalid_params", "server_id and preset are required")
+    }
+    match try eng.set_server_tools_bulk_preset(server_id, preset, profile) {
+        .Ok((en_c, dis_c, undo_lbl)) => {
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("{\"server_id\":")
+            std.json.push_str(mut buf, server_id)
+            buf.push_str(",\"preset\":")
+            std.json.push_str(mut buf, std.text.ascii_lower_str(preset))
+            buf.push_str(",\"enabled_count\":")
+            buf.push_u64(en_c)
+            buf.push_str(",\"disabled_count\":")
+            buf.push_u64(dis_c)
+            buf.push_str(",\"undo_label\":")
+            std.json.push_str(mut buf, undo_lbl)
+            buf.push_byte('}')
+            ctrl_ok_raw(buf.to_str() ?? "{}")
+        }
+        .Err(e) => ctrl_err("validation_error", e.message)
+    }
+}
+
+priv fn rpc_approve_tool_schema(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+) -> str needs { std.sys.Fs, std.sys.Clock, ProcessMetricsSys } {
+    let public_name = (ctrl_param_str(params, "public_name") ?? "").trim().clone()
+    if public_name.is_empty() {
+        return ctrl_err("invalid_params", "public_name is required")
+    }
+    let ok = eng.approve_tool_schema(public_name)
+    if !ok {
+        return ctrl_err("not_found", "Tool '$public_name' not found.")
+    }
+    let hash = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        match st.routes.tools.get_view(public_name) {
+            .Some(tr) => tr.schema_hash.clone()
+            .None => ""
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"public_name\":")
+    std.json.push_str(mut buf, public_name)
+    buf.push_str(",\"schema_hash\":")
+    std.json.push_str(mut buf, hash)
+    buf.push_str(",\"approved\":true}")
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn ctrl_encode_tool_result_json(res: mcp.Tool.Result) -> (str, str) {
+    let buf = std.bytes.Bytes.new()
+    let preview_parts: Vec<str> = []
+    buf.push_str("{\"isError\":")
+    buf.push_str(if res.is_error() { "true" } else { "false" })
+    buf.push_str(",\"content\":[")
+    for i in 0..res.content.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        match res.content[i] {
+            .Text { text } => {
+                buf.push_str("{\"type\":\"text\",\"text\":")
+                std.json.push_str(mut buf, text)
+                buf.push_byte('}')
+                preview_parts.push(text.clone())
+            }
+            .Image { mime_type, .. } => {
+                buf.push_str("{\"type\":\"image\",\"mimeType\":")
+                std.json.push_str(mut buf, mime_type)
+                buf.push_byte('}')
+                preview_parts.push("[image: $mime_type]")
+            }
+            .Audio { mime_type, .. } => {
+                buf.push_str("{\"type\":\"audio\",\"mimeType\":")
+                std.json.push_str(mut buf, mime_type)
+                buf.push_byte('}')
+                preview_parts.push("[audio: $mime_type]")
+            }
+            .Resource { .. } => {
+                buf.push_str("{\"type\":\"resource\"}")
+                preview_parts.push("[resource]")
+            }
+            .ResourceLink { uri, name, .. } => {
+                buf.push_str("{\"type\":\"resource_link\",\"uri\":")
+                std.json.push_str(mut buf, uri)
+                buf.push_str(",\"name\":")
+                std.json.push_str(mut buf, name)
+                buf.push_byte('}')
+                preview_parts.push("[link: $uri]")
+            }
+        }
+    }
+    buf.push_str("]}")
+    let compact = buf.to_str() ?? "{}"
+    let pretty = std.json.format_pretty(compact) ?? compact
+    (pretty, std.text.join(preview_parts, "\n"))
+}
+
+priv fn rpc_invoke_tool_playground(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+) -> str needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys } {
+    let public_name = (ctrl_param_str(params, "public_name") ?? "").trim().clone()
+    if public_name.is_empty() {
+        return ctrl_err("invalid_params", "public_name is required")
+    }
+    let args_json = match ctrl_param_str(params, "arguments_json") {
+        .Some(a) if !a.trim().is_empty() => a.trim().clone()
+        _ => "{}"
+    }
+    if (try std.json.Doc.parse(args_json)) is .Err(_) {
+        return ctrl_err("validation_error", "arguments_json must be valid JSON.", .Some("arguments_json"))
+    }
+    let start_ns = std.sys.Clock.now()
+    let res = eng.invoke_tool_playground(public_name, args_json)
+    let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+    let (result_json, text_preview) = ctrl_encode_tool_result_json(res)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"public_name\":")
+    std.json.push_str(mut buf, public_name)
+    buf.push_str(",\"is_error\":")
+    buf.push_str(if res.is_error() { "true" } else { "false" })
+    buf.push_str(",\"latency_us\":")
+    buf.push_u64(lat_us)
+    buf.push_str(",\"result_json\":")
+    std.json.push_str(mut buf, result_json)
+    buf.push_str(",\"text_preview\":")
+    std.json.push_str(mut buf, text_preview)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_list_profiles(eng: GatewayEngine) -> str {
+    let buf = std.bytes.Bytes.new()
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        buf.push_str("{\"default_profile\":")
+        std.json.push_str(mut buf, ctrl_effective_default_profile_name(st.config))
+        buf.push_str(",\"profiles\":")
+        ctrl_push_all_profiles(mut buf, st)
+        buf.push_byte('}')
+    }
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_upsert_profile(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+) -> str needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } {
+    let name = (ctrl_param_str(params, "name") ?? "").trim().clone()
+    if name.is_empty() {
+        return ctrl_err("validation_error", "Profile name is required.", .Some("name"))
+    }
+    let display_name = (ctrl_param_str(params, "display_name") ?? name).trim().clone()
+    let mode_raw = std.text.ascii_lower_str((ctrl_param_str(params, "mode") ?? "explicit").trim())
+    let mode: ProfileMode = match mode_raw {
+        "explicit" => .Explicit
+        "dynamic" => .Dynamic
+        other => return ctrl_err("validation_error", "Invalid profile mode '$other' (expected 'explicit' or 'dynamic').", .Some("mode"))
+    }
+    let servers = ctrl_param_str_vec(params, "servers") ?? []
+    let disabled_tools = ctrl_param_str_vec(params, "disabled_tools") ?? []
+    let allow_tools = ctrl_param_str_vec(params, "allow_tools") ?? []
+    let deny_tools = ctrl_param_str_vec(params, "deny_tools") ?? []
+    let set_default = ctrl_param_bool(params, "set_default") ?? false
+
+    let prof = ProfileConfig {
+        name: name.clone()
+        display_name: if display_name.is_empty() { name.clone() } else { display_name }
+        mode
+        servers
+        disabled_tools
+        allow_tools
+        deny_tools
+    }
+    let prev_cfg = std.sync.Shared.with_mutex(eng.state) { mut st => st.config.clone_val() }
+    let save_err: Option<ConfigError> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let candidate = st.config.clone_val()
+        let replaced = false
+        for p in mut candidate.profiles {
+            if p.name == name {
+                p = prof.clone_val()
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            candidate.profiles.push(prof.clone_val())
+        }
+        if set_default {
+            candidate.default_profile = if name == "default" { .None } else { .Some(name.clone()) }
+        }
+        match try validate_config(candidate) {
+            .Err(e) => .Some(e)
+            .Ok(()) => match try mut_commit_metadata(mut st, move candidate) {
+                .Err(e) => .Some(e)
+                .Ok(()) => .None
+            }
+        }
+    }
+    if save_err is .Some(e) {
+        return ctrl_err("validation_error", e.message)
+    }
+    let undo_label = "Save profile $name"
+    eng.push_undo_snapshot(undo_label.clone(), prev_cfg)
+    eng.notify_change()
+
+    let dyn_toks = dynamic_meta_tools_est_tokens()
+    let buf = std.bytes.Bytes.new()
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        buf.push_str("{\"profile\":")
+        ctrl_push_profile_dto(mut buf, st, prof, false, dyn_toks)
+        buf.push_str(",\"undo_label\":")
+        std.json.push_str(mut buf, undo_label)
+        buf.push_byte('}')
+    }
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_delete_profile(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+) -> str needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } {
+    let name = (ctrl_param_str(params, "name") ?? "").trim().clone()
+    if name.is_empty() {
+        return ctrl_err("invalid_params", "name is required")
+    }
+    let prev_cfg = std.sync.Shared.with_mutex(eng.state) { mut st => st.config.clone_val() }
+    let res: Result<(), str> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let candidate = st.config.clone_val()
+        let next: Vec<ProfileConfig> = []
+        let found = false
+        for p in candidate.profiles {
+            if p.name == name {
+                found = true
+            } else {
+                next.push(p.clone_val())
+            }
+        }
+        if !found {
+            return .Err("Profile '$name' not found.")
+        }
+        candidate.profiles = next
+        if candidate.default_profile == .Some(name.clone()) {
+            candidate.default_profile = .None
+        }
+        match try mut_commit_metadata(mut st, move candidate) {
+            .Ok(()) => .Ok(())
+            .Err(e) => .Err(e.message)
+        }
+    }
+    if res is .Err(msg) {
+        return ctrl_err("not_found", msg)
+    }
+    let undo_label = "Delete profile $name"
+    eng.push_undo_snapshot(undo_label.clone(), prev_cfg)
+    eng.notify_change()
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"name\":")
+    std.json.push_str(mut buf, name)
+    buf.push_str(",\"undo_label\":")
+    std.json.push_str(mut buf, undo_label)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_list_activity(eng: GatewayEngine, params: std.json.DocNode) -> str {
+    let after_seq = ctrl_param_u64(params, "after_seq")
+    let filter_mode = std.text.ascii_lower_str((ctrl_param_str(params, "filter") ?? "all").trim())
+    let search_raw = (ctrl_param_str(params, "search") ?? "").trim().clone()
+    let search_low = std.text.ascii_lower_str(search_raw)
+    let limit = ctrl_param_u64(params, "limit") ?? 250u64
+
+    let (all_entries, cfg) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let items = match after_seq {
+            .Some(seq) => st.traffic.snapshot_since(seq)
+            .None => st.traffic.snapshot_newest_first()
+        }
+        (items, st.config.clone_val())
+    }
+    let latest_seq: u64 = if all_entries.is_empty() { after_seq ?? 0u64 } else { all_entries[0].seq }
+    let total_count: u64 = all_entries.len()
+    let error_count: u64 = 0u64
+    let matched: Vec<TrafficEntry> = []
+    for e in all_entries {
+        if e.status != .Ok { error_count += 1u64 }
+        if filter_mode == "errors" && e.status == .Ok { continue }
+        if !search_low.is_empty() {
+            let (sname, acct) = ctrl_server_name_and_account(cfg, e.server_id)
+            let hit = std.text.ascii_lower_str(e.target).contains(search_low)
+                || std.text.ascii_lower_str(e.server_id).contains(search_low)
+                || std.text.ascii_lower_str(sname).contains(search_low)
+                || std.text.ascii_lower_str(acct ?? "").contains(search_low)
+                || std.text.ascii_lower_str(e.client_name ?? "").contains(search_low)
+                || std.text.ascii_lower_str(e.method).contains(search_low)
+                || std.text.ascii_lower_str(e.request_preview).contains(search_low)
+                || std.text.ascii_lower_str(e.response_preview).contains(search_low)
+                || std.text.ascii_lower_str(e.error_message ?? "").contains(search_low)
+            if !hit { continue }
+        }
+        if matched.len() < limit {
+            matched.push(e.clone())
+        }
+    }
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"latest_seq\":")
+    buf.push_u64(latest_seq)
+    buf.push_str(",\"total_count\":")
+    buf.push_u64(total_count)
+    buf.push_str(",\"error_count\":")
+    buf.push_u64(error_count)
+    buf.push_str(",\"entries\":[")
+    for i in 0..matched.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        ctrl_push_activity_entry(mut buf, cfg, matched[i])
+    }
+    buf.push_str("]}")
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_replay_activity(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+) -> str needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys } {
+    let .Some(seq) = ctrl_param_u64(params, "seq") else {
+        return ctrl_err("invalid_params", "seq is required")
+    }
+    let found_opt: Option<TrafficEntry> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        for e in st.traffic.snapshot_newest_first() {
+            if e.seq == seq { return .Some(e.clone()) }
+        }
+        .None
+    }
+    let .Some(orig) = found_opt else {
+        return ctrl_err("not_found", "Activity entry #$seq was not found.")
+    }
+    let start_ns = std.sys.Clock.now()
+    let is_error = false
+    let result_json = "{}"
+    match orig.method {
+        "tools/call" => {
+            let args = if orig.request_preview.trim().starts_with("{") { orig.request_preview.trim().clone() } else { "{}" }
+            let res = eng.dispatch_tool_call(.Http, orig.target, args, .Some("replay"))
+            is_error = res.is_error()
+            let (rj, _) = ctrl_encode_tool_result_json(res)
+            result_json = rj
+        }
+        "resources/read" => {
+            match try eng.dispatch_read_resource(.Http, orig.target, .Some("replay")) {
+                .Ok(contents) => {
+                    is_error = false
+                    result_json = "{\"contents_count\":${contents.len()}}"
+                }
+                .Err(ue) => {
+                    is_error = true
+                    let b = std.bytes.Bytes.new()
+                    b.push_str("{\"error\":")
+                    std.json.push_str(mut b, ue.message)
+                    b.push_byte('}')
+                    result_json = b.to_str() ?? "{}"
+                }
+            }
+        }
+        "prompts/get" => {
+            let empty_args: Vec<(str, str)> = []
+            match try eng.dispatch_get_prompt(.Http, orig.target, empty_args.view_of(), .Some("replay")) {
+                .Ok(pr) => {
+                    is_error = false
+                    result_json = "{\"messages_count\":${pr.messages.len()}}"
+                }
+                .Err(ue) => {
+                    is_error = true
+                    let b = std.bytes.Bytes.new()
+                    b.push_str("{\"error\":")
+                    std.json.push_str(mut b, ue.message)
+                    b.push_byte('}')
+                    result_json = b.to_str() ?? "{}"
+                }
+            }
+        }
+        other => return ctrl_err("unsupported", "Cannot replay method '$other'.")
+    }
+    let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+    let new_seq: Option<u64> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let items = st.traffic.snapshot_newest_first()
+        if items.is_empty() { .None } else { .Some(items[0].seq) }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"original_seq\":")
+    buf.push_u64(seq)
+    buf.push_str(",\"new_seq\":")
+    ctrl_push_opt_u64(mut buf, new_seq)
+    buf.push_str(",\"is_error\":")
+    buf.push_str(if is_error { "true" } else { "false" })
+    buf.push_str(",\"latency_us\":")
+    buf.push_u64(lat_us)
+    buf.push_str(",\"result_json\":")
+    std.json.push_str(mut buf, result_json)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_clear_activity(eng: GatewayEngine) -> str {
+    eng.clear_traffic()
+    ctrl_ok_raw("{\"cleared\":true}")
+}
+
+priv fn rpc_update_settings(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+    let patch = SettingsPatch {}
+    let theme_changed_str: Option<str> = .None
+    if ctrl_param_str(params, "theme") is .Some(t_raw) {
+        let tl = std.text.ascii_lower_str(t_raw.trim())
+        match tl {
+            "system" => { patch.theme = .Some(.System); theme_changed_str = .Some("system") }
+            "dark" => { patch.theme = .Some(.Dark); theme_changed_str = .Some("dark") }
+            "light" => { patch.theme = .Some(.Light); theme_changed_str = .Some("light") }
+            other => return ctrl_err("validation_error", "Invalid theme '$other' (expected 'system', 'dark', or 'light').", .Some("theme"))
+        }
+    }
+    if ctrl_param_str(params, "separator") is .Some(sep) {
+        if sep.is_empty() || sep.contains(" ") || sep.contains("\t") || sep.contains("\n") || sep.contains("\r") || sep.contains("/") {
+            return ctrl_err("validation_error", "Separator must be non-empty without whitespace or '/'.", .Some("separator"))
+        }
+        patch.separator = .Some(sep)
+    }
+    if ctrl_param_bool(params, "hot_reload") is .Some(hr) {
+        patch.hot_reload = .Some(hr)
+    }
+    if ctrl_param_str(params, "host") is .Some(h) {
+        if parse_bind_ip(h.trim()).is_none() {
+            return ctrl_err("validation_error", "Host must be localhost, an IPv4 address, or an IPv6 address.", .Some("host"))
+        }
+        patch.host = .Some(h)
+    }
+    if params.get("port") is .Some(pv) && !pv.is_null() {
+        let .Some(p) = pv.as_u64() else {
+            return ctrl_err("validation_error", "Port must be a number between 1 and 65535.", .Some("port"))
+        }
+        if p == 0u64 || p > 65535u64 {
+            return ctrl_err("validation_error", "Port must be between 1 and 65535.", .Some("port"))
+        }
+        patch.port = .Some(p.to_u16())
+    }
+    if ctrl_param_bool(params, "debug") is .Some(d) {
+        patch.debug = .Some(d)
+    }
+    if ctrl_param_bool(params, "hide_dock_when_closed") is .Some(hd) {
+        patch.hide_dock_when_closed = .Some(hd)
+    }
+    if ctrl_param_bool(params, "auth_token_required") is .Some(ar) {
+        patch.auth_token_required = .Some(ar)
+    }
+    if params.get("default_profile") is .Some(dp_node) {
+        if dp_node.is_null() {
+            patch.default_profile = .Some(.None)
+        } else if dp_node.as_str() is .Some(dp) {
+            patch.default_profile = .Some(.Some(dp))
+        }
+    }
+    let open_at_login_req = ctrl_param_bool(params, "open_at_login")
+
+    // Apply macOS Open at Login before persisting SettingsPatch so a failed login-item
+    // update never leaves partial settings written to disk; roll back if patch fails.
+    let rollback_login_to: Option<bool> = .None
+    if runtime.native_ui && std.os.target() is .MacOs {
+        if open_at_login_req is .Some(enable_login) {
+            let prev_status = WebViewSys.open_at_login_status()
+            let rc = WebViewSys.set_open_at_login(if enable_login { 1i32 } else { 0i32 })
+            if rc < 0i32 {
+                return ctrl_err("unsupported", "Move Hemogoblin to Applications to enable Open at Login.", .Some("open_at_login"))
+            }
+            if prev_status == 0i32 || prev_status == 1i32 {
+                let prev_enabled = prev_status == 1i32
+                if prev_enabled != enable_login {
+                    rollback_login_to = .Some(prev_enabled)
+                }
+            }
+        }
+    }
+
+    let (next_cfg, restart_required) = match try eng.apply_settings_patch(patch) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            if runtime.native_ui && std.os.target() is .MacOs {
+                if rollback_login_to is .Some(prev_enabled) {
+                    let _ = WebViewSys.set_open_at_login(if prev_enabled { 1i32 } else { 0i32 })
+                }
+            }
+            return ctrl_err("validation_error", e.message, ctrl_config_field_name(e.field))
+        }
+    }
+
+    if runtime.native_ui && std.os.target() is .MacOs {
+        if theme_changed_str is .Some(ts) {
+            let tb: [u8] = ts
+            let _ = WebViewSys.set_appearance(tb)
+            let ev = "{\"event\":\"appearance_changed\",\"payload\":{\"theme\":\"$ts\"}}"
+            let ev_b: [u8] = ev
+            let _ = WebViewSys.emit_event(ev_b)
+        }
+        if ctrl_param_bool(params, "hide_dock_when_closed") is .Some(hd) {
+            let _ = WebViewSys.set_hide_dock_when_closed(if hd { 1i32 } else { 0i32 })
+        }
+    }
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"settings\":")
+    ctrl_push_settings(mut buf, next_cfg, runtime)
+    buf.push_str(",\"restart_required\":")
+    buf.push_str(if restart_required { "true" } else { "false" })
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_list_catalog(eng: GatewayEngine) -> str {
+    let cfg = std.sync.Shared.with_mutex(eng.state) { mut st => st.config.clone_val() }
+    let items = official_connector_catalog()
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"connectors\":[")
+    for i in 0..items.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let c = items[i]
+        let configured = catalog_is_configured(c, cfg)
+        buf.push_str("{\"slug\":")
+        std.json.push_str(mut buf, c.slug)
+        buf.push_str(",\"name\":")
+        std.json.push_str(mut buf, c.name)
+        buf.push_str(",\"category\":")
+        std.json.push_str(mut buf, c.category)
+        buf.push_str(",\"description\":")
+        std.json.push_str(mut buf, c.description)
+        buf.push_str(",\"icon_slug\":")
+        std.json.push_str(mut buf, c.icon_slug)
+        buf.push_str(",\"official\":")
+        buf.push_str(if c.official { "true" } else { "false" })
+        buf.push_str(",\"verified_url\":")
+        ctrl_push_opt_str(mut buf, c.verified_url)
+        buf.push_str(",\"transport_kind\":")
+        std.json.push_str(mut buf, c.transport_kind)
+        buf.push_str(",\"default_url\":")
+        ctrl_push_opt_str(mut buf, c.default_url)
+        buf.push_str(",\"default_command\":")
+        ctrl_push_opt_str(mut buf, c.default_command)
+        buf.push_str(",\"default_args\":")
+        ctrl_push_str_array(mut buf, c.default_args.view_of())
+        buf.push_str(",\"auth_hint\":")
+        std.json.push_str(mut buf, c.auth_hint)
+        buf.push_str(",\"auth_env_hint\":")
+        ctrl_push_opt_str(mut buf, c.auth_env_hint)
+        buf.push_str(",\"needs_folder_picker\":")
+        buf.push_str(if c.needs_folder_picker { "true" } else { "false" })
+        buf.push_str(",\"folder_arg_placeholder\":")
+        ctrl_push_opt_str(mut buf, c.folder_arg_placeholder)
+        buf.push_str(",\"docs_url\":")
+        std.json.push_str(mut buf, c.docs_url)
+        buf.push_str(",\"already_configured\":")
+        buf.push_str(if configured { "true" } else { "false" })
+        buf.push_byte('}')
+    }
+    buf.push_str("]}")
+    ctrl_ok_raw(buf.to_str() ?? "{\"connectors\":[]}")
+}
+
+priv fn rpc_pick_folder(
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { WebViewSys } {
+    if !runtime.native_ui || !(std.os.target() is .MacOs) {
+        return ctrl_ok_raw("{\"cancelled\":true,\"path\":null}")
+    }
+    let title = ctrl_param_str(params, "title") ?? "Choose folder"
+    let def_path = ctrl_param_str(params, "default_path") ?? ""
+    let tb: [u8] = title
+    let db: [u8] = def_path
+    let raw = std.buf.filled<u8>(4096u64, 0u8)
+    let out = std.buf.slice_u8_mut(mut raw, 0u64, 4096u64)
+    let n = WebViewSys.pick_folder(tb, db, mut out)
+    if n < 0i64 {
+        return ctrl_ok_raw("{\"cancelled\":true,\"path\":null}")
+    }
+    let picked = out[0..n.to_u64()].to_str() ?? ""
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"cancelled\":false,\"path\":")
+    std.json.push_str(mut buf, picked)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{\"cancelled\":true,\"path\":null}")
+}
+
+priv fn rpc_open_external(
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Process, ProcessMetricsSys } {
+    let url = (ctrl_param_str(params, "url") ?? "").trim().clone()
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return ctrl_err("validation_error", "Only http:// and https:// URLs can be opened externally.", .Some("url"))
+    }
+    if !runtime.native_ui {
+        return ctrl_ok_raw("{\"opened\":true}")
+    }
+    let ok = open_external_url(url)
+    ctrl_ok_raw(if ok { "{\"opened\":true}" } else { "{\"opened\":false}" })
+}
+
+priv fn rpc_reveal_in_finder(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { WebViewSys } {
+    let path = match ctrl_param_str(params, "path") {
+        .Some(p) if !p.trim().is_empty() => p.trim().clone()
+        _ => std.sync.Shared.with_mutex(eng.state) { mut st => match st.config_path { .Some(cp) => cp.clone(), .None => "" } }
+    }
+    if path.is_empty() {
+        return ctrl_err("not_found", "No config file path is configured.")
+    }
+    let revealed = if runtime.native_ui && std.os.target() is .MacOs {
+        let pb: [u8] = path
+        WebViewSys.reveal_in_finder(pb) == 0i32
+    } else {
+        false
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"revealed\":")
+    buf.push_str(if revealed { "true" } else { "false" })
+    buf.push_str(",\"path\":")
+    std.json.push_str(mut buf, path)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_install_cli_symlink(
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { DaemonIpcSys } {
+    let force = ctrl_param_bool(params, "force") ?? false
+    let tgt = runtime.executable_path.trim()
+    if tgt.is_empty() {
+        return ctrl_err("io_error", "target executable path is empty")
+    }
+    if runtime.home_dir.is_empty() {
+        return ctrl_err("io_error", "HOME directory is unavailable")
+    }
+    let dst = "${runtime.home_dir}/.local/bin/hemogoblin"
+    let tb: [u8] = tgt
+    let lb: [u8] = dst
+    let rc = DaemonIpcSys.install_cli_symlink(tb, lb, if force { 1i32 } else { 0i32 })
+    if rc == 0i32 {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"installed\":true,\"path\":")
+        std.json.push_str(mut buf, dst)
+        buf.push_byte('}')
+        ctrl_ok_raw(buf.to_str() ?? "{}")
+    } else if rc == -2i32 {
+        ctrl_err("conflict", "'$dst' already exists as a regular file (enable force to replace it with a symlink)")
+    } else {
+        ctrl_err("io_error", "failed to install CLI symlink at '$dst'")
+    }
+}
+
+priv fn rpc_move_to_applications(runtime: ControlRuntime) -> str needs { WebViewSys } {
+    if !runtime.native_ui || !(std.os.target() is .MacOs) {
+        return ctrl_ok_raw("{\"moved\":false,\"destination\":null,\"message\":\"Move to Applications is available in the packaged macOS app.\"}")
+    }
+    let raw = std.buf.filled<u8>(4096u64, 0u8)
+    let out = std.buf.slice_u8_mut(mut raw, 0u64, 4096u64)
+    let n = WebViewSys.move_to_applications(mut out)
+    if n == 0i64 {
+        return ctrl_ok_raw("{\"moved\":false,\"destination\":null,\"message\":\"Hemogoblin is already in Applications.\"}")
+    }
+    if n < 0i64 {
+        return ctrl_err("io_error", "Could not copy Hemogoblin.app into Applications. Drag it to Applications manually.")
+    }
+    let dest = out[0..n.to_u64()].to_str() ?? ""
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"moved\":true,\"destination\":")
+    std.json.push_str(mut buf, dest)
+    buf.push_str(",\"message\":")
+    std.json.push_str(mut buf, "Copied Hemogoblin to $dest. Relaunch from Applications to finish.")
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_check_for_updates(runtime: ControlRuntime) -> str needs { http.Client } {
+    let release_url = "https://github.com/MohMaya/hemogoblin/releases"
+    let latest_ver: Option<str> = .None
+    let update_available = false
+    let msg = "You’re running Hemogoblin v$VERSION."
+
+    if runtime.allow_network_probe {
+        let opts = http.RequestOptions {
+            headers: [
+                ("User-Agent", "hemogoblin/$VERSION"),
+                ("Accept", "application/vnd.github+json"),
+            ]
+        }
+        match try http.Client.get("https://api.github.com/repos/MohMaya/hemogoblin/releases/latest", opts) {
+            .Ok(resp) if resp.status == 200u16 => {
+                if (try std.text.from_utf8_slice(resp.body.view_of())) is .Ok(txt) {
+                    if (try std.json.Doc.parse(txt)) is .Ok(doc) {
+                        let root = doc.root()
+                        if root.get("tag_name") is .Some(tv) {
+                            if tv.as_str() is .Some(tag) {
+                                let clean = if tag.starts_with("v") { tag[1..tag.len()].clone() } else { tag }
+                                latest_ver = .Some(clean.clone())
+                                if clean != VERSION {
+                                    update_available = true
+                                    msg = "Hemogoblin v$clean is available (you have v$VERSION)."
+                                }
+                            }
+                        }
+                        if root.get("html_url") is .Some(hv) {
+                            if hv.as_str() is .Some(u) && u.starts_with("https://") {
+                                release_url = u
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                msg = "Running Hemogoblin v$VERSION (could not check GitHub releases right now)."
+            }
+        }
+    }
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"current_version\":")
+    std.json.push_str(mut buf, VERSION)
+    buf.push_str(",\"latest_version\":")
+    ctrl_push_opt_str(mut buf, latest_ver)
+    buf.push_str(",\"update_available\":")
+    buf.push_str(if update_available { "true" } else { "false" })
+    buf.push_str(",\"release_url\":")
+    std.json.push_str(mut buf, release_url)
+    buf.push_str(",\"message\":")
+    std.json.push_str(mut buf, msg)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_reload_config(
+    eng: GatewayEngine,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let path_opt = std.sync.Shared.with_mutex(eng.state) { mut st => st.config_path.clone() }
+    let .Some(path) = path_opt else {
+        return ctrl_err("not_found", "No config file path is loaded.")
+    }
+    let ok = eng.reload_from_disk_with_env(path, runtime.parent_env)
+    let err_opt = std.sync.Shared.with_mutex(eng.state) { mut st => st.last_reload_error.clone() }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"reloaded\":")
+    buf.push_str(if ok { "true" } else { "false" })
+    buf.push_str(",\"error\":")
+    ctrl_push_opt_str(mut buf, err_opt)
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+// ============================================================================
+// Central Control Plane JSON-RPC Dispatcher
+// ============================================================================
+
+/// Dispatches one typed JSON-RPC control request (`{"method": "...", "params": {...}}`)
+/// and returns the exact response envelope JSON (`{"ok": true, "result": ...}` or `{"ok": false, "error": ...}`).
+pub fn dispatch_control_rpc(
+    eng: GatewayEngine,
+    raw_json: str,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+    let doc = match try std.json.Doc.parse(raw_json.trim()) {
+        .Ok(d) => d
+        .Err(_) => return ctrl_err("invalid_params", "Invalid JSON payload.")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return ctrl_err("invalid_params", "RPC request must be a JSON object.")
+    }
+    let method = match root.get("method") {
+        .Some(m) => (m.as_str() ?? "").trim().clone()
+        .None => ""
+    }
+    if method.is_empty() {
+        return ctrl_err("invalid_params", "RPC request requires a non-empty 'method'.")
+    }
+    let empty_doc = match try std.json.Doc.parse("{}") {
+        .Ok(d) => d
+        .Err(_) => return ctrl_err("internal_error", "Failed to initialize empty params object.")
+    }
+    let params = match root.get("params") {
+        .Some(p) if p.is_object() => p
+        _ => empty_doc.root()
+    }
+
+    let dbg_on = eng.is_debug_enabled()
+    let sp = DebugSpan.begin(dbg_on)
+    let reply = match method {
+        "get_bootstrap" => rpc_get_bootstrap(eng, runtime)
+        "get_diagnostics" => rpc_get_diagnostics(eng)
+        "list_clients" => rpc_list_clients(eng, params, runtime)
+        "preview_client_sync" => rpc_preview_client_sync(eng, params, runtime)
+        "connect_client" => rpc_connect_client(eng, params, runtime)
+        "disconnect_client" => rpc_disconnect_client(eng, params, runtime)
+        "restore_client_backup" => rpc_restore_client_backup(eng, params, runtime)
+        "import_client_servers" => rpc_import_client_servers(eng, params, runtime)
+        "list_connections" => rpc_list_connections(eng)
+        "probe_url" => rpc_probe_url(params, runtime)
+        "test_server_connection" => rpc_test_server_connection(eng, params, runtime)
+        "add_server" => rpc_add_server(eng, params, runtime)
+        "add_server_account" => rpc_add_server_account(eng, params, runtime)
+        "update_server" => rpc_update_server(eng, params, runtime)
+        "delete_server" => rpc_delete_server(eng, params, runtime)
+        "undo_last_config_change" => rpc_undo_last_config_change(eng, runtime)
+        "toggle_server" => rpc_toggle_server(eng, params, runtime)
+        "restart_server" => rpc_restart_server(eng, params, runtime)
+        "repair_server_command" => rpc_repair_server_command(eng, params, runtime)
+        "start_oauth" => rpc_start_oauth(eng, params, runtime)
+        "get_oauth_link" => rpc_get_oauth_link(eng, params, runtime)
+        "sign_out_oauth" => rpc_sign_out_oauth(eng, params, runtime)
+        "list_tools" => rpc_list_tools(eng, params)
+        "toggle_tool" => rpc_toggle_tool(eng, params)
+        "set_server_tools_bulk" => rpc_set_server_tools_bulk(eng, params)
+        "approve_tool_schema" => rpc_approve_tool_schema(eng, params)
+        "invoke_tool_playground" => rpc_invoke_tool_playground(eng, params)
+        "list_profiles" => rpc_list_profiles(eng)
+        "upsert_profile" => rpc_upsert_profile(eng, params)
+        "delete_profile" => rpc_delete_profile(eng, params)
+        "list_activity" => rpc_list_activity(eng, params)
+        "replay_activity" => rpc_replay_activity(eng, params)
+        "clear_activity" => rpc_clear_activity(eng)
+        "update_settings" => rpc_update_settings(eng, params, runtime)
+        "list_catalog" => rpc_list_catalog(eng)
+        "pick_folder" => rpc_pick_folder(params, runtime)
+        "open_external" => rpc_open_external(params, runtime)
+        "reveal_in_finder" => rpc_reveal_in_finder(eng, params, runtime)
+        "install_cli_symlink" => rpc_install_cli_symlink(params, runtime)
+        "move_to_applications" => rpc_move_to_applications(runtime)
+        "check_for_updates" => rpc_check_for_updates(runtime)
+        "reload_config" => rpc_reload_config(eng, runtime)
+        other => ctrl_err("not_found", "Unknown control RPC method '$other'.")
+    }
+    if dbg_on {
+        let is_err = reply.starts_with("{\"ok\":false")
+        eng.record_debug("control", "control.rpc", method, if is_err { "error" } else { "ok" }, sp.finish(), "in_process")
+    }
+    reply
+}
+
+// ============================================================================
+// Event-Driven Push Payloads & Native Popover Snapshot Builder
+// ============================================================================
+
+/// Builds the lightweight JSON payload consumed by the native macOS `NSPopover`.
+pub fn build_popover_state_json(eng: GatewayEngine) -> str {
+    let snap = eng.snapshot_for_http()
+    let attention = ctrl_collect_attention_items(snap)
+    let recent_err: Option<str> = .None
+    for tr in snap.traffic {
+        if tr.status != .Ok {
+            let em = tr.error_message ?? tr.response_preview
+            recent_err = .Some("${tr.target}: ${truncate_utf8(em, 120u64)}")
+            break
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"listening\":")
+    buf.push_str(if snap.listening { "true" } else { "false" })
+    buf.push_str(",\"active_tools\":")
+    buf.push_u64(snap.routes.context.active_tools)
+    buf.push_str(",\"needs_attention_count\":")
+    buf.push_u64(attention.len())
+    buf.push_str(",\"mcp_url\":")
+    std.json.push_str(mut buf, snap.client_url())
+    buf.push_str(",\"default_profile\":")
+    std.json.push_str(mut buf, ctrl_effective_default_profile_name(snap.config))
+    buf.push_str(",\"recent_error\":")
+    ctrl_push_opt_str(mut buf, recent_err)
+    buf.push_str(",\"profiles\":[")
+    let has_def = false
+    for p in snap.config.profiles { if p.name == "default" { has_def = true; break } }
+    let p_cnt: u64 = 0u64
+    if !has_def {
+        buf.push_str("{\"name\":\"default\",\"display_name\":\"Default\"}")
+        p_cnt += 1u64
+    }
+    for p in snap.config.profiles {
+        if p_cnt > 0u64 { buf.push_byte(',') }
+        let dn = if p.display_name.trim().is_empty() { p.name.clone() } else { p.display_name.clone() }
+        buf.push_str("{\"name\":")
+        std.json.push_str(mut buf, p.name)
+        buf.push_str(",\"display_name\":")
+        std.json.push_str(mut buf, dn)
+        buf.push_byte('}')
+        p_cnt += 1u64
+    }
+    buf.push_str("],\"attention\":[")
+    for i in 0..std.num.min(attention.len(), 3u64) {
+        if i > 0u64 { buf.push_byte(',') }
+        let a = attention[i]
+        buf.push_str("{\"title\":")
+        std.json.push_str(mut buf, a.title)
+        buf.push_str(",\"action\":")
+        std.json.push_str(mut buf, a.action)
+        buf.push_str(",\"server_id\":")
+        ctrl_push_opt_str(mut buf, a.server_id)
+        buf.push_byte('}')
+    }
+    buf.push_str("],\"servers\":[")
+    for i in 0..snap.config.servers.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let s = snap.config.servers[i]
+        let st_k = match snap.statuses.get_view(s.id) {
+            .Some(v) => ctrl_status_kind_str(v.to_owned())
+            .None => "stopped"
+        }
+        buf.push_str("{\"id\":")
+        std.json.push_str(mut buf, s.id)
+        buf.push_str(",\"name\":")
+        std.json.push_str(mut buf, s.name)
+        buf.push_str(",\"account\":")
+        ctrl_push_opt_str(mut buf, s.account)
+        buf.push_str(",\"enabled\":")
+        buf.push_str(if s.enabled { "true" } else { "false" })
+        buf.push_str(",\"status\":")
+        std.json.push_str(mut buf, st_k)
+        buf.push_byte('}')
+    }
+    buf.push_str("]}")
+    buf.to_str() ?? "{}"
+}
+
+/// Builds the `"state_changed"` push event JSON envelope emitted over WKWebView and `--web` SSE.
+pub fn build_state_changed_event_json(eng: GatewayEngine) -> str {
+    let snap = eng.snapshot_for_http()
+    let attention = ctrl_collect_attention_items(snap)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"event\":\"state_changed\",\"payload\":{\"revision\":")
+    buf.push_u64(snap.revision)
+    buf.push_str(",\"catalog_revision\":")
+    buf.push_u64(snap.catalog_revision)
+    buf.push_str(",\"event_revision\":")
+    buf.push_u64(snap.event_revision)
+    buf.push_str(",\"needs_attention_count\":")
+    buf.push_u64(attention.len())
+    buf.push_str(",\"active_tools\":")
+    buf.push_u64(snap.routes.context.active_tools)
+    buf.push_str(",\"listening\":")
+    buf.push_str(if snap.listening { "true" } else { "false" })
+    buf.push_str("}}")
+    buf.to_str() ?? "{\"event\":\"state_changed\",\"payload\":{}}"
+}
+
+/// Builds an `"activity_appended"` push event envelope if any traffic entries arrived after `last_seq`.
+pub fn build_activity_delta_event_json(eng: GatewayEngine, last_seq: u64) -> Option<(u64, str)> {
+    let (entries, cfg) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        (st.traffic.snapshot_since(last_seq), st.config.clone_val())
+    }
+    if entries.is_empty() {
+        return .None
+    }
+    let newest = entries[0].seq
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"event\":\"activity_appended\",\"payload\":{\"latest_seq\":")
+    buf.push_u64(newest)
+    buf.push_str(",\"entries\":[")
+    for i in 0..entries.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        ctrl_push_activity_entry(mut buf, cfg, entries[i])
+    }
+    buf.push_str("]}}")
+    .Some((newest, buf.to_str() ?? "{}"))
+}
+
+// ============================================================================
+// Production macOS WKWebView + NSPopover Desktop Shell Runner
+// ============================================================================
+
+priv fn ctrl_rpc_worker_loop(
+    eng: GatewayEngine,
+    runtime: ControlRuntime,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+    provide {
+        tls.awslc.Live,
+        SafeHttpClientFetch,
+    } {
+        let cap: u64 = 65536u64
+        let raw = std.buf.filled<u8>(cap, 0u8)
+        while !eng.should_stop() {
+            let req_id: u64 = 0u64
+            let out_len: u64 = 0u64
+            let slice = std.buf.slice_u8_mut(mut raw, 0u64, cap)
+            let rc = WebViewSys.recv_rpc(mut req_id, mut slice, mut out_len, 250i32)
+            if rc == -1i32 {
+                break
+            }
+            if rc == 0i32 {
+                continue
+            }
+            if rc == -2i32 {
+                let needed = if out_len > cap { out_len + 1024u64 } else { cap * 2u64 }
+                if needed > 4_194_304u64 {
+                    let err_json = ctrl_err("invalid_params", "RPC payload exceeds 4 MiB limit.")
+                    let eb: [u8] = err_json
+                    let _ = WebViewSys.reply_rpc(req_id, 1i32, eb)
+                    continue
+                }
+                cap = needed
+                raw = std.buf.filled<u8>(cap, 0u8)
+                continue
+            }
+            if rc == 1i32 {
+                let payload_str = match try slice[0..out_len].to_str() {
+                    .Ok(s) => s
+                    .Err(_) => ""
+                }
+                let response = dispatch_control_rpc(eng, payload_str, runtime)
+                let rb: [u8] = response
+                let _ = WebViewSys.reply_rpc(req_id, 1i32, rb)
+            }
+        }
+    }
+}
+
+priv fn ctrl_push_worker_loop(
+    eng: GatewayEngine,
+) needs { std.sys.Clock, DaemonIpcSys, WebViewSys } {
+    let sub = eng.subscribe_events(64u64)
+    let last_rev: u64 = 0u64
+    let last_activity_seq: u64 = 0u64
+    let prev_oauth_sig: Map<str, str> = Map.new()
+
+    // Initial popover push immediately on launch.
+    let init_pop = build_popover_state_json(eng)
+    let init_pb: [u8] = init_pop
+    let _ = WebViewSys.update_popover(init_pb)
+
+    while !eng.should_stop() {
+        if DaemonIpcSys.stop_signal_received() != 0i32 {
+            eng.request_stop()
+            WebViewSys.stop()
+            break
+        }
+        // Pure event-driven wake via WakeHub; fall back to 150ms only while OAuth login is in flight
+        // so background OAuth URLs push instantaneously without idle polling.
+        let any_authorizing = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            let active = false
+            for (_, v) in st.statuses.entries() {
+                if v is .Authorizing { active = true; break }
+            }
+            active
+        }
+        let wait_ns: u64 = if any_authorizing { 150_000_000u64 } else { 1_000_000_000u64 }
+        let _ = sub.recv_timeout(wait_ns)
+        // Drain any coalesced wake bursts.
+        while sub.try_recv() is .Ok(_) {}
+        if eng.should_stop() {
+            WebViewSys.stop()
+            break
+        }
+
+        let cur_rev = std.sync.Shared.with_mutex(eng.state) { mut st => st.revision + st.event_revision }
+        if cur_rev == last_rev {
+            continue
+        }
+        last_rev = cur_rev
+
+        // 1. Always refresh lightweight native NSPopover state.
+        let pop_json = build_popover_state_json(eng)
+        let pop_b: [u8] = pop_json
+        let _ = WebViewSys.update_popover(pop_b)
+
+        // 2. Push events to WKWebView only when window is open.
+        if WebViewSys.is_open() != 0i32 {
+            let st_ev = build_state_changed_event_json(eng)
+            let st_b: [u8] = st_ev
+            let _ = WebViewSys.emit_event(st_b)
+
+            if build_activity_delta_event_json(eng, last_activity_seq) is .Some((new_seq, act_ev)) {
+                last_activity_seq = new_seq
+                let act_b: [u8] = act_ev
+                let _ = WebViewSys.emit_event(act_b)
+            }
+
+            // Emit oauth_update events when any server's auth status or auth_url transitions.
+            let snap = eng.snapshot_for_http()
+            for s in snap.config.servers {
+                let st_k = match snap.statuses.get_view(s.id) {
+                    .Some(v) => ctrl_status_kind_str(v.to_owned())
+                    .None => "stopped"
+                }
+                let auth_v: ServerAuthInfo = match snap.auth.get_view(s.id) {
+                    .Some(a) => a.to_owned()
+                    .None => ServerAuthInfo {}
+                }
+                let auth_k = ctrl_auth_status_str(auth_v.status)
+                let aurl: Option<str> = match auth_v.status {
+                    .Authorizing { auth_url } if !auth_url.is_empty() => .Some(auth_url)
+                    _ => .None
+                }
+                let sig = "$st_k|$auth_k|${aurl ?? ""}|${auth_v.last_error ?? ""}"
+                let changed = match prev_oauth_sig.get_view(s.id) {
+                    .Some(old) => old != sig
+                    .None => auth_v.kind == .OAuth && (auth_k == "authorizing" || auth_k == "needs_auth" || auth_k == "authenticated")
+                }
+                if changed {
+                    prev_oauth_sig.insert(s.id.clone(), sig)
+                    let eb = std.bytes.Bytes.new()
+                    eb.push_str("{\"event\":\"oauth_update\",\"payload\":{\"server_id\":")
+                    std.json.push_str(mut eb, s.id)
+                    eb.push_str(",\"status\":")
+                    std.json.push_str(mut eb, st_k)
+                    eb.push_str(",\"auth_status\":")
+                    std.json.push_str(mut eb, auth_k)
+                    eb.push_str(",\"auth_url\":")
+                    ctrl_push_opt_str(mut eb, aurl)
+                    eb.push_str(",\"message\":")
+                    ctrl_push_opt_str(mut eb, auth_v.last_error)
+                    eb.push_str("}}")
+                    if (try eb.to_str()) is .Ok(ev_s) {
+                        let ev_bytes: [u8] = ev_s
+                        let _ = WebViewSys.emit_event(ev_bytes)
+                    }
+                }
+            }
+        }
+    }
+    if eng.should_stop() {
+        WebViewSys.stop()
+    }
+    std.sync.Channel.release(move sub)
+}
+
+priv fn ctrl_http_worker_entry(
+    e: GatewayEngine,
+    req_a: bool,
+    tok: Option<str>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } {
+    provide {
+        tls.awslc.Live,
+        SafeHttpClientFetch,
+    } {
+        let err_msg: Option<str> = try {
+            serve_gateway_http(e, .None, true, req_a, tok)?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, path: ep_p } => Option.Some("Could not start gateway at $ep_p ($kind).")
+            http.RouteConflict.Duplicate { .. }
+                | http.RouteConflict.AmbiguousParam { .. }
+                | http.RouteConflict.AmbiguousAffix { .. }
+                | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. }
+                | http.RouteConflict.BacktrackLimitExceeded { .. } => Option.Some("HTTP route conflict")
+            mcp.Error { message, .. } => Option.Some("MCP server error: $message")
+            mcp.http.Error { message, .. } => Option.Some("MCP HTTP error: $message")
+        }
+        if err_msg is .Some(msg) && !e.should_stop() {
+            std.sys.Stdio.eprintln("hemogoblin http worker: $msg")
+            std.sync.Shared.with_mutex(e.state) { mut st =>
+                st.listening = false
+                st.listener_error = .Some(msg)
+                st.revision += 1
+                st.event_revision += 1
+            }
+            e.notify_change()
+        }
+    }
+}
+
+priv fn ctrl_watch_worker_entry(
+    worker: GatewayEngine,
+    path_opt: Option<str>,
+    env: Map<str, str>,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    provide {
+        std.tasks.PoolTasks,
+        tls.awslc.Live,
+        SafeHttpClientFetch,
+    } {
+        worker.drain_connections(env)
+        if path_opt is .Some(file) && !worker.should_stop() {
+            run_watch_worker(worker, file, env)
+        }
+    }
+}
+
+/// Launches the production macOS WKWebView + native NSPopover desktop shell alongside
+/// the Streamable HTTP gateway, config watcher, in-process RPC thread, and WakeHub push bridge.
+pub fn run_desktop_webview_ui(
+    eng: GatewayEngine,
+    config_path: Option<str>,
+    runtime: ControlRuntime,
+    require_auth: bool = false,
+    explicit_bearer_token: Option<str> = .None,
+) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+    // Enable per-server desktop worker IMMEDIATELY on launch (eliminates 15s global UI lockout!).
+    eng.enable_desktop_worker()
+    eng.load_tool_hashes()
+
+    // Start Streamable HTTP gateway thread (ZERO TCP control mutation endpoints by default!).
+    let http_eng = eng.share()
+    let http_tok = explicit_bearer_token.clone()
+    let http_spawned = std.sys.Thread.spawn((move http_eng, require_auth, http_tok)) { move tup =>
+        let (e, req_a, tok) = move tup
+        ctrl_http_worker_entry(e, req_a, tok)
+        e.release()
+    }
+    let http_thread: Option<std.sys.Thread<()>> = match move http_spawned {
+        .Ok(t) => .Some(move t)
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: (e, _, _), .. } = move err
+            e.release()
+            .None
+        }
+    }
+
+    // Start background discovery + config hot-reload watcher thread.
+    let watch_eng = eng.share()
+    let watch_path = config_path.clone()
+    let watch_env = snapshot_env()
+    let watch_spawned = std.sys.Thread.spawn((move watch_eng, watch_path, watch_env)) { move tup =>
+        let (worker, path_opt, env) = move tup
+        ctrl_watch_worker_entry(worker, path_opt, env)
+        worker.release()
+    }
+    let watch_thread: Option<std.sys.Thread<()>> = match move watch_spawned {
+        .Ok(t) => .Some(move t)
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: (e, _, _), .. } = move err
+            e.release()
+            .None
+        }
+    }
+
+    // Initialize macOS AppKit + WKWebView shell + native NSPopover on main thread.
+    let (init_theme, init_hide_dock) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        (ctrl_theme_str(st.config.gateway.theme), st.config.gateway.hide_dock_when_closed)
+    }
+    let _ = WebViewSys.init()
+    apply_macos_app_icon()
+    let theme_b: [u8] = init_theme
+    let _ = WebViewSys.set_appearance(theme_b)
+    let _ = WebViewSys.set_hide_dock_when_closed(if init_hide_dock { 1i32 } else { 0i32 })
+    let _ = WebViewSys.install_status_popover()
+
+    // Start in-process RPC worker thread and WakeHub push bridge thread.
+    let rpc_eng = eng.share()
+    let rpc_rt = runtime.clone_val()
+    let rpc_spawned = std.sys.Thread.spawn((move rpc_eng, rpc_rt)) { move tup =>
+        let (e, rt) = move tup
+        ctrl_rpc_worker_loop(e, rt)
+        e.release()
+    }
+    let rpc_thread: Option<std.sys.Thread<()>> = match move rpc_spawned {
+        .Ok(t) => .Some(move t)
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: (e, _), .. } = move err
+            e.release()
+            .None
+        }
+    }
+
+    let push_eng = eng.share()
+    let push_spawned = std.sys.Thread.spawn(move push_eng) { move e =>
+        ctrl_push_worker_loop(e)
+        e.release()
+    }
+    let push_thread: Option<std.sys.Thread<()>> = match move push_spawned {
+        .Ok(t) => .Some(move t)
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: e, .. } = move err
+            e.release()
+            .None
+        }
+    }
+
+    // Open main window unless launched quietly as a macOS Login Item or already stopping.
+    if !eng.should_stop() && WebViewSys.quit_requested() == 0i32 && WebViewSys.was_login_launch() == 0i32 {
+        let _ = WebViewSys.open()
+    }
+
+    // Run AppKit main event loop until Cmd+Q / Quit / SIGTERM.
+    if !eng.should_stop() && WebViewSys.quit_requested() == 0i32 {
+        WebViewSys.run()
+    }
+
+    // Clean ordered shutdown across all worker threads.
+    eng.request_stop()
+    eng.notify_change()
+    WebViewSys.stop()
+    if move rpc_thread is .Some(t) { std.sys.Thread.join(move t) }
+    if move push_thread is .Some(t) { std.sys.Thread.join(move t) }
+    if move http_thread is .Some(t) { std.sys.Thread.join(move t) }
+    if move watch_thread is .Some(t) { std.sys.Thread.join(move t) }
+    eng.shutdown_oauth_all()
+    0u8
+}

@@ -2,7 +2,7 @@ PATH := $(HOME)/.blood/bin:$(PATH)
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
-.PHONY: help check lint test build dev app run serve inspect debug debug-serve debug-profile debug-events bench profile smoke smoke-accessibility smoke-opencode test-login dmg candidate submission-archive release-archive verify-dmg distribution-check clean
+.PHONY: help check lint test build dev app run serve inspect debug debug-serve debug-profile debug-events bench profile web-build web-test web-typecheck smoke smoke-accessibility smoke-opencode test-login dmg candidate submission-archive release-archive verify-dmg distribution-check clean
 
 help:
 	@echo "Hemogoblin targets (primary: Apple Silicon macOS arm64):"
@@ -21,8 +21,11 @@ help:
 	@echo "  make debug-events   Pretty-print GET /api/debug/events"
 	@echo "  make bench          Run Blood hot-path microbenchmarks"
 	@echo "  make profile        Run Blood allocation/line profiler on --help"
-	@echo "  make smoke-opencode       Verify clipboard setup in OpenCode v2 on macOS"
-	@echo "  make smoke-accessibility  Check the menu bar, dialogs and background gateway on macOS"
+	@echo "  make web-build      Install deps and build web/ UI bundle (web/dist/)"
+	@echo "  make web-test       Run web/ frontend unit & contrast tests"
+	@echo "  make web-typecheck  Type-check web/ frontend with TypeScript"
+	@echo "  make smoke-opencode       [deprecated] Legacy Blood UI OpenCode clipboard check"
+	@echo "  make smoke-accessibility  [deprecated] Legacy Blood UI accessibility check (replaced by make web-test & make smoke)"
 	@echo "  make smoke          Test local stdio, HTTP, and OAuth account flows"
 	@echo "  make dmg            Build and test target/local/Hemogoblin.dmg"
 	@echo "  make verify-dmg     Verify a signed, stapled disk image and write its checksum"
@@ -91,6 +94,15 @@ bench:
 
 profile:
 	blood profile hemogoblin.main --alloc --lines -- --help
+
+web-build:
+	cd web && bun install --frozen-lockfile && bun run build
+
+web-test:
+	cd web && bun test
+
+web-typecheck:
+	cd web && bun run typecheck
 
 smoke: build
 	python3 scripts/smoke.py target/hemogoblin

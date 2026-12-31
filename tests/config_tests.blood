@@ -190,4 +190,236 @@ test "Listener configuration rejects unsupported addresses and unrouteable paths
     assert (try parse_toml("[gateway]\nendpoint = \"/tools list\"")).is_err()
     let valid = parse_toml("[gateway]\nhost = \"localhost\"\nendpoint = \"/team/tools\"")?
     assert valid.gateway.endpoint == "/team/tools"
+    let v6 = parse_toml("[gateway]\nhost = \"::1\"\nendpoint = \"/mcp\"")?
+    assert v6.gateway.host == "::1"
+    assert is_loopback_bind_host("::1")
+    assert is_loopback_bind_host("[::1]")
+    assert is_loopback_bind_host("127.0.0.1")
+    assert !is_loopback_bind_host("0.0.0.0")
+    assert !is_loopback_bind_host("192.168.1.10")
+}
+
+test "schema_version, strict validation, transport enum, separator, and unknown key warnings" {
+    // Unversioned configs default cleanly to schema_version = 1.
+    let unversioned = parse_toml("[gateway]\nport = 7420\n")?
+    assert unversioned.schema_version == 1u32
+
+    // Explicit schema_version = 1 passes; unsupported version fails.
+    let v1 = parse_toml("schema_version = 1\n[gateway]\nport = 7420\n")?
+    assert v1.schema_version == 1u32
+    assert (try parse_toml("schema_version = 99\n")).is_err()
+
+    // Strict timeout & message size validation.
+    assert (try parse_toml("[gateway]\nstartup_timeout_ms = 0\n")).is_err()
+    assert (try parse_toml("[gateway]\ncall_timeout_ms = 0\n")).is_err()
+    assert (try parse_toml("[gateway]\nmax_message_bytes = 0\n")).is_err()
+    assert (try parse_toml("[gateway]\nstartup_timeout_ms = -5\n")).is_err()
+
+    // Strict transport enum (no silent fallback to stdio on typo like "htpp").
+    assert (try parse_toml("[servers.bad]\ntransport = \"htpp\"\nurl = \"https://example.com/mcp\"\n")).is_err()
+    assert (try parse_toml("[servers.bad]\ntransport = \"grpc\"\ncommand = \"foo\"\n")).is_err()
+
+    // Strict server ID validation (untrimmed or whitespace/slash rejected).
+    assert (try parse_toml("[servers.\" bad \"]\ncommand = \"echo\"\n")).is_err()
+    assert (try parse_toml("[servers.\"a/b\"]\ncommand = \"echo\"\n")).is_err()
+
+    // Separator validation.
+    assert is_valid_separator("__")
+    assert is_valid_separator("-")
+    assert is_valid_separator("a_1")
+    assert !is_valid_separator("")
+    assert !is_valid_separator(" ")
+    assert !is_valid_separator("@")
+    assert !is_valid_separator("::")
+    assert (try parse_toml("[gateway]\nseparator = \" \"\n")).is_err()
+    assert (try parse_toml("[gateway]\nseparator = \"@\"\n")).is_err()
+    assert (try parse_toml("[gateway]\nseparator = \"\"\n")).is_err()
+
+    // Unknown TOML keys emit warnings without breaking load.
+    let (cfg_w, warnings) = parse_toml_with_warnings(r#"
+unknown_root = true
+[gateway]
+port = 7420
+separator = "::"
+bogus_gw_key = 123
+[servers.demo]
+command = "echo"
+bogus_srv_key = "hi"
+"#)?
+    assert cfg_w.servers.len() == 1u64
+    assert warnings.len() >= 4u64
+}
+
+test "escape_toml_str escapes C0 and DEL control bytes and preserves UTF-8" {
+    let raw = "a\"b\\c\nd\re\tf\u{0000}\u{0001}\u{001F}\u{007F}héllo"
+    let esc = escape_toml_str(raw)
+    assert esc.contains("\\\"")
+    assert esc.contains("\\\\")
+    assert esc.contains("\\n")
+    assert esc.contains("\\r")
+    assert esc.contains("\\t")
+    assert esc.contains("\\u0000")
+    assert esc.contains("\\u0001")
+    assert esc.contains("\\u001F")
+    assert esc.contains("\\u007F")
+    assert esc.contains("héllo")
+}
+
+test "is_secret_header_name detects expanded sensitive header patterns" {
+    for h in [
+        "Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie",
+        "X-API-Key", "X-Auth-User", "X-Session-Id", "X-Webhook-Signature",
+        "X-Hmac-Sha256", "X-Db-Password", "X-Client-Credential", "X-Access-Token",
+    ] {
+        assert is_secret_header_name(h)
+    }
+    assert !is_secret_header_name("X-Tenant")
+    assert !is_secret_header_name("Accept")
+    assert !is_secret_header_name("Content-Type")
+}
+
+test "Profiles schema and new gateway/OAuth settings round-trip in TOML and JSON" {
+    let input = r#"
+schema_version = 1
+default_profile = "work"
+
+[gateway]
+host = "127.0.0.1"
+port = 7420
+auth_token_required = true
+hide_dock_when_closed = true
+open_at_login_prompted = true
+
+[servers.linear]
+name = "Linear"
+transport = "http"
+url = "https://mcp.linear.app/mcp"
+oauth_client_metadata_url = "https://hemogoblin.dev/client-metadata.json"
+oauth_redirect_port = 8765
+
+[servers.fs]
+name = "Filesystem"
+transport = "stdio"
+command = "npx"
+
+[profiles.work]
+display_name = "Work"
+mode = "explicit"
+servers = ["linear"]
+allow_tools = ["list_*", "get_*"]
+deny_tools = ["delete_*"]
+disabled_tools = ["archive_issue"]
+
+[profiles.focus]
+display_name = "Focus"
+mode = "dynamic"
+servers = ["fs"]
+"#
+    let cfg = parse_toml(input)?
+    assert cfg.schema_version == 1u32
+    assert cfg.default_profile == .Some("work")
+    assert cfg.gateway.auth_token_required
+    assert cfg.gateway.hide_dock_when_closed
+    assert cfg.gateway.open_at_login_prompted
+    assert cfg.servers[0].oauth_client_metadata_url == .Some("https://hemogoblin.dev/client-metadata.json")
+    assert cfg.servers[0].oauth_redirect_port == .Some(8765u16)
+    assert cfg.profiles.len() == 2u64
+    assert cfg.profiles[0].name == "work"
+    assert cfg.profiles[0].mode == .Explicit
+    assert cfg.profiles[1].mode == .Dynamic
+
+    // Round-trip through TOML and JSON.
+    let reparsed_toml = parse_toml(encode_toml(cfg))?
+    assert reparsed_toml.default_profile == .Some("work")
+    assert reparsed_toml.profiles.len() == 2u64
+    assert reparsed_toml.servers[0].oauth_redirect_port == .Some(8765u16)
+    assert reparsed_toml.gateway.auth_token_required
+
+    let reparsed_json = parse_json(encode_json(cfg))?
+    assert reparsed_json.default_profile == .Some("work")
+    assert reparsed_json.profiles.len() == 2u64
+    assert reparsed_json.servers[0].oauth_client_metadata_url == .Some("https://hemogoblin.dev/client-metadata.json")
+
+    // Profile projection filters servers and merges tool restrictions.
+    let proj = cfg.apply_profile(.Some("work"))
+    assert proj.servers.len() == 1u64
+    assert proj.servers[0].id == "linear"
+    assert proj.servers[0].filters.deny_tools.contains("delete_*")
+    assert proj.servers[0].filters.disabled_tools.contains("archive_issue")
+
+    // Zero-profile config has implicit default profile.
+    let empty_cfg = GatewayConfig.default()
+    let eff = empty_cfg.effective_profile(.None)
+    assert eff is .Some(p) && p.name == "default"
+}
+
+test "effective_profile synthesizes implicit default when named profiles exist without [profiles.default]" {
+    let raw = r#"
+[servers.linear]
+name = "Linear"
+transport = "http"
+url = "https://mcp.linear.app/mcp"
+
+[profiles.compact]
+display_name = "Compact"
+mode = "dynamic"
+servers = ["linear"]
+"#
+    let cfg = parse_toml(raw)?
+    assert cfg.profiles.len() == 1u64
+    assert cfg.default_profile.is_none()
+
+    // Explicit request for "default" must synthesize implicit default even when [profiles.compact] exists!
+    let eff_explicit = cfg.effective_profile(.Some("default"))
+    assert eff_explicit is .Some(p) && p.name == "default" && p.display_name == "Default" && p.mode == .Explicit
+
+    // Omitted profile also resolves to implicit default.
+    let eff_none = cfg.effective_profile(.None)
+    assert eff_none is .Some(p) && p.name == "default" && p.mode == .Explicit
+
+    // Named profile still resolves normally, and unknown profile still returns .None.
+    let eff_compact = cfg.effective_profile(.Some("compact"))
+    assert eff_compact is .Some(p) && p.name == "compact" && p.mode == .Dynamic
+    assert cfg.effective_profile(.Some("nonexistent")).is_none()
+
+    // Explicit default_profile = "default" with only [profiles.compact] also resolves.
+    cfg.default_profile = .Some("default")
+    validate_config(cfg)?
+    assert cfg.effective_profile(.None) is .Some(p) && p.name == "default" && p.mode == .Explicit
+    assert cfg.effective_profile(.Some("default")) is .Some(p) && p.name == "default" && p.mode == .Explicit
+
+    // When an explicit [profiles.default] DOES exist, it takes precedence over the implicit default.
+    cfg.profiles.push(ProfileConfig {
+        name: "default"
+        display_name: "Custom Default"
+        mode: .Dynamic
+        servers: ["linear"]
+    })
+    assert cfg.effective_profile(.Some("default")) is .Some(p) && p.display_name == "Custom Default" && p.mode == .Dynamic
+}
+
+test "save_config_private writes 0600 with .bak backup and 0600 lockfile" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-cfg-priv")?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/hemogoblin.toml"
+        let cfg1 = GatewayConfig.default()
+        cfg1.gateway.port = 7421u16
+        save_config_private(path, cfg1)?
+        let st1 = std.sys.Fs.lstat(path)?
+        assert (st1.mode & 0o777u16) == 0o600u16
+        let lst = std.sys.Fs.lstat("$path.lock")?
+        assert (lst.mode & 0o777u16) == 0o600u16
+
+        let cfg2 = GatewayConfig.default()
+        cfg2.gateway.port = 7422u16
+        save_config_private(path, cfg2)?
+        assert (std.sys.Fs.exists("$path.bak") ?? false)
+        let bak_cfg = load_config("$path.bak")?
+        assert bak_cfg.gateway.port == 7421u16
+        let cur_cfg = load_config(path)?
+        assert cur_cfg.gateway.port == 7422u16
+        let bak_st = std.sys.Fs.lstat("$path.bak")?
+        assert (bak_st.mode & 0o777u16) == 0o600u16
+    }
 }

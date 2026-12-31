@@ -1,6 +1,89 @@
 #import <AppKit/AppKit.h>
 #import <ServiceManagement/ServiceManagement.h>
 
+// Draws the monochrome horned blood-droplet mark from docs/assets/logo.svg as a crisp
+// 18x18pt template image for the macOS menu bar (with optional small alert dot).
+static NSImage *hemo_menu_create_template_icon(BOOL alertDot) {
+    NSImage *image = [NSImage imageWithSize:NSMakeSize(18.0, 18.0) flipped:YES drawingHandler:^BOOL(NSRect dstRect) {
+        (void)dstRect;
+        NSGraphicsContext *gc = [NSGraphicsContext currentContext];
+        if (!gc) return NO;
+        CGContextRef ctx = gc.CGContext;
+        CGContextSaveGState(ctx);
+        CGContextSetAllowsAntialiasing(ctx, true);
+        CGContextSetShouldAntialias(ctx, true);
+
+        // Map 0..64 SVG space cleanly into 18x18pt canvas with 1pt optical breathing room.
+        CGFloat scale = 16.0 / 64.0;
+        CGContextTranslateCTM(ctx, 1.0, 1.0);
+        CGContextScaleCTM(ctx, scale, scale);
+
+        [[NSColor blackColor] setStroke];
+        [[NSColor blackColor] setFill];
+
+        // 1. Left & right goblin horns (docs/assets/logo.svg).
+        CGContextSetLineWidth(ctx, 4.2);
+        CGContextSetLineJoin(ctx, kCGLineJoinMiter);
+        CGContextSetMiterLimit(ctx, 5.0);
+        CGContextSetLineCap(ctx, kCGLineCapRound);
+
+        CGContextBeginPath(ctx);
+        CGContextMoveToPoint(ctx, 23.8, 20.6);
+        CGContextAddLineToPoint(ctx, 18.0, 16.5);
+        CGContextAddLineToPoint(ctx, 15.5, 8.2);
+        CGContextAddLineToPoint(ctx, 12.6, 16.4);
+        CGContextAddLineToPoint(ctx, 14.8, 23.5);
+        CGContextAddLineToPoint(ctx, 19.0, 28.8);
+
+        CGContextMoveToPoint(ctx, 40.2, 20.6);
+        CGContextAddLineToPoint(ctx, 46.0, 16.5);
+        CGContextAddLineToPoint(ctx, 48.5, 8.2);
+        CGContextAddLineToPoint(ctx, 51.4, 16.4);
+        CGContextAddLineToPoint(ctx, 49.2, 23.5);
+        CGContextAddLineToPoint(ctx, 45.0, 28.8);
+        CGContextStrokePath(ctx);
+
+        // 2. Outer blood-drop outline.
+        CGMutablePathRef outerDrop = CGPathCreateMutable();
+        CGPathMoveToPoint(outerDrop, NULL, 32.0, 6.8);
+        CGPathAddLineToPoint(outerDrop, NULL, 47.07, 32.30);
+        CGPathAddCurveToPoint(outerDrop, NULL, 48.65, 34.97, 49.5, 38.01, 49.5, 41.2);
+        CGPathAddCurveToPoint(outerDrop, NULL, 49.5, 50.865, 41.665, 58.7, 32.0, 58.7);
+        CGPathAddCurveToPoint(outerDrop, NULL, 22.335, 58.7, 14.5, 50.865, 14.5, 41.2);
+        CGPathAddCurveToPoint(outerDrop, NULL, 14.5, 38.01, 15.35, 34.97, 16.93, 32.30);
+        CGPathCloseSubpath(outerDrop);
+
+        CGContextAddPath(ctx, outerDrop);
+        CGContextSetLineWidth(ctx, 4.4);
+        CGContextStrokePath(ctx);
+        CGPathRelease(outerDrop);
+
+        // 3. Subtle inner droplet specular fill for silhouette legibility at 18pt.
+        CGMutablePathRef innerDrop = CGPathCreateMutable();
+        CGPathMoveToPoint(innerDrop, NULL, 32.0, 20.0);
+        CGPathAddLineToPoint(innerDrop, NULL, 40.5, 35.5);
+        CGPathAddCurveToPoint(innerDrop, NULL, 41.6, 37.5, 42.2, 39.4, 42.2, 41.4);
+        CGPathAddCurveToPoint(innerDrop, NULL, 42.2, 47.1, 37.6, 51.6, 32.0, 51.6);
+        CGPathAddCurveToPoint(innerDrop, NULL, 26.4, 51.6, 21.8, 47.1, 21.8, 41.4);
+        CGPathAddCurveToPoint(innerDrop, NULL, 21.8, 39.4, 22.4, 37.5, 23.5, 35.5);
+        CGPathCloseSubpath(innerDrop);
+        CGContextAddPath(ctx, innerDrop);
+        CGContextFillPath(ctx);
+        CGPathRelease(innerDrop);
+
+        if (alertDot) {
+            CGContextAddEllipseInRect(ctx, CGRectMake(47.0, 44.0, 14.0, 14.0));
+            CGContextFillPath(ctx);
+        }
+
+        CGContextRestoreGState(ctx);
+        return YES;
+    }];
+    image.template = YES;
+    image.accessibilityDescription = alertDot ? @"Hemogoblin needs attention" : @"Hemogoblin";
+    return image;
+}
+
 // AppKit and the Blood runner both use the main thread. The runner owns
 // visibility, so reopening never creates a second window or gateway.
 @interface HemoMenu : NSObject <NSMenuDelegate>
@@ -44,13 +127,17 @@ static BOOL installedApplication(void) {
     NSBundle *bundle = NSBundle.mainBundle;
     if (![bundle.bundleIdentifier isEqualToString:@"io.hemogoblin.app"]) return NO;
     NSString *parent = bundle.bundlePath.stringByResolvingSymlinksInPath.stringByDeletingLastPathComponent;
+    NSString *userApps = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"];
     return [parent isEqualToString:@"/Applications"] ||
-        [parent isEqualToString:[NSHomeDirectory() stringByAppendingPathComponent:@"Applications"]];
+        [parent hasPrefix:@"/Applications/"] ||
+        [parent isEqualToString:userApps] ||
+        [parent hasPrefix:[userApps stringByAppendingString:@"/"]];
 }
 
 @implementation HemoMenu
 
 - (void)show:(id)sender {
+    (void)sender;
     self.showRequested = YES;
     [NSApp unhide:nil];
     [NSApp activate];
@@ -62,10 +149,13 @@ static BOOL installedApplication(void) {
 }
 
 - (void)reopen:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
+    (void)event;
+    (void)reply;
     [self show:nil];
 }
 
 - (void)copyAddress:(id)sender {
+    (void)sender;
     if (!self.endpoint.length) return;
     NSPasteboard *board = NSPasteboard.generalPasteboard;
     [board clearContents];
@@ -78,16 +168,20 @@ static BOOL installedApplication(void) {
 }
 
 - (void)retryGateway:(id)sender {
+    (void)sender;
     self.retryRequested = YES;
 }
 
 - (void)quit:(id)sender {
+    (void)sender;
     // With no window, there is no Blood event inbox. Let the desktop loop
     // shut down its workers before exiting in both states.
     self.quitRequested = YES;
 }
 
 - (void)quitEvent:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
+    (void)event;
+    (void)reply;
     [self quit:nil];
 }
 
@@ -114,6 +208,7 @@ static BOOL installedApplication(void) {
 }
 
 - (void)toggleLogin:(id)sender {
+    (void)sender;
     if (!self.installed) return;
     SMAppServiceStatus status = SMAppService.mainAppService.status;
     if (status == SMAppServiceStatusRequiresApproval || status == SMAppServiceStatusNotFound) {
@@ -126,6 +221,7 @@ static BOOL installedApplication(void) {
 }
 
 - (void)menuNeedsUpdate:(NSMenu *)menu {
+    (void)menu;
     self.login.enabled = self.installed;
     if (!self.installed) {
         self.login.title = @"Move to Applications to Open at Login";
@@ -152,14 +248,9 @@ static BOOL installedApplication(void) {
 
 - (void)install {
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-    NSImage *icon = [NSImage imageWithSystemSymbolName:@"point.3.connected.trianglepath.dotted"
-                             accessibilityDescription:@"Hemogoblin"];
-    if (!icon) icon = [NSImage imageWithSystemSymbolName:@"network" accessibilityDescription:@"Hemogoblin"];
-    icon.template = YES;
+    NSImage *icon = hemo_menu_create_template_icon(NO);
     self.normalIcon = icon;
-    self.offlineIcon = [NSImage imageWithSystemSymbolName:@"exclamationmark.triangle"
-                                  accessibilityDescription:@"Hemogoblin needs attention"] ?: icon;
-    self.offlineIcon.template = YES;
+    self.offlineIcon = hemo_menu_create_template_icon(YES) ?: icon;
     self.item.button.image = icon;
     [self.item.button setAccessibilityLabel:@"Hemogoblin"];
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Hemogoblin"];
@@ -184,11 +275,13 @@ static BOOL installedApplication(void) {
         andSelector:@selector(reopen:reply:) forEventClass:kCoreEventClass andEventID:kAEReopenApplication];
     [NSAppleEventManager.sharedAppleEventManager setEventHandler:self
         andSelector:@selector(quitEvent:reply:) forEventClass:kCoreEventClass andEventID:kAEQuitApplication];
-    NSMenu *appMenu = [NSApp.mainMenu itemAtIndex:0].submenu;
-    for (NSMenuItem *item in appMenu.itemArray) {
-        if ([item.keyEquivalent isEqualToString:@"q"] && item.keyEquivalentModifierMask == NSEventModifierFlagCommand) {
-            item.target = self;
-            item.action = @selector(quit:);
+    if (NSApp.mainMenu != nil && NSApp.mainMenu.numberOfItems > 0) {
+        NSMenu *appMenu = [NSApp.mainMenu itemAtIndex:0].submenu;
+        for (NSMenuItem *item in appMenu.itemArray) {
+            if ([item.keyEquivalent isEqualToString:@"q"] && item.keyEquivalentModifierMask == NSEventModifierFlagCommand) {
+                item.target = self;
+                item.action = @selector(quit:);
+            }
         }
     }
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(rememberFrame:)
@@ -218,11 +311,10 @@ int32_t hemo_macos_start_menu(void) {
     @autoreleasepool {
         gatewayMenu = [HemoMenu new];
         [gatewayMenu install];
-        BOOL attempted = [gatewayMenu applyLoginDefault];
+        // Ask explicit user consent in Settings / menu bar instead of silently registering SMAppService on launch.
         if (loginLaunch && gatewayMenu.item.button) return 0;
         if (!gatewayMenu.installed && temporaryBundle(NSBundle.mainBundle.bundleURL)) return 4;
-        if (!attempted) return 1;
-        return SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? 2 : 3;
+        return 1;
     }
 }
 
@@ -238,7 +330,7 @@ int32_t hemo_macos_take_menu_command(void) {
         gatewayMenu.reviewRequested = NO;
         return 4;
     }
-    return show;
+    return show ? 1 : 0;
 }
 
 void hemo_macos_menu_status(const uint8_t *url, size_t len, int32_t state, uint64_t tools) {

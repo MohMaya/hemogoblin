@@ -1,5 +1,111 @@
 namespace hemogoblin
 
+/// Typed diagnostic cause attached to server failures and metrics.
+@derive(Copy, Eq, Show)
+pub enum DiagnosticCause {
+    MissingCommand
+    StdoutNotJsonRpc
+    ProcessExited
+    AuthExpired
+    InsufficientScope
+    ConnectionRefused
+    RateLimited
+    Timeout
+    Unknown
+}
+
+/// Short human-readable label for a `DiagnosticCause`.
+pub fn DiagnosticCause.label(c: DiagnosticCause) -> str {
+    match c {
+        .MissingCommand => "Command not found"
+        .StdoutNotJsonRpc => "Invalid stdio output"
+        .ProcessExited => "Process exited"
+        .AuthExpired => "Authentication expired"
+        .InsufficientScope => "Insufficient permissions"
+        .ConnectionRefused => "Connection refused"
+        .RateLimited => "Rate limited"
+        .Timeout => "Timed out"
+        .Unknown => "Error"
+    }
+}
+
+/// Actionable human-readable suggested fix for a `DiagnosticCause`.
+pub fn DiagnosticCause.suggested_fix(c: DiagnosticCause) -> str {
+    match c {
+        .MissingCommand => "Install the command or provide its full path (e.g. /opt/homebrew/bin/...)."
+        .StdoutNotJsonRpc => "The server wrote non-JSON-RPC text to stdout. Ensure logs go strictly to stderr."
+        .ProcessExited => "Inspect server stderr output, check required env vars/arguments, and restart."
+        .AuthExpired => "Sign in again or refresh your OAuth / bearer token."
+        .InsufficientScope => "Re-authorize with the required scopes or review your server permissions."
+        .ConnectionRefused => "Verify the server URL is reachable and the remote service is running."
+        .RateLimited => "Wait briefly for the upstream rate limit to reset before retrying."
+        .Timeout => "Check upstream health/network latency or increase startup/call timeout in settings."
+        .Unknown => "Check stderr/activity logs and verify server configuration."
+    }
+}
+
+/// Structured server diagnostic attached alongside `ServerStatus` and `ServerMetrics`.
+@derive(Eq, Show)
+pub struct ServerDiagnostic {
+    pub cause: DiagnosticCause = .Unknown
+    pub message: str = ""
+    pub suggested_fix: str = ""
+}
+
+/// Classifies an upstream failure into a typed `DiagnosticCause`.
+pub fn classify_diagnostic_cause(
+    message: str,
+    missing_command: bool = false,
+    is_timeout: bool = false,
+    http_code: Option<u16> = .None,
+    www_authenticate: Option<str> = .None,
+) -> DiagnosticCause {
+    if missing_command {
+        return .MissingCommand
+    }
+    if is_timeout {
+        return .Timeout
+    }
+    match http_code {
+        .Some(401u16) => return .AuthExpired
+        .Some(403u16) => {
+            if www_authenticate is .Some(w) && std.text.ascii_lower_str(w).contains("insufficient_scope") {
+                return .InsufficientScope
+            }
+            return .InsufficientScope
+        }
+        .Some(429u16) => return .RateLimited
+        .Some(408u16) | .Some(504u16) => return .Timeout
+        _ => ()
+    }
+    let low = std.text.ascii_lower_str(message)
+    if low.contains("command not found") || low.contains("not executable") || low.contains("enoent") {
+        return .MissingCommand
+    }
+    if low.contains("timed out") || low.contains("timeout") {
+        return .Timeout
+    }
+    if low.contains("rate limit") || low.contains("429") || low.contains("too many requests") {
+        return .RateLimited
+    }
+    if low.contains("insufficient_scope") || low.contains("forbidden") || low.contains("403") {
+        return .InsufficientScope
+    }
+    if low.contains("401") || low.contains("unauthorized") || low.contains("sign in") || low.contains("token expired") {
+        return .AuthExpired
+    }
+    if low.contains("invalid json") || low.contains("malformed") || low.contains("not valid json") || low.contains("unexpected byte") || low.contains("invalidmessage") {
+        return .StdoutNotJsonRpc
+    }
+    if low.contains("closed unexpectedly") || low.contains("exited") || low.contains("disconnected") || low.contains("broken pipe") || low.contains("crash-loop") {
+        return .ProcessExited
+    }
+    if low.contains("connection refused") || low.contains("econnrefused") || low.contains("dns") || low.contains("unreachable") || low.contains("transport") {
+        return .ConnectionRefused
+    }
+    .Unknown
+}
+
 /// Live lifecycle status of an upstream MCP server connection.
 @derive(Eq, Show)
 pub enum ServerStatus {
@@ -23,12 +129,31 @@ pub fn ServerStatus.label(st: ServerStatus) -> str {
     }
 }
 
+/// Returns the classified `DiagnosticCause` for a `ServerStatus`.
+pub fn ServerStatus.diagnostic_cause(st: ServerStatus) -> DiagnosticCause {
+    match st {
+        .NeedsAuth { .. } => .AuthExpired
+        .Error { message, missing_command } => classify_diagnostic_cause(message, missing_command)
+        _ => .Unknown
+    }
+}
+
+/// Returns an actionable suggested fix for error/auth statuses, or `.None` when healthy.
+pub fn ServerStatus.suggested_fix(st: ServerStatus) -> Option<str> {
+    match st {
+        .NeedsAuth { .. } => .Some(DiagnosticCause.AuthExpired.suggested_fix())
+        .Error { .. } => .Some(st.diagnostic_cause().suggested_fix())
+        _ => .None
+    }
+}
+
 /// Result of attempting to discover inventory from an upstream MCP server.
 pub struct UpstreamDiscovery {
     pub inventory: ServerInventory
     pub pid: Option<i32> = .None
     pub stderr_tail: Option<str> = .None
     pub protocol_version: Option<str> = .None
+    pub instructions: Option<str> = .None
 }
 
 /// Error returned by an upstream MCP call or connection attempt.
@@ -38,6 +163,12 @@ pub struct UpstreamError {
     pub message: str
     pub is_timeout: bool = false
     pub stderr_tail: Option<str> = .None
+    pub cause: DiagnosticCause = .Unknown
+    pub suggested_fix: Option<str> = .None
+    pub http_code: Option<u16> = .None
+    pub www_authenticate: Option<str> = .None
+    pub transient: bool = false
+    pub rpc_code: Option<i32> = .None
 }
 
 /// Deterministic mock response definition for tests without sockets or subprocesses.
@@ -119,24 +250,142 @@ pub fn client_prompt_result_to_server(pr: mcp.client.PromptResult) -> mcp.Prompt
 
 pub const COMMAND_UNAVAILABLE: str = "Command not found or not executable. Install it or use its full path."
 
-/// Finder and GUI clients may inherit only the system directories. Preserve
-/// user search order and never extend a server's explicit PATH.
-priv fn connector_path(env: Map<str, str>, parent: Map<str, str>) -> str {
+/// Expands leading `~` or `~/...` using `parent["HOME"]`.
+pub fn expand_tilde_with(raw: str, parent: Map<str, str>) -> str {
+    if raw == "~" {
+        return match parent.get_view("HOME") {
+            .Some(home) if !home.is_empty() => home.to_owned()
+            _ => raw.clone()
+        }
+    }
+    if raw.starts_with("~/") {
+        if parent.get_view("HOME") is .Some(home) && !home.is_empty() {
+            let home_s = home.to_owned()
+            let trimmed = if home_s.ends_with("/") { home_s[0..(home_s.len() - 1u64)].clone() } else { home_s }
+            return "$trimmed${raw[1..raw.len()]}"
+        }
+    }
+    raw.clone()
+}
+
+/// Returns true iff `key` is in the minimal safe `parent_env` allowlist inherited by stdio MCP servers.
+/// Never inherits secrets such as `AWS_*`, `GITHUB_TOKEN`, `OPENAI_API_KEY`, etc.
+pub fn is_safe_parent_env_key(key: str) -> bool {
+    if key.starts_with("XDG_") {
+        return true
+    }
+    match key {
+        "HOME" | "USER" | "LOGNAME" | "PATH" | "TMPDIR" | "LANG" | "LC_ALL" | "LC_CTYPE"
+            | "SHELL" | "TERM" | "SSH_AUTH_SOCK" | "COLORTERM" | "NO_COLOR" | "TZ" => true
+        _ => false
+    }
+}
+
+priv fn up_push_path_unique(mut dirs: Vec<str>, mut seen: Map<str, bool>, candidate: str) {
+    if candidate.is_empty() || candidate.contains(":") {
+        return
+    }
+    if !seen.contains(candidate) {
+        seen.insert(candidate.clone(), true)
+        dirs.push(candidate.clone())
+    }
+}
+
+priv fn up_is_minimal_system_path(path: str) -> bool {
+    for seg in path.split(":") {
+        let s = seg.trim()
+        if s.is_empty() { continue }
+        if s != "/usr/bin"
+            && s != "/bin"
+            && s != "/usr/sbin"
+            && s != "/sbin"
+            && s != "/Library/Apple/usr/bin"
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn up_merge_colon_path(mut dirs: Vec<str>, mut seen: Map<str, bool>, raw_path: str) {
+    for seg in raw_path.split(":") {
+        let s = seg.trim()
+        if !s.is_empty() && !seen.contains(s) {
+            seen.insert(s.clone(), true)
+            dirs.push(s.clone())
+        }
+    }
+}
+
+/// Resolves child `PATH` without requiring an exact literal macOS Finder `PATH`.
+/// Preserves explicit per-server `env["PATH"]` verbatim; merges cached login-shell `PATH`
+/// (prioritizing it ahead of minimal Finder/launchd system PATHs so mise/nvm/fnm/volta/bun/uvx/homebrew
+/// win cleanly, while preserving rich terminal/venv PATHs first) plus standard shim fallbacks without duplicates.
+priv fn connector_path(
+    env: Map<str, str>,
+    parent: Map<str, str>,
+    login_shell_path: Option<str> = .None,
+) -> str {
     if env.get_view("PATH") is .Some(custom) {
         return expand_env_vars_with(custom, parent)
     }
-    let system = "/usr/bin:/bin:/usr/sbin:/sbin"
-    let inherited = parent.get("PATH") ?? system.clone()
-    if !(std.os.target() is .MacOs) || inherited != system { return inherited }
-    let result = "$inherited:/opt/homebrew/bin:/usr/local/bin"
-    if parent.get_view("HOME") is .Some(home) && home.starts_with("/") && !home.contains(":") {
-        result.push(":$home/.local/bin")
+    let inherited = parent.get("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+    let dirs: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    if up_is_minimal_system_path(inherited) {
+        if login_shell_path is .Some(lpath) {
+            up_merge_colon_path(mut dirs, mut seen, lpath)
+        }
+        up_merge_colon_path(mut dirs, mut seen, inherited)
+    } else {
+        up_merge_colon_path(mut dirs, mut seen, inherited)
+        if login_shell_path is .Some(lpath) {
+            up_merge_colon_path(mut dirs, mut seen, lpath)
+        }
     }
-    result
+    let extras: Vec<str> = [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+    ]
+    for d in extras {
+        up_push_path_unique(mut dirs, mut seen, d)
+    }
+    if parent.get_view("HOME") is .Some(home) && home.starts_with("/") && !home.contains(":") {
+        let home_s = home.to_owned()
+        let h = if home_s.ends_with("/") { home_s[0..(home_s.len() - 1u64)].clone() } else { home_s }
+        let user_dirs: Vec<str> = [
+            "$h/.local/bin",
+            "$h/.mise/shims",
+            "$h/.asdf/shims",
+            "$h/.volta/bin",
+            "$h/.bun/bin",
+            "$h/.cargo/bin",
+            "$h/.pyenv/shims",
+            "$h/.nvm/current/bin",
+            "$h/.fnm/current/bin",
+            "$h/.opencode/bin",
+        ]
+        for ud in user_dirs {
+            up_push_path_unique(mut dirs, mut seen, ud)
+        }
+    }
+    for sys_d in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        up_push_path_unique(mut dirs, mut seen, sys_d)
+    }
+    std.text.join(dirs, ":")
 }
 
 priv fn command_location(program: str, path: str, cwd: str) -> str needs { ProcessMetricsSys } fails { UpstreamError } {
-    if program.is_empty() { fail UpstreamError { message: COMMAND_UNAVAILABLE.clone(), missing_command: true } }
+    if program.is_empty() {
+        fail UpstreamError {
+            message: COMMAND_UNAVAILABLE.clone()
+            missing_command: true
+            cause: .MissingCommand
+            suggested_fix: .Some(DiagnosticCause.MissingCommand.suggested_fix())
+        }
+    }
     let direct = program.contains("/")
     let dirs: Vec<str> = if direct { [""] } else { path.split(":") }
     for dir in dirs {
@@ -144,37 +393,69 @@ priv fn command_location(program: str, path: str, cwd: str) -> str needs { Proce
         let check = if candidate.starts_with("/") || cwd.is_empty() { candidate.clone() } else { "$cwd/$candidate" }
         if ProcessMetricsSys.is_executable(check) == 1i32 { return candidate }
     }
-    fail UpstreamError { message: COMMAND_UNAVAILABLE.clone(), missing_command: true }
+    fail UpstreamError {
+        message: COMMAND_UNAVAILABLE.clone()
+        missing_command: true
+        cause: .MissingCommand
+        suggested_fix: .Some(DiagnosticCause.MissingCommand.suggested_fix())
+    }
 }
 
-/// Resolve the program before spawning. A child PATH alone does not control
-/// the parent's executable lookup, and scripts also need PATH for helpers.
+/// Returns true when resolving the cached login-shell `PATH` is warranted:
+/// - Never when the server explicitly overrides `env["PATH"]`.
+/// - Always when `parent_env["PATH"]` is a minimal macOS Finder/launchd system PATH.
+/// - Also when `command` cannot be located in `parent_env["PATH"]` plus static shim fallbacks.
+pub fn should_probe_login_shell_path(
+    command: str,
+    cwd: Option<str>,
+    env: Map<str, str>,
+    parent_env: Map<str, str>,
+) -> bool needs { ProcessMetricsSys } {
+    if env.contains("PATH") {
+        return false
+    }
+    let inherited = parent_env.get("PATH") ?? ""
+    if up_is_minimal_system_path(inherited) {
+        return true
+    }
+    let fast_path = connector_path(env, parent_env, .None)
+    let expanded_cwd = expand_tilde_with(expand_env_vars_with(cwd ?? "", parent_env), parent_env)
+    let expanded_cmd = expand_tilde_with(expand_env_vars_with(command, parent_env), parent_env)
+    (try command_location(expanded_cmd, fast_path, expanded_cwd)).is_err()
+}
+
+/// Resolve the program before spawning, expanding `${VAR}` and `~/...`, and isolating
+/// child environment variables to the safe allowlist plus explicit per-server `env`.
 pub fn build_stdio_command_with_env(
     command: str,
     args: [str],
     cwd: Option<str>,
     env: Map<str, str>,
     parent_env: Map<str, str>,
+    login_shell_path: Option<str> = .None,
 ) -> std.sys.Command needs { ProcessMetricsSys } fails { UpstreamError } {
-    let path = connector_path(env, parent_env)
-    let dir = expand_env_vars_with(cwd ?? "", parent_env)
-    let location = command_location(expand_env_vars_with(command, parent_env), path, dir)?
+    let path = connector_path(env, parent_env, login_shell_path)
+    let expanded_cwd = expand_tilde_with(expand_env_vars_with(cwd ?? "", parent_env), parent_env)
+    let expanded_cmd = expand_tilde_with(expand_env_vars_with(command, parent_env), parent_env)
+    let location = command_location(expanded_cmd, path, expanded_cwd)?
     let cmd = std.sys.command(location)
     for a in args {
         cmd.args.push(expand_env_vars_with(a, parent_env))
     }
-    if !dir.is_empty() { cmd.cwd = dir }
-    if !env.is_empty() || parent_env.get_view("PATH") != .Some(path) {
-        let entries: Vec<str> = []
-        for (k, v) in parent_env.entries() {
-            if k != "PATH" && !env.contains(k) { entries.push("$k=$v") }
+    if !expanded_cwd.is_empty() { cmd.cwd = expanded_cwd }
+    let entries: Vec<str> = []
+    for (k, v) in parent_env.entries() {
+        if k != "PATH" && is_safe_parent_env_key(k) && !env.contains(k) {
+            entries.push("$k=$v")
         }
-        for (k, v) in env.entries() {
-            if k != "PATH" { entries.push("$k=${expand_env_vars_with(v, parent_env)}") }
-        }
-        entries.push("PATH=$path")
-        cmd.env = .Some(entries)
     }
+    for (k, v) in env.entries() {
+        if k != "PATH" {
+            entries.push("$k=${expand_env_vars_with(v, parent_env)}")
+        }
+    }
+    entries.push("PATH=$path")
+    cmd.env = .Some(entries)
     cmd
 }
 
@@ -246,52 +527,97 @@ pub fn build_http_client_config(
     build_http_client_config_with_env(url, headers, bearer_env, startup_timeout_ms, call_timeout_ms, max_message_bytes, snapshot_env())?
 }
 
-priv fn wait_stdio_response(
+priv fn up_has_capability(caps: Option<mcp.JsonObject>, key: str) -> bool {
+    let .Some(obj) = caps else { return false }
+    let .Ok(doc) = try std.json.Doc.parse(obj.as_str()) else { return false }
+    match doc.root().get(key) {
+        .Some(v) => !v.is_null()
+        .None => false
+    }
+}
+
+priv fn up_make_error(
+    message: str,
+    missing_command: bool = false,
+    is_timeout: bool = false,
+    stderr_tail: Option<str> = .None,
+    http_code: Option<u16> = .None,
+    www_authenticate: Option<str> = .None,
+    transient: bool = false,
+    rpc_code: Option<i32> = .None,
+) -> UpstreamError {
+    let cause = classify_diagnostic_cause(message, missing_command, is_timeout, http_code, www_authenticate)
+    UpstreamError {
+        missing_command
+        message: message.clone()
+        is_timeout
+        stderr_tail: redact_bounded_opt(stderr_tail)
+        cause
+        suggested_fix: .Some(cause.suggested_fix())
+        http_code
+        www_authenticate: www_authenticate.clone()
+        transient
+        rpc_code
+    }
+}
+
+priv fn up_wait_stdio_response_ctrl(
     mut child: mcp.process.Child,
     mut client: mcp.client.Client,
     target_id: mcp.client.CallId,
     timeout: std.time.Duration,
+    stop_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    eng_stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    cancel_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    progress_tx: Option<std.sync.Sink<mcp.Progress>>,
+    mut saw_list_changed: bool,
 ) -> mcp.client.Response needs { std.sys.Process, std.sys.Clock } fails { UpstreamError } {
     let start_ns = std.sys.Clock.now()
     let budget_ns = if timeout.ns > 0 { timeout.ns.to_u64() } else { 15_000_000_000u64 }
+    let cancelled_sent = false
     loop {
+        if stop_flag is .Some(sf) && (sf.with { a => a.load(.Acquire) }) {
+            fail up_make_error("upstream stdio cancelled on shutdown", false, false, child.stderr_tail())
+        }
+        if eng_stop is .Some(es) && (es.with { a => a.load(.Acquire) }) {
+            fail up_make_error("upstream stdio cancelled on shutdown", false, false, child.stderr_tail())
+        }
+        if !cancelled_sent && cancel_flag is .Some(cf) && (cf.with { a => a.load(.Acquire) }) {
+            cancelled_sent = true
+            let _ = client.cancel(target_id, .Some("cancelled by client"))
+            match try child.flush(mut client) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+            fail up_make_error("request cancelled by client", false, false, child.stderr_tail())
+        }
         let elapsed = std.sys.Clock.now().saturating_sub(start_ns)
         if elapsed >= budget_ns {
-            fail UpstreamError {
-                message: "upstream stdio request timed out"
-                is_timeout: true
-                stderr_tail: child.stderr_tail()
-            }
+            fail up_make_error("upstream stdio request timed out", false, true, child.stderr_tail())
         }
-        let rem = std.time.nanos(budget_ns - elapsed)
-        let step = try { child.next(mut client, .Some(rem))? } catch {
-            e => fail UpstreamError {
-                message: "upstream stdio error: $e"
-                stderr_tail: child.stderr_tail()
-            }
+        let rem_ns = budget_ns - elapsed
+        let slice_ns = if rem_ns > 100_000_000u64 { 100_000_000u64 } else { rem_ns }
+        let step = try { child.next(mut client, .Some(std.time.nanos(slice_ns)))? } catch {
+            e => fail up_make_error("upstream stdio error: $e", false, false, child.stderr_tail())
         }
         match move step {
-            .Timeout => {
-                fail UpstreamError {
-                    message: "upstream stdio request timed out"
-                    is_timeout: true
-                    stderr_tail: child.stderr_tail()
-                }
-            }
+            .Timeout => continue
             .Closed { exit } => {
-                fail UpstreamError {
-                    message: "upstream stdio closed unexpectedly ($exit)"
-                    stderr_tail: child.stderr_tail()
-                }
+                fail up_make_error("upstream stdio closed unexpectedly ($exit)", false, false, child.stderr_tail())
             }
             .Event { event } => {
                 match move event {
                     .Response { call, response } if call == target_id => return response
                     .Failed { call, error } if call == target_id => {
-                        fail UpstreamError {
-                            message: "upstream stdio failed: $error"
-                            stderr_tail: child.stderr_tail()
+                        fail up_make_error("upstream stdio failed: $error", false, false, child.stderr_tail())
+                    }
+                    .Progress { progress, .. } => {
+                        if progress_tx is .Some(ptx) {
+                            let _ = ptx.try_send(progress)
                         }
+                    }
+                    .ListChanged { .. } => {
+                        saw_list_changed = true
                     }
                     _ => ()
                 }
@@ -300,115 +626,285 @@ priv fn wait_stdio_response(
     }
 }
 
+priv fn wait_stdio_response(
+    mut child: mcp.process.Child,
+    mut client: mcp.client.Client,
+    target_id: mcp.client.CallId,
+    timeout: std.time.Duration,
+) -> mcp.client.Response needs { std.sys.Process, std.sys.Clock } fails { UpstreamError } {
+    let saw_lc = false
+    let no_sf: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    let no_es: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    let no_cf: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    let no_ptx: Option<std.sync.Sink<mcp.Progress>> = .None
+    defer {
+        if move no_sf is .Some(x) { std.sync.Shared.release_atomic(move x) }
+        if move no_es is .Some(x) { std.sync.Shared.release_atomic(move x) }
+        if move no_cf is .Some(x) { std.sync.Shared.release_atomic(move x) }
+        if move no_ptx is .Some(x) { std.sync.Sink.release(move x) }
+    }
+    up_wait_stdio_response_ctrl(mut child, mut client, target_id, timeout, no_sf, no_es, no_cf, no_ptx, mut saw_lc)?
+}
+
 /// Discovers tools, resources, templates, and prompts over a live stdio child connection.
+/// Checks `client.capabilities()` before querying optional domains and paginates every list via `PageCursorTracker`.
 pub fn discover_stdio_inventory(
     mut child: mcp.process.Child,
     mut client: mcp.client.Client,
     timeout: std.time.Duration,
 ) -> UpstreamDiscovery needs { std.sys.Process, std.sys.Clock } fails { UpstreamError } {
     let inv = ServerInventory.new()
+    let caps = client.capabilities()
+    let query_tools = caps.is_none() || up_has_capability(caps, "tools")
+    let query_resources = up_has_capability(caps, "resources")
+    let query_prompts = up_has_capability(caps, "prompts")
 
-    // Tools (paginated)
-    let cursor: Option<str> = .None
-    loop (pages: u64 = 0) {
-        if pages >= 32 { break }
-        let cid = try { client.list_tools_page(cursor)? } catch {
-            e => fail UpstreamError { message: "tools/list failed: $e", stderr_tail: child.stderr_tail() }
+    // Tools (full cursor pagination via PageCursorTracker)
+    if query_tools {
+        let tracker = mcp.client.PageCursorTracker.new(mcp.client.PageLimits {}) catch {
+            e => fail up_make_error("tools/list tracker init failed: $e", false, false, child.stderr_tail())
         }
-        let resp = wait_stdio_response(mut child, mut client, cid, timeout)?
-        match move resp {
-            .Tools { page } => {
-                for ct in page.tools {
-                    inv.tools.push(client_tool_to_server_tool(ct))
+        let cursor: Option<str> = .None
+        loop {
+            let cid = try { client.list_tools_page(cursor)? } catch {
+                e => fail up_make_error("tools/list failed: $e", false, false, child.stderr_tail())
+            }
+            let resp = wait_stdio_response(mut child, mut client, cid, timeout)?
+            match move resp {
+                .Tools { page } => {
+                    let count = page.tools.len()
+                    for ct in page.tools {
+                        inv.tools.push(client_tool_to_server_tool(ct))
+                    }
+                    let next_opt = tracker.record(count, page.next_cursor) catch { mcp.client.Error { .. } => break }
+                    match next_opt {
+                        .Some(nc) if !nc.is_empty() => {
+                            cursor = .Some(nc)
+                            continue
+                        }
+                        _ => break
+                    }
                 }
-                match page.next_cursor {
-                    .Some(nc) if !nc.is_empty() => {
-                        cursor = .Some(nc.clone())
-                        continue(pages + 1)
+                _ => break
+            }
+        }
+    }
+
+    // Resources (capability-gated + paginated)
+    if query_resources {
+        if (try mcp.client.PageCursorTracker.new(mcp.client.PageLimits {})) is .Ok(tracker) {
+            let cursor: Option<str> = .None
+            loop {
+                let r_res = try {
+                    let rid = client.list_resources_page(cursor) catch { _ => fail up_make_error("skip") }
+                    wait_stdio_response(mut child, mut client, rid, timeout)?
+                }
+                match move r_res {
+                    .Ok(.Resources { page }) => {
+                        let count = page.resources.len()
+                        for r in page.resources {
+                            inv.resources.push(r.clone())
+                        }
+                        let next_opt = tracker.record(count, page.next_cursor) catch { mcp.client.Error { .. } => break }
+                        match next_opt {
+                            .Some(nc) if !nc.is_empty() => {
+                                cursor = .Some(nc)
+                                continue
+                            }
+                            _ => break
+                        }
                     }
                     _ => break
                 }
             }
-            _ => break
+        }
+
+        // Resource templates (capability-gated + paginated)
+        if (try mcp.client.PageCursorTracker.new(mcp.client.PageLimits {})) is .Ok(tracker) {
+            let cursor: Option<str> = .None
+            loop {
+                let t_res = try {
+                    let tid = client.list_resource_templates_page(cursor) catch { _ => fail up_make_error("skip") }
+                    wait_stdio_response(mut child, mut client, tid, timeout)?
+                }
+                match move t_res {
+                    .Ok(.ResourceTemplates { page }) => {
+                        let count = page.templates.len()
+                        for tmpl in page.templates {
+                            inv.resource_templates.push(tmpl.clone())
+                        }
+                        let next_opt = tracker.record(count, page.next_cursor) catch { mcp.client.Error { .. } => break }
+                        match next_opt {
+                            .Some(nc) if !nc.is_empty() => {
+                                cursor = .Some(nc)
+                                continue
+                            }
+                            _ => break
+                        }
+                    }
+                    _ => break
+                }
+            }
         }
     }
 
-    // Resources (best effort if server supports them)
-    let r_res = try {
-        let rid = client.list_resources_page(.None) catch { _ => fail UpstreamError { message: "skip" } }
-        wait_stdio_response(mut child, mut client, rid, timeout)?
-    }
-    if r_res is .Ok(.Resources { page }) {
-        for r in page.resources {
-            inv.resources.push(r.clone())
+    // Prompts (capability-gated + paginated)
+    if query_prompts {
+        if (try mcp.client.PageCursorTracker.new(mcp.client.PageLimits {})) is .Ok(tracker) {
+            let cursor: Option<str> = .None
+            loop {
+                let p_res = try {
+                    let pid_call = client.list_prompts_page(cursor) catch { _ => fail up_make_error("skip") }
+                    wait_stdio_response(mut child, mut client, pid_call, timeout)?
+                }
+                match move p_res {
+                    .Ok(.Prompts { page }) => {
+                        let count = page.prompts.len()
+                        for pr in page.prompts {
+                            inv.prompts.push(pr.clone())
+                        }
+                        let next_opt = tracker.record(count, page.next_cursor) catch { mcp.client.Error { .. } => break }
+                        match next_opt {
+                            .Some(nc) if !nc.is_empty() => {
+                                cursor = .Some(nc)
+                                continue
+                            }
+                            _ => break
+                        }
+                    }
+                    _ => break
+                }
+            }
         }
     }
 
-    // Resource templates (best effort)
-    let t_res = try {
-        let tid = client.list_resource_templates_page(.None) catch { _ => fail UpstreamError { message: "skip" } }
-        wait_stdio_response(mut child, mut client, tid, timeout)?
-    }
-    if t_res is .Ok(.ResourceTemplates { page }) {
-        for tmpl in page.templates {
-            inv.resource_templates.push(tmpl.clone())
-        }
-    }
-
-    // Prompts (best effort)
-    let p_res = try {
-        let pid_call = client.list_prompts_page(.None) catch { _ => fail UpstreamError { message: "skip" } }
-        wait_stdio_response(mut child, mut client, pid_call, timeout)?
-    }
-    if p_res is .Ok(.Prompts { page }) {
-        for pr in page.prompts {
-            inv.prompts.push(pr.clone())
-        }
-    }
-
+    let ins = client.instructions()
+    inv.instructions = ins.clone()
     let child_pid = child.pid()
     let pid_opt: Option<i32> = if child_pid > 0 { .Some(child_pid.to_i32()) } else { .None }
     UpstreamDiscovery {
         inventory: inv
         pid: pid_opt
-        stderr_tail: child.stderr_tail()
+        stderr_tail: redact_bounded_opt(child.stderr_tail())
         protocol_version: client.protocol_version()
+        instructions: ins
     }
 }
 
 /// Discovers tools, resources, templates, and prompts over a live Streamable HTTP MCP client.
+/// Checks `client.capabilities()`, paginates every list via `PageCursorTracker`, and preserves HTTP error metadata.
 pub fn discover_http_inventory(
     mut client: mcp.http.Client,
 ) -> UpstreamDiscovery needs { http.Client, std.sys.Clock } fails { UpstreamError } {
     let inv = ServerInventory.new()
-    let tools = try { client.list_tools()? } catch {
-        e => fail UpstreamError { message: "http tools/list failed: $e" }
-    }
-    for ct in tools {
-        inv.tools.push(client_tool_to_server_tool(ct))
+    let caps = client.capabilities()
+    let query_tools = caps.is_none() || up_has_capability(caps, "tools")
+    let query_resources = up_has_capability(caps, "resources")
+    let query_prompts = up_has_capability(caps, "prompts")
+
+    if query_tools {
+        let tools = try { client.list_tools()? } catch {
+            ce => {
+                let code_opt: Option<u16> = match ce.inner.kind {
+                    .Http { status, .. } => .Some(status)
+                    _ => .None
+                }
+                fail up_make_error(
+                    "http tools/list failed: ${ce.inner.message}",
+                    false,
+                    false,
+                    .None,
+                    code_opt,
+                    ce.www_authenticate.clone(),
+                    retryable_discovery(ce.inner),
+                )
+            }
+        }
+        for ct in tools {
+            inv.tools.push(client_tool_to_server_tool(ct))
+        }
     }
 
-    if (try client.list_resources_page(.None)) is .Ok(rpage) {
-        for r in rpage.resources {
-            inv.resources.push(r.clone())
+    if query_resources {
+        if (try mcp.client.PageCursorTracker.new(mcp.client.PageLimits {})) is .Ok(tracker) {
+            let cursor: Option<str> = .None
+            loop {
+                match try client.list_resources_page(cursor) {
+                    .Ok(rpage) => {
+                        let count = rpage.resources.len()
+                        for r in rpage.resources {
+                            inv.resources.push(r.clone())
+                        }
+                        let next_opt = tracker.record(count, rpage.next_cursor) catch { mcp.client.Error { .. } => break }
+                        match next_opt {
+                            .Some(nc) if !nc.is_empty() => {
+                                cursor = .Some(nc)
+                                continue
+                            }
+                            _ => break
+                        }
+                    }
+                    .Err(_) => break
+                }
+            }
         }
-    }
-    if (try client.list_resource_templates_page(.None)) is .Ok(tpage) {
-        for tmpl in tpage.templates {
-            inv.resource_templates.push(tmpl.clone())
-        }
-    }
-    if (try client.list_prompts_page(.None)) is .Ok(ppage) {
-        for pr in ppage.prompts {
-            inv.prompts.push(pr.clone())
+        if (try mcp.client.PageCursorTracker.new(mcp.client.PageLimits {})) is .Ok(tracker) {
+            let cursor: Option<str> = .None
+            loop {
+                match try client.list_resource_templates_page(cursor) {
+                    .Ok(tpage) => {
+                        let count = tpage.templates.len()
+                        for tmpl in tpage.templates {
+                            inv.resource_templates.push(tmpl.clone())
+                        }
+                        let next_opt = tracker.record(count, tpage.next_cursor) catch { mcp.client.Error { .. } => break }
+                        match next_opt {
+                            .Some(nc) if !nc.is_empty() => {
+                                cursor = .Some(nc)
+                                continue
+                            }
+                            _ => break
+                        }
+                    }
+                    .Err(_) => break
+                }
+            }
         }
     }
 
+    if query_prompts {
+        if (try mcp.client.PageCursorTracker.new(mcp.client.PageLimits {})) is .Ok(tracker) {
+            let cursor: Option<str> = .None
+            loop {
+                match try client.list_prompts_page(cursor) {
+                    .Ok(ppage) => {
+                        let count = ppage.prompts.len()
+                        for pr in ppage.prompts {
+                            inv.prompts.push(pr.clone())
+                        }
+                        let next_opt = tracker.record(count, ppage.next_cursor) catch { mcp.client.Error { .. } => break }
+                        match next_opt {
+                            .Some(nc) if !nc.is_empty() => {
+                                cursor = .Some(nc)
+                                continue
+                            }
+                            _ => break
+                        }
+                    }
+                    .Err(_) => break
+                }
+            }
+        }
+    }
+
+    let ins = client.instructions()
+    inv.instructions = ins.clone()
     UpstreamDiscovery {
         inventory: inv
         pid: .None
         stderr_tail: .None
         protocol_version: client.protocol_version()
+        instructions: ins
     }
 }
 
@@ -422,11 +918,12 @@ priv fn open_stdio_upstream_with_mode(
     max_message_bytes: u64,
     parent_env: Map<str, str>,
     mode: mcp.client.ProtocolMode,
+    login_shell_path: Option<str> = .None,
 ) -> (mcp.process.Child, mcp.client.Client, UpstreamDiscovery)
     needs { std.sys.Process, std.sys.Clock, ProcessMetricsSys }
     fails { mcp.client.Error, UpstreamError }
 {
-    let cmd = build_stdio_command_with_env(command, args, cwd, env, parent_env)?
+    let cmd = build_stdio_command_with_env(command, args, cwd, env, parent_env, login_shell_path)?
     let client_cfg = mcp.client.Client.Config.new("hemogoblin", VERSION.clone())
     client_cfg.max_message_bytes = max_message_bytes
     client_cfg.mode = mode
@@ -454,17 +951,18 @@ pub fn open_stdio_upstream_with_env(
     call_timeout_ms: u64,
     max_message_bytes: u64,
     parent_env: Map<str, str>,
+    login_shell_path: Option<str> = .None,
 ) -> (mcp.process.Child, mcp.client.Client, UpstreamDiscovery)
     needs { std.sys.Process, std.sys.Clock, ProcessMetricsSys }
     fails { UpstreamError }
 {
     try {
-        open_stdio_upstream_with_mode(command, args, cwd, env, startup_timeout_ms, call_timeout_ms, max_message_bytes, parent_env, .Auto)?
+        open_stdio_upstream_with_mode(command, args, cwd, env, startup_timeout_ms, call_timeout_ms, max_message_bytes, parent_env, .Auto, login_shell_path)?
     } catch {
         mcp.client.Error { kind, message, .. } => {
             if kind is .VersionMismatch { .. } {
                 try {
-                    open_stdio_upstream_with_mode(command, args, cwd, env, startup_timeout_ms, call_timeout_ms, max_message_bytes, parent_env, .Legacy)?
+                    open_stdio_upstream_with_mode(command, args, cwd, env, startup_timeout_ms, call_timeout_ms, max_message_bytes, parent_env, .Legacy, login_shell_path)?
                 } catch {
                     mcp.client.Error { message: msg2, .. } => fail UpstreamError { message: "failed to connect stdio server '$command': $msg2" }
                     ue2 => fail ue2
@@ -493,6 +991,46 @@ pub fn open_stdio_upstream(
     open_stdio_upstream_with_env(command, args, cwd, env, startup_timeout_ms, call_timeout_ms, max_message_bytes, snapshot_env())?
 }
 
+/// Invokes a tool on a live stdio upstream child connection (internal core without redundant stderr read).
+priv fn up_stdio_call_tool_core(
+    mut child: mcp.process.Child,
+    mut client: mcp.client.Client,
+    name: str,
+    arguments_raw: str,
+    timeout_ms: u64,
+    stop_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    eng_stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    cancel_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    progress_tx: Option<std.sync.Sink<mcp.Progress>>,
+    mut saw_list_changed: bool,
+) -> mcp.Tool.Result needs { std.sys.Process, std.sys.Clock } fails { UpstreamError } {
+    let args_obj: Option<mcp.JsonObject> = if arguments_raw.trim().is_empty() || arguments_raw.trim() == "{}" {
+        .None
+    } else {
+        match try mcp.JsonObject.parse(arguments_raw) {
+            .Ok(obj) => .Some(obj)
+            .Err(e) => fail up_make_error("invalid tool arguments JSON: $e", false, false, .None, .None, .None, false, .Some(-32602i32))
+        }
+    }
+    let cid = try { client.call_tool(name, args_obj)? } catch {
+        e => fail up_make_error("tools/call send failed: $e", false, false, child.stderr_tail())
+    }
+    let resp = up_wait_stdio_response_ctrl(
+        mut child, mut client, cid, std.time.millis(timeout_ms.to_i64()),
+        stop_flag, eng_stop, cancel_flag, progress_tx, mut saw_list_changed
+    )?
+    match move resp {
+        .CallTool { outcome: .Complete { result } } => client_tool_result_to_server(result)
+        .CallTool { outcome: .InputRequired { .. } } => {
+            mcp.Tool.Result.error("upstream requested interactive input_required (not yet supported)")
+        }
+        .CallTool { outcome: .Other { result_type, .. } } => {
+            mcp.Tool.Result.error("upstream returned unsupported resultType '$result_type'")
+        }
+        _ => fail up_make_error("unexpected response to tools/call", false, false, child.stderr_tail())
+    }
+}
+
 /// Invokes a tool on a live stdio upstream child connection.
 pub fn stdio_call_tool(
     mut child: mcp.process.Child,
@@ -501,27 +1039,42 @@ pub fn stdio_call_tool(
     arguments_raw: str,
     timeout_ms: u64,
 ) -> (mcp.Tool.Result, Option<str>) needs { std.sys.Process, std.sys.Clock } fails { UpstreamError } {
-    let args_obj: Option<mcp.JsonObject> = if arguments_raw.trim().is_empty() || arguments_raw.trim() == "{}" {
-        .None
-    } else {
-        match try mcp.JsonObject.parse(arguments_raw) {
-            .Ok(obj) => .Some(obj)
-            .Err(e) => fail UpstreamError { message: "invalid tool arguments JSON: $e" }
-        }
+    let saw_lc = false
+    let no_sf: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    let no_es: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    let no_cf: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    let no_ptx: Option<std.sync.Sink<mcp.Progress>> = .None
+    defer {
+        if move no_sf is .Some(x) { std.sync.Shared.release_atomic(move x) }
+        if move no_es is .Some(x) { std.sync.Shared.release_atomic(move x) }
+        if move no_cf is .Some(x) { std.sync.Shared.release_atomic(move x) }
+        if move no_ptx is .Some(x) { std.sync.Sink.release(move x) }
     }
-    let cid = try { client.call_tool(name, args_obj)? } catch {
-        e => fail UpstreamError { message: "tools/call send failed: $e", stderr_tail: child.stderr_tail() }
+    let res = up_stdio_call_tool_core(mut child, mut client, name, arguments_raw, timeout_ms, no_sf, no_es, no_cf, no_ptx, mut saw_lc)?
+    (res, redact_bounded_opt(child.stderr_tail()))
+}
+
+priv fn up_stdio_read_resource_core(
+    mut child: mcp.process.Child,
+    mut client: mcp.client.Client,
+    uri: str,
+    timeout_ms: u64,
+    stop_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    eng_stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    cancel_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    progress_tx: Option<std.sync.Sink<mcp.Progress>>,
+    mut saw_list_changed: bool,
+) -> Vec<mcp.Resource.Contents> needs { std.sys.Process, std.sys.Clock } fails { UpstreamError } {
+    let cid = try { client.read_resource(uri)? } catch {
+        e => fail up_make_error("resources/read send failed: $e", false, false, child.stderr_tail())
     }
-    let resp = wait_stdio_response(mut child, mut client, cid, std.time.millis(timeout_ms.to_i64()))?
+    let resp = up_wait_stdio_response_ctrl(
+        mut child, mut client, cid, std.time.millis(timeout_ms.to_i64()),
+        stop_flag, eng_stop, cancel_flag, progress_tx, mut saw_list_changed
+    )?
     match move resp {
-        .CallTool { outcome: .Complete { result } } => (client_tool_result_to_server(result), child.stderr_tail())
-        .CallTool { outcome: .InputRequired { .. } } => {
-            (mcp.Tool.Result.error("upstream requested interactive input_required (not yet supported)"), child.stderr_tail())
-        }
-        .CallTool { outcome: .Other { result_type, .. } } => {
-            (mcp.Tool.Result.error("upstream returned unsupported resultType '$result_type'"), child.stderr_tail())
-        }
-        _ => fail UpstreamError { message: "unexpected response to tools/call", stderr_tail: child.stderr_tail() }
+        .ReadResource { result } => result.contents
+        _ => fail up_make_error("unexpected response to resources/read", false, false, child.stderr_tail())
     }
 }
 
@@ -532,13 +1085,43 @@ pub fn stdio_read_resource(
     uri: str,
     timeout_ms: u64,
 ) -> (Vec<mcp.Resource.Contents>, Option<str>) needs { std.sys.Process, std.sys.Clock } fails { UpstreamError } {
-    let cid = try { client.read_resource(uri)? } catch {
-        e => fail UpstreamError { message: "resources/read send failed: $e", stderr_tail: child.stderr_tail() }
+    let saw_lc = false
+    let no_sf: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    let no_es: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    let no_cf: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    let no_ptx: Option<std.sync.Sink<mcp.Progress>> = .None
+    defer {
+        if move no_sf is .Some(x) { std.sync.Shared.release_atomic(move x) }
+        if move no_es is .Some(x) { std.sync.Shared.release_atomic(move x) }
+        if move no_cf is .Some(x) { std.sync.Shared.release_atomic(move x) }
+        if move no_ptx is .Some(x) { std.sync.Sink.release(move x) }
     }
-    let resp = wait_stdio_response(mut child, mut client, cid, std.time.millis(timeout_ms.to_i64()))?
+    let res = up_stdio_read_resource_core(mut child, mut client, uri, timeout_ms, no_sf, no_es, no_cf, no_ptx, mut saw_lc)?
+    (res, redact_bounded_opt(child.stderr_tail()))
+}
+
+priv fn up_stdio_get_prompt_core(
+    mut child: mcp.process.Child,
+    mut client: mcp.client.Client,
+    name: str,
+    arguments: [(str, str)],
+    timeout_ms: u64,
+    stop_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    eng_stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    cancel_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    progress_tx: Option<std.sync.Sink<mcp.Progress>>,
+    mut saw_list_changed: bool,
+) -> mcp.Prompt.Result needs { std.sys.Process, std.sys.Clock } fails { UpstreamError } {
+    let cid = try { client.get_prompt(name, arguments)? } catch {
+        e => fail up_make_error("prompts/get send failed: $e", false, false, child.stderr_tail())
+    }
+    let resp = up_wait_stdio_response_ctrl(
+        mut child, mut client, cid, std.time.millis(timeout_ms.to_i64()),
+        stop_flag, eng_stop, cancel_flag, progress_tx, mut saw_list_changed
+    )?
     match move resp {
-        .ReadResource { result } => (result.contents, child.stderr_tail())
-        _ => fail UpstreamError { message: "unexpected response to resources/read", stderr_tail: child.stderr_tail() }
+        .GetPrompt { result } => client_prompt_result_to_server(result)
+        _ => fail up_make_error("unexpected response to prompts/get", false, false, child.stderr_tail())
     }
 }
 
@@ -550,14 +1133,19 @@ pub fn stdio_get_prompt(
     arguments: [(str, str)],
     timeout_ms: u64,
 ) -> (mcp.Prompt.Result, Option<str>) needs { std.sys.Process, std.sys.Clock } fails { UpstreamError } {
-    let cid = try { client.get_prompt(name, arguments)? } catch {
-        e => fail UpstreamError { message: "prompts/get send failed: $e", stderr_tail: child.stderr_tail() }
+    let saw_lc = false
+    let no_sf: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    let no_es: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    let no_cf: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    let no_ptx: Option<std.sync.Sink<mcp.Progress>> = .None
+    defer {
+        if move no_sf is .Some(x) { std.sync.Shared.release_atomic(move x) }
+        if move no_es is .Some(x) { std.sync.Shared.release_atomic(move x) }
+        if move no_cf is .Some(x) { std.sync.Shared.release_atomic(move x) }
+        if move no_ptx is .Some(x) { std.sync.Sink.release(move x) }
     }
-    let resp = wait_stdio_response(mut child, mut client, cid, std.time.millis(timeout_ms.to_i64()))?
-    match move resp {
-        .GetPrompt { result } => (client_prompt_result_to_server(result), child.stderr_tail())
-        _ => fail UpstreamError { message: "unexpected response to prompts/get", stderr_tail: child.stderr_tail() }
-    }
+    let res = up_stdio_get_prompt_core(mut child, mut client, name, arguments, timeout_ms, no_sf, no_es, no_cf, no_ptx, mut saw_lc)?
+    (res, redact_bounded_opt(child.stderr_tail()))
 }
 
 /// One request sent to a dedicated upstream stdio actor thread.
@@ -565,6 +1153,7 @@ pub enum StdioActorOp {
     CallTool { name: str, args_raw: str, timeout_ms: u64 }
     ReadResource { uri: str, timeout_ms: u64 }
     GetPrompt { name: str, args: Vec<(str, str)>, timeout_ms: u64 }
+    RefreshInventory { timeout_ms: u64 }
     Shutdown
 }
 
@@ -574,55 +1163,91 @@ pub enum StdioActorReply {
     Tool { result: Result<mcp.Tool.Result, UpstreamError>, stderr_tail: Option<str> }
     Resource { result: Result<Vec<mcp.Resource.Contents>, UpstreamError>, stderr_tail: Option<str> }
     Prompt { result: Result<mcp.Prompt.Result, UpstreamError>, stderr_tail: Option<str> }
+    Refreshed { inventory: Option<ServerInventory> }
     Closed
 }
 
-/// Request envelope pairing an operation with its one-shot reply sink.
+/// Request envelope pairing an operation with its one-shot reply sink and optional progress/cancel controls.
 pub linear struct StdioActorMsg {
     pub op: StdioActorOp
     pub reply: std.sync.Sink<StdioActorReply>
+    pub progress_tx: Option<std.sync.Sink<mcp.Progress>> = .None
+    pub cancel_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
 }
 
-/// Linear handle to a running upstream stdio actor thread (safe to share behind a `Mutex`).
+priv fn up_release_actor_msg(move msg: StdioActorMsg, notify_closed: bool) {
+    let StdioActorMsg { op: _, reply, progress_tx, cancel_flag } = move msg
+    if notify_closed {
+        let _ = reply.try_send(.Closed)
+    }
+    std.sync.Sink.release(move reply)
+    if move progress_tx is .Some(ptx) {
+        std.sync.Sink.release(move ptx)
+    }
+    if move cancel_flag is .Some(cf) {
+        std.sync.Shared.release_atomic(move cf)
+    }
+}
+
+/// Concurrent shared mailbox handle to a running upstream stdio actor thread.
+/// Multiple callers may hold cloned `StdioActorHandle`s simultaneously while `LiveStdioSlot` stays in `stdio_pool`.
 pub linear struct StdioActorHandle {
+    pub server_id: str = ""
+    pub connection_id: u64 = 0u64
     pub pid: Option<i32>
     pub req_tx: std.sync.Sink<StdioActorMsg>
 }
 
-/// Linear slot holding one running upstream stdio actor sink and its joinable worker thread.
+/// Releases a `StdioActorHandle`.
+pub fn StdioActorHandle.release(move h: StdioActorHandle) {
+    let StdioActorHandle { server_id: _, connection_id: _, pid: _, req_tx } = move h
+    std.sync.Sink.release(move req_tx)
+}
+
+/// Linear slot holding one running upstream stdio actor sink, stop flag, and joinable worker thread.
 pub linear struct LiveStdioSlot {
     pub server_id: str
+    pub connection_id: u64 = 0u64
     pub pid: Option<i32>
     pub tx: std.sync.Sink<StdioActorMsg>
+    pub stop_flag: std.sync.Shared<std.sync.Atomic<bool>>
     pub thread: std.sys.Thread<()>
 }
 
-/// Releases one `LiveStdioSlot`, signaling graceful shutdown and joining its worker thread.
-pub fn shutdown_stdio_slot(move slot: LiveStdioSlot) {
-    let LiveStdioSlot { server_id: _, pid: _, tx, thread } = move slot
-    let reply_ch: std.sync.Channel<StdioActorReply> = std.sync.Channel.new(1u64)
-    match tx.try_send(StdioActorMsg { op: .Shutdown, reply: reply_ch.sink() }) {
-        .Ok(()) => {
-            let _ = try reply_ch.recv()
-        }
-        .Err(.Full { item }) | .Err(.Closed { item }) => {
-            let StdioActorMsg { op: _, reply } = move item
-            std.sync.Sink.release(move reply)
-        }
+/// Creates a concurrent shared `StdioActorHandle` from a `LiveStdioSlot` without removing it from `stdio_pool`.
+pub fn LiveStdioSlot.handle(slot: LiveStdioSlot) -> StdioActorHandle {
+    StdioActorHandle {
+        server_id: slot.server_id.clone()
+        connection_id: slot.connection_id
+        pid: slot.pid
+        req_tx: slot.tx.share()
     }
-    std.sync.Channel.release(move reply_ch)
+}
+
+/// Releases one `LiveStdioSlot`, signaling immediate cancellation & graceful shutdown and joining its worker thread.
+pub fn shutdown_stdio_slot(move slot: LiveStdioSlot) {
+    let LiveStdioSlot { server_id: _, connection_id: _, pid: _, tx, stop_flag, thread } = move slot
+    stop_flag.with { a => a.store(true, .Release) }
     std.sync.Sink.close(tx)
     std.sync.Sink.release(move tx)
     std.sys.Thread.join(move thread)
+    std.sync.Shared.release_atomic(move stop_flag)
 }
 
-/// Sends one request to a running stdio actor and waits for its reply.
-pub fn call_stdio_slot(
-    slot: LiveStdioSlot,
+/// Sends one request to a running stdio actor via a shared `StdioActorHandle` and waits for its reply.
+pub fn call_stdio_handle(
+    handle: StdioActorHandle,
     move op: StdioActorOp,
+    move progress_tx: Option<std.sync.Sink<mcp.Progress>> = .None,
+    move cancel_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
 ) -> StdioActorReply {
     let reply_ch: std.sync.Channel<StdioActorReply> = std.sync.Channel.new(1u64)
-    match slot.tx.send(StdioActorMsg { op, reply: reply_ch.sink() }) {
+    match handle.req_tx.send(StdioActorMsg {
+        op
+        reply: reply_ch.sink()
+        progress_tx
+        cancel_flag
+    }) {
         .Ok(()) => {
             let resp = match try reply_ch.recv() {
                 .Ok(r) => r
@@ -632,108 +1257,265 @@ pub fn call_stdio_slot(
             resp
         }
         .Err(.Full { item }) | .Err(.Closed { item }) => {
-            let StdioActorMsg { op: _, reply } = move item
-            std.sync.Sink.release(move reply)
+            up_release_actor_msg(move item, false)
             std.sync.Channel.release(move reply_ch)
             .Closed
         }
     }
 }
 
-priv struct StdioActorBoot {
+/// Sends one request to a running stdio actor and waits for its reply.
+pub fn call_stdio_slot(
+    slot: LiveStdioSlot,
+    move op: StdioActorOp,
+) -> StdioActorReply {
+    let h = slot.handle()
+    let r = call_stdio_handle(h, move op)
+    h.release()
+    r
+}
+
+priv linear struct StdioActorBoot {
+    pub server_id: str
+    pub connection_id: u64
     pub child: mcp.process.Child
     pub client: mcp.client.Client
     pub rx: std.sync.Channel<StdioActorMsg>
+    pub stop_flag: std.sync.Shared<std.sync.Atomic<bool>>
+    pub eng_state: Option<std.sync.Shared<std.sync.Mutex<GatewayState>>>
+    pub eng_stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>
+    pub eng_wake: Option<std.sync.Shared<std.sync.Mutex<WakeHub>>>
+}
+
+priv fn up_release_actor_boot_handles(
+    move stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    move eng_state: Option<std.sync.Shared<std.sync.Mutex<GatewayState>>>,
+    move eng_stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    move eng_wake: Option<std.sync.Shared<std.sync.Mutex<WakeHub>>>,
+) {
+    std.sync.Shared.release_atomic(move stop_flag)
+    if move eng_state is .Some(st) {
+        std.sync.Shared.release_mutex(move st)
+    }
+    if move eng_stop is .Some(es) {
+        std.sync.Shared.release_atomic(move es)
+    }
+    if move eng_wake is .Some(ew) {
+        std.sync.Shared.release_mutex_with(move ew) { move wh => eng_release_wake_hub(move wh) }
+    }
+}
+
+priv fn up_share_opt_atomic(
+    opt: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+) -> Option<std.sync.Shared<std.sync.Atomic<bool>>> {
+    if opt is .Some(a) {
+        .Some(a.share())
+    } else {
+        .None
+    }
+}
+
+priv fn up_should_stop(
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    eng_stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+) -> bool {
+    if (stop_flag.with { a => a.load(.Acquire) }) {
+        return true
+    }
+    if eng_stop is .Some(es) && (es.with { a => a.load(.Acquire) }) {
+        return true
+    }
+    false
 }
 
 /// Spawns a dedicated worker thread owning `(child, client)` for one stdio MCP server.
+/// Polls idle children for unexpected crashes & `list_changed` notifications, handles concurrent
+/// mailbox callers cleanly, and aborts in-flight waits promptly on shutdown.
 pub fn spawn_stdio_actor(
     server_id: str,
     pid: Option<i32>,
     move child: mcp.process.Child,
     move client: mcp.client.Client,
+    connection_id: u64 = 0u64,
+    move eng_state: Option<std.sync.Shared<std.sync.Mutex<GatewayState>>> = .None,
+    move eng_stop: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
+    move eng_wake: Option<std.sync.Shared<std.sync.Mutex<WakeHub>>> = .None,
 ) -> LiveStdioSlot needs { std.sys.Threads, std.sys.Process, std.sys.Clock } fails { UpstreamError } {
-    let ch: std.sync.Channel<StdioActorMsg> = std.sync.Channel.new(16u64)
+    let ch: std.sync.Channel<StdioActorMsg> = std.sync.Channel.new(32u64)
     let tx = ch.sink()
-    let boot = StdioActorBoot { child: move child, client: move client, rx: move ch }
+    let stop_flag = std.sync.Shared.new_atomic(false)
+    let boot = StdioActorBoot {
+        server_id: server_id.clone()
+        connection_id
+        child: move child
+        client: move client
+        rx: move ch
+        stop_flag: stop_flag.share()
+        eng_state
+        eng_stop
+        eng_wake
+    }
     let spawned = std.sys.Thread.spawn(move boot) { move b =>
-        let StdioActorBoot { child: c, client: cl, rx } = move b
+        let StdioActorBoot { server_id: sid, connection_id: conn_id, child: c, client: cl, rx, stop_flag: sf, eng_state: st_opt, eng_stop: es_opt, eng_wake: ew_opt } = move b
         loop {
-            let msg = match try rx.recv() {
-                .Ok(m) => m
-                .Err(_) => break
+            if up_should_stop(sf, es_opt) {
+                break
             }
-            let StdioActorMsg { op, reply } = move msg
-            match move op {
-                .CallTool { name, args_raw, timeout_ms } => {
-                    let out = try { stdio_call_tool(mut c, mut cl, name, args_raw, timeout_ms)? }
-                    let tail = c.stderr_tail()
-                    let mapped: Result<mcp.Tool.Result, UpstreamError> = match move out {
-                        .Ok((tr, _)) => .Ok(tr)
-                        .Err(e) => .Err(e)
-                    }
-                    if mapped.is_err() && cl.phase() is .Closed {
-                        let _ = reply.send(.Closed)
-                    } else {
-                        let _ = reply.send(.Tool { result: move mapped, stderr_tail: tail })
+            match rx.recv_timeout(200_000_000u64) {
+                .Ok(msg) => {
+                    let StdioActorMsg { op, reply, progress_tx, cancel_flag } = move msg
+                    let saw_list_changed = false
+                    let child_died = false
+                    let stop_opt: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .Some(sf.share())
+                    let es_copy = up_share_opt_atomic(es_opt)
+                    match move op {
+                        .CallTool { name, args_raw, timeout_ms } => {
+                            let out = try {
+                                up_stdio_call_tool_core(
+                                    mut c, mut cl, name, args_raw, timeout_ms,
+                                    stop_opt, es_copy, cancel_flag, progress_tx, mut saw_list_changed
+                                )?
+                            }
+                            let tail = redact_bounded_opt(c.stderr_tail())
+                            if out.is_err() && cl.phase() is .Closed {
+                                child_died = true
+                                let _ = reply.send(.Closed)
+                            } else {
+                                let _ = reply.send(.Tool { result: move out, stderr_tail: tail })
+                            }
+                        }
+                        .ReadResource { uri, timeout_ms } => {
+                            let out = try {
+                                up_stdio_read_resource_core(
+                                    mut c, mut cl, uri, timeout_ms,
+                                    stop_opt, es_copy, cancel_flag, progress_tx, mut saw_list_changed
+                                )?
+                            }
+                            let tail = redact_bounded_opt(c.stderr_tail())
+                            if out.is_err() && cl.phase() is .Closed {
+                                child_died = true
+                                let _ = reply.send(.Closed)
+                            } else {
+                                let _ = reply.send(.Resource { result: move out, stderr_tail: tail })
+                            }
+                        }
+                        .GetPrompt { name, args, timeout_ms } => {
+                            let out = try {
+                                up_stdio_get_prompt_core(
+                                    mut c, mut cl, name, args.view_of(), timeout_ms,
+                                    stop_opt, es_copy, cancel_flag, progress_tx, mut saw_list_changed
+                                )?
+                            }
+                            let tail = redact_bounded_opt(c.stderr_tail())
+                            if out.is_err() && cl.phase() is .Closed {
+                                child_died = true
+                                let _ = reply.send(.Closed)
+                            } else {
+                                let _ = reply.send(.Prompt { result: move out, stderr_tail: tail })
+                            }
+                        }
+                        .RefreshInventory { timeout_ms } => {
+                            let disc_res = try discover_stdio_inventory(mut c, mut cl, std.time.millis(timeout_ms.to_i64()))
+                            match move disc_res {
+                                .Ok(disc) => {
+                                    let _ = reply.send(.Refreshed { inventory: .Some(disc.inventory) })
+                                }
+                                .Err(_) => {
+                                    if cl.phase() is .Closed { child_died = true }
+                                    let _ = reply.send(.Refreshed { inventory: .None })
+                                }
+                            }
+                        }
+                        .Shutdown => {
+                            let _ = reply.send(.Closed)
+                            std.sync.Sink.release(move reply)
+                            if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
+                            if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
+                            if move stop_opt is .Some(so) { std.sync.Shared.release_atomic(move so) }
+                            if move es_copy is .Some(ec) { std.sync.Shared.release_atomic(move ec) }
+                            break
+                        }
                     }
                     std.sync.Sink.release(move reply)
-                }
-                .ReadResource { uri, timeout_ms } => {
-                    let out = try { stdio_read_resource(mut c, mut cl, uri, timeout_ms)? }
-                    let tail = c.stderr_tail()
-                    let mapped: Result<Vec<mcp.Resource.Contents>, UpstreamError> = match move out {
-                        .Ok((contents, _)) => .Ok(contents)
-                        .Err(e) => .Err(e)
+                    if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
+                    if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
+                    if move stop_opt is .Some(so) { std.sync.Shared.release_atomic(move so) }
+                    if move es_copy is .Some(ec) { std.sync.Shared.release_atomic(move ec) }
+
+                    if child_died {
+                        if st_opt is .Some(st_ref) && !up_should_stop(sf, es_opt) {
+                            eng_handle_stdio_crash_state(st_ref, sid, conn_id, "Local server exited unexpectedly.", redact_bounded_opt(c.stderr_tail()), ew_opt)
+                        }
+                        break
                     }
-                    if mapped.is_err() && cl.phase() is .Closed {
-                        let _ = reply.send(.Closed)
-                    } else {
-                        let _ = reply.send(.Resource { result: move mapped, stderr_tail: tail })
+                    if saw_list_changed && !up_should_stop(sf, es_opt) {
+                        if st_opt is .Some(st_ref) {
+                            if (try discover_stdio_inventory(mut c, mut cl, std.time.millis(10_000))) is .Ok(disc) {
+                                eng_apply_refreshed_inventory_state(st_ref, sid, conn_id, disc.inventory, ew_opt)
+                            }
+                        }
                     }
-                    std.sync.Sink.release(move reply)
                 }
-                .GetPrompt { name, args, timeout_ms } => {
-                    let out = try { stdio_get_prompt(mut c, mut cl, name, args.view_of(), timeout_ms)? }
-                    let tail = c.stderr_tail()
-                    let mapped: Result<mcp.Prompt.Result, UpstreamError> = match move out {
-                        .Ok((pr, _)) => .Ok(pr)
-                        .Err(e) => .Err(e)
+                .Err(.Timeout) => {
+                    if up_should_stop(sf, es_opt) {
+                        break
                     }
-                    if mapped.is_err() && cl.phase() is .Closed {
-                        let _ = reply.send(.Closed)
-                    } else {
-                        let _ = reply.send(.Prompt { result: move mapped, stderr_tail: tail })
+                    // Idle health check & notification drain (10ms slice).
+                    match try c.next(mut cl, .Some(std.time.millis(10))) {
+                        .Ok(.Timeout) => ()
+                        .Ok(.Closed { exit }) => {
+                            if st_opt is .Some(st_ref) && !up_should_stop(sf, es_opt) {
+                                eng_handle_stdio_crash_state(st_ref, sid, conn_id, "Local server exited while idle ($exit).", redact_bounded_opt(c.stderr_tail()), ew_opt)
+                            }
+                            break
+                        }
+                        .Ok(.Event { event: .ListChanged { .. } }) => {
+                            if st_opt is .Some(st_ref) && !up_should_stop(sf, es_opt) {
+                                if (try discover_stdio_inventory(mut c, mut cl, std.time.millis(10_000))) is .Ok(disc) {
+                                    eng_apply_refreshed_inventory_state(st_ref, sid, conn_id, disc.inventory, ew_opt)
+                                }
+                            }
+                        }
+                        .Ok(.Event { .. }) => ()
+                        .Err(_) => {
+                            if cl.phase() is .Closed {
+                                if st_opt is .Some(st_ref) && !up_should_stop(sf, es_opt) {
+                                    eng_handle_stdio_crash_state(st_ref, sid, conn_id, "Local server transport closed while idle.", redact_bounded_opt(c.stderr_tail()), ew_opt)
+                                }
+                                break
+                            }
+                        }
                     }
-                    std.sync.Sink.release(move reply)
                 }
-                .Shutdown => {
-                    let _ = reply.send(.Closed)
-                    std.sync.Sink.release(move reply)
-                    break
-                }
+                .Err(.Closed) => break
             }
         }
         let _ = c.close(mut cl)
         std.sync.Channel.close_drain(move rx) { move item =>
-            let StdioActorMsg { op: _, reply } = move item
-            let _ = reply.try_send(.Closed)
-            std.sync.Sink.release(move reply)
+            up_release_actor_msg(move item, true)
         }
+        up_release_actor_boot_handles(move sf, move st_opt, move es_opt, move ew_opt)
     }
     match move spawned {
-        .Ok(thr) => LiveStdioSlot { server_id: server_id.clone(), pid, tx: move tx, thread: move thr }
+        .Ok(thr) => LiveStdioSlot {
+            server_id: server_id.clone()
+            connection_id
+            pid
+            tx: move tx
+            stop_flag: move stop_flag
+            thread: move thr
+        }
         .Err(err) => {
             std.sync.Sink.release(move tx)
+            std.sync.Shared.release_atomic(move stop_flag)
             let std.sys.Thread.SpawnError { arg: b, .. } = move err
-            let StdioActorBoot { child: c, client: cl, rx } = move b
+            let StdioActorBoot { server_id: _, connection_id: _, child: c, client: cl, rx, stop_flag: sf, eng_state: st_opt, eng_stop: es_opt, eng_wake: ew_opt } = move b
             let _ = c.close(mut cl)
             std.sync.Channel.close_drain(move rx) { move item =>
-                let StdioActorMsg { op: _, reply } = move item
-                let _ = reply.try_send(.Closed)
-                std.sync.Sink.release(move reply)
+                up_release_actor_msg(move item, true)
             }
-            fail UpstreamError { message: "failed to spawn stdio actor thread" }
+            up_release_actor_boot_handles(move sf, move st_opt, move es_opt, move ew_opt)
+            fail up_make_error("failed to spawn stdio actor thread")
         }
     }
 }

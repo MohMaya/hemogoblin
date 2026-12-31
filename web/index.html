@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Hemogoblin</title>
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem('hemo.theme') || 'system';
+          var resolved =
+            pref === 'dark' || pref === 'light'
+              ? pref
+              : window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
+                ? 'light'
+                : 'dark';
+          document.documentElement.setAttribute('data-theme', resolved);
+          document.documentElement.style.colorScheme = resolved;
+          var hasNative =
+            typeof window.webkit === 'object' &&
+            window.webkit !== null &&
+            typeof window.webkit.messageHandlers === 'object' &&
+            window.webkit.messageHandlers !== null &&
+            typeof window.webkit.messageHandlers.hemo === 'object';
+          if (hasNative) {
+            document.documentElement.classList.add('hemo-native');
+          }
+        } catch (_) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

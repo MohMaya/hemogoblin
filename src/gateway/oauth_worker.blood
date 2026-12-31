@@ -1,0 +1,391 @@
+namespace hemogoblin
+
+/// Loads persisted OAuth tokens from the owner-only token store and refreshes auth metadata.
+pub fn GatewayEngine.load_oauth_tokens(eng: GatewayEngine) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let store_path = default_oauth_store_path()
+    let records = load_oauth_store(store_path)
+    let env_snap = snapshot_env()
+    let now_s = now_unix_secs()
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.oauth_store_path = store_path
+        st.oauth_records = records
+        for s in st.config.servers {
+            let rec_opt: Option<StoredOAuthRecord> = match st.oauth_records.get_view(s.id) {
+                .Some(r) => .Some(r.clone_val())
+                .None => .None
+            }
+            st.auth.insert(s.id.clone(), compute_static_auth_info(s, env_snap, rec_opt, now_s))
+        }
+        st.revision = st.revision + 1
+    }
+}
+
+/// Joins all background OAuth login worker threads during shutdown.
+pub fn GatewayEngine.shutdown_oauth_all(eng: GatewayEngine) {
+    let drained: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    std.sync.Shared.with_mutex(eng.oauth_threads) { mut threads =>
+        while threads.len_linear() > 0 {
+            match try threads.pop_linear() {
+                .Ok(thr) => drained.push_linear(move thr)
+                .Err(_) => break
+            }
+        }
+    }
+    Vec.drain_with(move drained) { move thr => std.sys.Thread.join(move thr) }
+}
+
+// Cancelling a replacement sign-in leaves the existing account and its tools in use.
+priv fn GatewayEngine.finish_failed_login(eng: GatewayEngine, server_id: str, generation: u64, message: str) {
+    std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+        if gm.get_view(server_id) is .Some(cur) && cur == generation {
+            std.sync.Shared.with_mutex(eng.state) { mut st =>
+                if st.statuses.get_view(server_id) is .Some(.Authorizing) {
+                    let acc: Option<str> = match st.auth.get_view(server_id) { .Some(a) => a.account_label.clone(), .None => Option.None }
+                    let www: Option<str> = match st.auth.get_view(server_id) { .Some(a) => a.www_authenticate.clone(), .None => Option.None }
+                    if st.http_clients.contains(server_id) && st.oauth_records.get_view(server_id) is .Some(rec) {
+                        st.statuses.insert(server_id.clone(), .Connected)
+                        st.auth.insert(server_id.clone(), ServerAuthInfo {
+                            kind: .OAuth
+                            status: .Authenticated
+                            account_label: acc
+                            scope: rec.scope.clone()
+                            expires_at_secs: rec.expires_at_secs
+                            has_refresh_token: rec.refresh_token.is_some()
+                            issuer: .Some(rec.issuer.clone())
+                            last_error: .Some(message.clone())
+                        })
+                    } else {
+                        st.statuses.insert(server_id.clone(), .NeedsAuth { message: message.clone() })
+                        st.auth.insert(server_id.clone(), ServerAuthInfo {
+                            kind: .OAuth
+                            status: .NeedsAuth { reason: message.clone() }
+                            account_label: acc
+                            www_authenticate: www
+                            last_error: .Some(message.clone())
+                        })
+                    }
+                    st.revision = st.revision + 1
+                }
+            }
+        }
+    }
+}
+
+/// Cancels any in-progress interactive OAuth browser flow for `server_id`.
+pub fn GatewayEngine.cancel_oauth_login(eng: GatewayEngine, server_id: str) {
+    let generation = std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+        let next = (match gm.get_view(server_id) { .Some(v) => v + 1u64, .None => 1u64 })
+        gm.insert(server_id.clone(), next)
+        next
+    }
+    eng.finish_failed_login(server_id, generation, "Sign-in cancelled")
+}
+
+/// Deletes stored OAuth credentials for `server_id`, disconnects it, and rebuilds the catalog.
+pub fn GatewayEngine.disconnect_oauth(
+    eng: GatewayEngine,
+    server_id: str,
+) needs { std.sys.Env, std.sys.Fs, ProcessMetricsSys } fails { ConfigError } {
+    eng.cancel_oauth_login(server_id)
+    let store_path = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if st.oauth_store_path.is_empty() { "" } else { st.oauth_store_path.clone() }
+    }
+    let resolved_path = if store_path.is_empty() { default_oauth_store_path() } else { store_path }
+    delete_oauth_record(resolved_path, server_id)?
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.oauth_records.remove(server_id)
+        st.http_clients.remove(server_id)
+        st.inventories.remove(server_id)
+        let acc: Option<str> = match st.auth.get_view(server_id) { .Some(a) => a.account_label.clone(), .None => Option.None }
+        let www: Option<str> = match st.auth.get_view(server_id) { .Some(a) => a.www_authenticate.clone(), .None => Option.None }
+        st.statuses.insert(server_id.clone(), .NeedsAuth { message: "Signed out" })
+        st.auth.insert(server_id.clone(), ServerAuthInfo {
+            kind: .OAuth
+            status: .NeedsAuth { reason: "Signed out" }
+            account_label: acc
+            www_authenticate: www
+        })
+        let _ = try st.rebuild_catalog()
+    }
+}
+
+priv fn run_oauth_flow_scoped(
+    server_id: str,
+    server_name: str,
+    url: str,
+    www_opt: Option<str>,
+    oauth_client_id: Option<str>,
+    pre_secret: Option<str>,
+    oauth_scopes: [str],
+    gens_ref: std.sync.Shared<std.sync.Mutex<Map<str, u64>>>,
+    my_gen: u64,
+    stop_ref: std.sync.Shared<std.sync.Atomic<bool>>,
+    on_auth_url: |str| -> (),
+    open_browser: bool = true,
+    cimd_url: Option<str> = .None,
+    redirect_port: Option<u16> = .None,
+    stored_client: Option<StoredOAuthRecord> = .None,
+) -> Result<StoredOAuthRecord, OAuthError>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys }
+{
+    provide {
+        tls.awslc.Live,
+        SafeHttpClientFetchForOrigin(url.clone()),
+    } {
+        try {
+            run_interactive_oauth_flow(
+                server_id,
+                server_name,
+                url,
+                www_opt,
+                oauth_client_id,
+                pre_secret,
+                oauth_scopes,
+                gens_ref,
+                my_gen,
+                stop_ref,
+                on_auth_url,
+                open_browser,
+                cimd_url,
+                redirect_port,
+                stored_client
+            )?
+        }
+    }
+}
+
+/// Background worker running one interactive browser OAuth 2.1 flow and reconnecting on completion.
+priv fn run_oauth_worker(
+    eng: GatewayEngine,
+    server_id: str,
+    my_gen: u64,
+    parent_env: Map<str, str>,
+    resolved_store: str,
+    open_browser: bool,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let srv_opt: Option<ServerConfig> = .None
+    let www_opt: Option<str> = .None
+    let prev_rec: Option<StoredOAuthRecord> = .None
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        for s in st.config.servers {
+            if s.id == server_id {
+                srv_opt = .Some(s.clone_val())
+                break
+            }
+        }
+        if st.auth.get_view(server_id) is .Some(a) {
+            www_opt = a.www_authenticate.clone()
+        }
+        if st.oauth_records.get_view(server_id) is .Some(r) {
+            prev_rec = .Some(r.clone_val())
+        }
+    }
+    let .Some(srv) = srv_opt else { return }
+    let .Http { url, oauth_client_id, oauth_client_secret_env, oauth_scopes, .. } = srv.transport else { return }
+    let pre_secret: Option<str> = match oauth_client_secret_env {
+        .Some(var_name) if !var_name.trim().is_empty() => match parent_env.get_view(var_name.trim()) {
+            .Some(v) => .Some(v.to_owned())
+            .None => .None
+        }
+        _ => .None
+    }
+    let prev_scope: Option<str> = match prev_rec {
+        .Some(r) => r.scope.clone()
+        .None => .None
+    }
+    let effective_scopes = compute_step_up_scopes(prev_scope, www_opt.clone(), oauth_scopes.view_of())
+
+    let state_ref = eng.state.share()
+    let stop_ref = eng.stop_flag.share()
+    let gens_ref = eng.auth_gens.share()
+    let cb_gens_ref = eng.auth_gens.share()
+    let flow_res = run_oauth_flow_scoped(
+        server_id,
+        srv.name,
+        url,
+        www_opt.clone(),
+        oauth_client_id,
+        pre_secret,
+        effective_scopes.view_of(),
+        gens_ref,
+        my_gen,
+        stop_ref,
+        { auth_url =>
+            std.sync.Shared.with_mutex(cb_gens_ref) { mut gm =>
+                let active = match gm.get_view(server_id) {
+                    .Some(cur) => cur == my_gen
+                    .None => false
+                }
+                if active {
+                    std.sync.Shared.with_mutex(state_ref) { mut st =>
+                        st.statuses.insert(server_id.clone(), .Authorizing)
+                        st.auth.insert(server_id.clone(), ServerAuthInfo {
+                            kind: .OAuth
+                            status: .Authorizing { auth_url: auth_url.clone() }
+                            account_label: srv.account.clone()
+                            www_authenticate: www_opt.clone()
+                        })
+                        st.revision = st.revision + 1
+                    }
+                }
+            }
+        },
+        open_browser,
+        srv.oauth_client_metadata_url,
+        srv.oauth_redirect_port,
+        prev_rec
+    )
+    std.sync.Shared.release_mutex(move state_ref)
+    std.sync.Shared.release_atomic(move stop_ref)
+    std.sync.Shared.release_mutex(move gens_ref)
+    std.sync.Shared.release_mutex(move cb_gens_ref)
+
+    provide {
+        tls.awslc.Live,
+        SafeHttpClientFetch,
+    } {
+        match move flow_res {
+            .Ok(rec) => {
+                let still_current = !eng.should_stop() && auth_gen_of(eng, server_id) == my_gen
+                if !still_current {
+                    return
+                }
+                let save_res = try upsert_oauth_record(resolved_store, server_id, rec.clone_val())
+                if save_res is .Err {
+                    eng.finish_failed_login(server_id, my_gen, "Couldn’t save sign-in. Check the account file.")
+                    eng.record_debug("oauth", "oauth.login", server_id, "error", DebugSample {}, "save failed")
+                    return
+                }
+                let applied = std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+                    let cur_gen = match gm.get_view(server_id) { .Some(v) => v, .None => 0u64 }
+                    if eng.should_stop() || cur_gen != my_gen {
+                        false
+                    } else {
+                        std.sync.Shared.with_mutex(eng.state) { mut st =>
+                            if !server_matches_http_url(st, server_id, rec.endpoint_url) {
+                                false
+                            } else {
+                                st.oauth_store_path = resolved_store.clone()
+                                st.oauth_records.insert(server_id.clone(), rec.clone_val())
+                                st.auth.insert(server_id.clone(), ServerAuthInfo {
+                                    kind: .OAuth
+                                    status: .Authenticated
+                                    account_label: srv.account.clone()
+                                    scope: rec.scope.clone()
+                                    expires_at_secs: rec.expires_at_secs
+                                    has_refresh_token: rec.refresh_token.is_some()
+                                    issuer: .Some(rec.issuer.clone())
+                                })
+                                st.revision = st.revision + 1
+                                true
+                            }
+                        }
+                    }
+                }
+                if !applied {
+                    // Only remove our own token so we never wipe a newer login worker's persisted token.
+                    let _ = try delete_oauth_record_if_token_matches(resolved_store, server_id, rec.access_token)
+                    return
+                }
+                eng.record_debug("oauth", "oauth.login", server_id, "ok", DebugSample {}, "authenticated")
+                eng.connect_server_with_env(server_id, parent_env)
+            }
+            .Err(oe) => {
+                eng.finish_failed_login(server_id, my_gen, oe.message)
+                eng.record_debug("oauth", "oauth.login", server_id, "error", DebugSample {}, "sign-in failed")
+            }
+        }
+    }
+}
+
+/// Starts a non-blocking interactive browser OAuth 2.1 sign-in flow on a background worker thread.
+pub fn GatewayEngine.start_oauth_login(
+    eng: GatewayEngine,
+    server_id: str,
+    open_browser: bool = true,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let my_gen: u64 = std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+        let next = (match gm.get_view(server_id) { .Some(v) => v + 1u64, .None => 1u64 })
+        gm.insert(server_id.clone(), next)
+        next
+    }
+    let cur_store = std.sync.Shared.with_mutex(eng.state) { mut st => st.oauth_store_path.clone() }
+    let resolved_store = if cur_store.is_empty() { default_oauth_store_path() } else { cur_store }
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let acc: Option<str> = match st.auth.get_view(server_id) { .Some(a) => a.account_label.clone(), .None => Option.None }
+        let www: Option<str> = match st.auth.get_view(server_id) { .Some(a) => a.www_authenticate.clone(), .None => Option.None }
+        st.statuses.insert(server_id.clone(), .Authorizing)
+        st.auth.insert(server_id.clone(), ServerAuthInfo {
+            kind: .OAuth
+            status: .Authorizing { auth_url: "" }
+            account_label: acc
+            www_authenticate: www
+        })
+        st.revision = st.revision + 1
+    }
+    // Give the worker an isolated empty oauth_threads handle so joining cannot self-deadlock,
+    // while propagating debug_flag and wake_hub so OAuth debug logs and --web SSE wakes work.
+    let empty_othreads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let dbg_copy: Option<std.sync.Shared<std.sync.Atomic<bool>>> = match eng.debug_flag {
+        .Some(f) => .Some(f.share())
+        .None => .None
+    }
+    let wake_copy: Option<std.sync.Shared<std.sync.Mutex<WakeHub>>> = match eng.wake_hub {
+        .Some(h) => .Some(h.share())
+        .None => .None
+    }
+    let gate_copy: Option<OAuthRefreshGate> = match eng.oauth_refresh_gate {
+        .Some(g) => .Some(g.share())
+        .None => .None
+    }
+    let w_eng = GatewayEngine {
+        state: eng.state.share()
+        stdio_pool: eng.stdio_pool.share()
+        stop_flag: eng.stop_flag.share()
+        auth_gens: eng.auth_gens.share()
+        oauth_threads: std.sync.Shared.new_mutex(move empty_othreads)
+        debug_flag: move dbg_copy
+        wake_hub: move wake_copy
+        oauth_refresh_gate: move gate_copy
+    }
+    let sid = server_id.clone()
+    let env_snap = snapshot_env()
+    let spawned = std.sys.Thread.spawn((move w_eng, sid, my_gen, env_snap, resolved_store, open_browser)) { move args_tup =>
+        let (e, id, gen, env_m, spath, launch) = move args_tup
+        run_oauth_worker(e, id, gen, env_m, spath, launch)
+        e.release()
+    }
+    match move spawned {
+        .Ok(thr) => {
+            std.sync.Shared.with_mutex(eng.oauth_threads) { mut threads =>
+                // Reap any finished OAuth worker threads before storing the new handle.
+                let active: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+                while threads.len_linear() > 0 {
+                    match try threads.pop_linear() {
+                        .Ok(prev) => {
+                            if prev.is_finished() {
+                                std.sys.Thread.join(move prev)
+                            } else {
+                                active.push_linear(move prev)
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+                while active.len_linear() > 0 {
+                    match try active.pop_linear() {
+                        .Ok(prev) => threads.push_linear(move prev)
+                        .Err(_) => break
+                    }
+                }
+                Vec.drain_with(move active) { move prev => std.sys.Thread.join(move prev) }
+                threads.push_linear(move thr)
+            }
+        }
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: (e, _, _, _, _, _), .. } = move err
+            e.release()
+            eng.finish_failed_login(server_id, my_gen, "Failed to start OAuth worker")
+        }
+    }
+}
