@@ -128,7 +128,7 @@ priv fn watch_is_tracked_self_write(eng: GatewayEngine, config_path: str) -> boo
 priv fn GatewayEngine.drain_and_notify(eng: GatewayEngine, env: Map<str, str>, wake: Option<mcp.stdio.Waker>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     let pending = std.sync.Shared.with_mutex(eng.state) { mut st =>
-        if !st.http_retries.is_empty() { st.queue_due_discovery(std.perf.now_ns()) }
+        if !st.http_retries.is_empty() || !st.stdio_retries.is_empty() { st.queue_due_discovery(std.perf.now_ns()) }
         !st.pending_connections.is_empty()
     }
     if pending {

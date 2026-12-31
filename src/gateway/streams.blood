@@ -325,7 +325,7 @@ priv fn strm_execute_job(
     waker.wake()
     eng.flush_pending_oauth_saves()
     if dbg_on {
-        eng.record_debug("http", "http.worker_dispatch", "stream=$sid", if failed { "error" } else { "ok" }, sp.finish(), "offloaded")
+        eng.record_debug("http", "http.request", "stream=$sid", if failed { "error" } else { "ok" }, sp.finish(), "mcp_offloaded")
     }
 }
 
@@ -749,6 +749,7 @@ pub layer GatewayStreamsAsync(
             .None => req_session_hdr ?? ""
         }
 
+        let skip_ok_debug = false
         match (move event, stream_id) {
             (.Some(.Initialized { client, .. }), _) => {
                 eng.record_client_session(effective_sid, client.name, client.version, .Http)
@@ -792,13 +793,14 @@ pub layer GatewayStreamsAsync(
                                 br.streams.insert(id, .Call { sid })
                             }
                             strm_write_sse_head(mut tx, response, initial_bytes.view_of(), date)
-                            if dbg_on {
-                                eng.record_debug("http", "http.request", path_str, "ok", req_sp.finish(), "mcp_offloaded sid=$sid")
-                            }
                             eng.release()
                             return .StartSse { config: http.SseConfig { heartbeat_ms: 15000u64, max_queue_bytes: 16_777_216u64 } }
                         }
                         .Err(.Full { item }) | .Err(.Closed { item }) => {
+                            skip_ok_debug = true
+                            if dbg_on {
+                                eng.record_debug("http", "http.request", path_str, "error", req_sp.finish(), "queue saturated")
+                            }
                             strm_release_dispatch_job(move item)
                             strm_remove_cancel_entry(cancels, sid)
                             std.sync.Shared.with_mutex(bridge) { mut br =>
@@ -829,6 +831,7 @@ pub layer GatewayStreamsAsync(
                         cancel_flag: .Some(move cf_worker)
                     }) {
                         .Ok(()) => {
+                            skip_ok_debug = true
                             // Poll until worker posts reply into mcp_server (keeps http.Client inside worker thread).
                             let start_ms = std.sys.Clock.now() / 1_000_000u64
                             let timeout_ms = std.sync.Shared.with_mutex(eng_state) { mut st => st.config.gateway.call_timeout_ms }
@@ -845,6 +848,10 @@ pub layer GatewayStreamsAsync(
                             }
                         }
                         .Err(.Full { item }) | .Err(.Closed { item }) => {
+                            skip_ok_debug = true
+                            if dbg_on {
+                                eng.record_debug("http", "http.request", path_str, "error", req_sp.finish(), "queue saturated")
+                            }
                             strm_release_dispatch_job(move item)
                             strm_remove_cancel_entry(cancels, sid)
                             std.sync.Shared.with_mutex(bridge) { mut br =>
@@ -857,7 +864,7 @@ pub layer GatewayStreamsAsync(
             _ => ()
         }
 
-        if dbg_on {
+        if dbg_on && !skip_ok_debug {
             eng.record_debug("http", "http.request", path_str, "ok", req_sp.finish(), "mcp")
         }
         eng.release()
