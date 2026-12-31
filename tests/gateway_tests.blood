@@ -591,3 +591,125 @@ test "Discovery retry respects permission errors, rate limits and execution stat
     err.retry_after = .Some(std.time.millis(5000))
     assert !retryable_discovery(err)
 }
+
+test "set_server_enabled(false) immediately clears phantom tools and saved_tokens from RouteTable" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+        let cfg = GatewayConfig {}
+        cfg.servers.push(ServerConfig {
+            id: "alpha"
+            name: "Alpha"
+            transport: .Stdio { command: "alpha" }
+            filters: FilterConfig { deny_tools: ["hidden"] }
+        })
+        let eng = GatewayEngine.new(move cfg, .None)?
+        defer eng.release()
+        eng.register_mock("alpha", MockServerDef {
+            inventory: make_test_inv(["echo", "hidden"], "alpha://doc", "p1")
+            reply_prefix: "a"
+        })?
+
+        let before = eng.snapshot_for_http()
+        assert before.routes.context.active_tools == 1u64
+        assert before.routes.context.suppressed_tools == 1u64
+        assert before.routes.context.total_saved_tokens > 0u64
+
+        eng.set_server_enabled("alpha", false)?
+        let after = eng.snapshot_for_http()
+        assert after.statuses.lookup("alpha") == .Some(.Stopped)
+        assert after.routes.tools.len() == 0u64
+        assert after.routes.tool_list.is_empty()
+        assert after.routes.context.active_tools == 0u64
+        assert after.routes.context.suppressed_tools == 0u64
+        assert after.routes.context.total_saved_tokens == 0u64
+    }
+}
+
+test "build_stdio_command_with_env isolates parent_env secrets, expands tilde, and extends non-exact PATH" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("hemo-env-")?
+        defer { let _ = try tmp.close() }
+        let fake_home = tmp.join("home")?
+        let fake_bin = tmp.join("home/bin")?
+        std.sys.Fs.make_dir_all(fake_bin)?
+        let script = tmp.join("home/bin/mytool")?
+        std.sys.write_text(script, "#!/bin/sh\necho ok\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args.push("+x")
+        chmod.args.push(script.clone())
+        let _ = std.sys.Process.run_status(chmod)?
+
+        let parent: Map<str, str> = Map.new()
+        parent.insert("HOME", fake_home.clone())
+        parent.insert("USER", "tester")
+        parent.insert("LANG", "en_US.UTF-8")
+        parent.insert("XDG_CONFIG_HOME", "$fake_home/.config")
+        parent.insert("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/Library/Apple/usr/bin")
+        parent.insert("AWS_SECRET_ACCESS_KEY", "super-secret-aws")
+        parent.insert("GITHUB_TOKEN", "ghp_supersecretgithub")
+        parent.insert("OPENAI_API_KEY", "sk-supersecretopenai")
+
+        let srv_env: Map<str, str> = Map.new()
+        srv_env.insert("EXPLICIT_KEY", r#"${GITHUB_TOKEN}"#)
+
+        let cmd = build_stdio_command_with_env(
+            "~/bin/mytool",
+            [],
+            .Some("~/bin"),
+            srv_env,
+            parent,
+        )?
+        assert cmd.program == script
+        assert cmd.cwd == fake_bin
+        let assert .Some(entries) = cmd.env
+        let saw_home = false
+        let saw_xdg = false
+        let saw_explicit = false
+        let saw_homebrew_path = false
+        let leaked_secret = false
+        for e in entries {
+            if e == "HOME=$fake_home" { saw_home = true }
+            if e == "XDG_CONFIG_HOME=$fake_home/.config" { saw_xdg = true }
+            if e == "EXPLICIT_KEY=ghp_supersecretgithub" { saw_explicit = true }
+            if e.starts_with("PATH=") && e.contains("/opt/homebrew/bin") && e.contains("$fake_home/.local/bin") {
+                saw_homebrew_path = true
+            }
+            if e.starts_with("AWS_SECRET_ACCESS_KEY=") || e.starts_with("GITHUB_TOKEN=") || e.starts_with("OPENAI_API_KEY=") {
+                leaked_secret = true
+            }
+        }
+        assert saw_home
+        assert saw_xdg
+        assert saw_explicit
+        assert saw_homebrew_path
+        assert !leaked_secret
+    }
+}
+
+test "GatewayEngine wake hub, enable_desktop_worker, and atomic debug flag work lock-free" {
+    provide { std.sys.Host, std.sys.Threads.Live, ProcessMetricsSys } {
+        let cfg = GatewayConfig {}
+        cfg.gateway.debug = false
+        cfg.servers.push(ServerConfig {
+            id: "alpha"
+            name: "Alpha"
+            transport: .Stdio { command: "alpha" }
+        })
+        let eng = GatewayEngine.new(move cfg, .None)?
+        defer eng.release()
+        assert !eng.is_debug_enabled()
+
+        let sub = eng.subscribe_events(16u64)
+        defer std.sync.Channel.release(move sub)
+
+        eng.enable_desktop_worker()
+        let snap = eng.snapshot_for_http()
+        assert !snap.connecting
+        assert snap.statuses.lookup("alpha") == .Some(.Starting)
+        assert sub.try_recv().is_ok()
+
+        eng.sync_debug_flag(true)
+        assert eng.is_debug_enabled()
+        eng.notify_change()
+        assert sub.try_recv().is_ok()
+    }
+}

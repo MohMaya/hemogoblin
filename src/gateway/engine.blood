@@ -36,6 +36,31 @@ pub fn GatewaySnapshot.client_url(s: GatewaySnapshot) -> str {
     "http://${s.client_host()}:${s.bound_port}${s.client_path()}"
 }
 
+/// Active downstream MCP client session captured from `Initialized` handshakes.
+@derive(Eq, Show)
+pub struct ClientSession {
+    pub session_id: str
+    pub client_name: str
+    pub client_version: str = ""
+    pub transport: ClientTransport = .Http
+    pub connected_at_ms: u64 = 0u64
+    pub last_seen_ms: u64 = 0u64
+    pub call_count: u64 = 0u64
+}
+
+/// Per-server stdio crash-loop tracker powering exponential backoff and circuit breaking.
+@derive(Copy, Eq, Show)
+pub struct CrashTracker {
+    pub window_start_ns: u64 = 0u64
+    pub crash_count: u64 = 0u64
+    pub last_delay_s: u64 = 0u64
+    pub circuit_open: bool = false
+}
+
+priv const ENG_CRASH_WINDOW_NS: u64 = 60_000_000_000u64
+priv const ENG_CRASH_MAX_IN_WINDOW: u64 = 5u64
+priv const ENG_CRASH_MAX_BACKOFF_S: u64 = 60u64
+
 /// Pure, cloneable snapshot of gateway state consumed by the desktop UI and CLI `inspect`.
 pub struct GatewaySnapshot {
     pub config: GatewayConfig
@@ -61,6 +86,9 @@ pub struct GatewaySnapshot {
     pub listener: Option<HttpListenerSettings> = .None
     pub bound_port: u16
     pub started_at_ms: u64
+    pub diagnostics: Map<str, ServerDiagnostic> = Map.new()
+    pub client_sessions: Vec<ClientSession> = []
+    pub event_revision: u64 = 0u64
 }
 
 /// Process-only options survive config reloads and never become user preferences.
@@ -85,6 +113,8 @@ pub struct GatewayState {
     pub desktop_worker: bool = false
     pub pending_connections: Vec<str> = []
     pub http_retries: Map<str, DiscoveryRetry> = Map.new()
+    pub stdio_retries: Map<str, DiscoveryRetry> = Map.new()
+    pub crash_trackers: Map<str, CrashTracker> = Map.new()
     pub launch: LaunchOptions = LaunchOptions {}
     pub saved_settings: Option<GatewaySettings> = .None
     pub config: GatewayConfig
@@ -92,15 +122,21 @@ pub struct GatewayState {
     pub routes: RouteTable = RouteTable {}
     pub pending_catalog: Option<mcp.Catalog>
     pub statuses: Map<str, ServerStatus> = Map.new()
+    pub diagnostics: Map<str, ServerDiagnostic> = Map.new()
     pub auth: Map<str, ServerAuthInfo> = Map.new()
     pub oauth_store_path: str = ""
     pub oauth_records: Map<str, StoredOAuthRecord> = Map.new()
+    pub oauth_refreshing: Map<str, u64> = Map.new()
+    pub oauth_refresh_epoch: u64 = 0u64
+    pub pending_oauth_saves: Vec<(str, StoredOAuthRecord)> = []
     pub inventories: Map<str, ServerInventory> = Map.new()
     pub metrics: Map<str, ServerMetrics> = Map.new()
     pub stderr_tails: Map<str, str> = Map.new()
     pub protocol_versions: Map<str, str> = Map.new()
     pub last_connection_id: u64 = 0u64
     pub http_clients: Map<str, mcp.http.Client> = Map.new()
+    pub http_checked_out: Map<str, u64> = Map.new()
+    pub http_retired_clients: Vec<mcp.http.Client> = []
     pub mocks: Map<str, MockServerDef> = Map.new()
     pub traffic: TrafficRing
     pub debug: DebugRing
@@ -111,6 +147,14 @@ pub struct GatewayState {
     pub revision: u64 = 1u64
     /// Traffic, health, and login updates affect the UI but leave the MCP catalog unchanged.
     pub catalog_revision: u64 = 1u64
+    /// Monotonic event revision incremented on every state change for push wake listeners.
+    pub event_revision: u64 = 1u64
+    pub client_sessions: Map<str, ClientSession> = Map.new()
+    pub tool_usage: Map<str, ToolUsageStats> = Map.new()
+    pub approved_tool_hashes: Map<str, ApprovedToolSchema> = Map.new()
+    pub tool_hashes_path: Option<str> = .None
+    pub tool_hashes_loaded: bool = false
+    pub tool_hashes_dirty: bool = false
     pub connecting: bool = false
     pub listener_error: Option<str> = .None
     pub retrying_port: Option<u16> = .None
@@ -120,6 +164,66 @@ pub struct GatewayState {
     pub bound_port: u16 = 0u16
 }
 
+/// Thread-safe wake listener registry for push notifications (Wave 3 UI / SSE event streams).
+pub linear struct WakeHub {
+    pub sinks: Vec<std.sync.Sink<u64>>
+    pub wakers: Vec<std.sys.Waker>
+}
+
+priv fn eng_release_wake_hub(move hub: WakeHub) {
+    let WakeHub { sinks, wakers } = move hub
+    Vec.drain_with(move sinks) { move s => std.sync.Sink.release(move s) }
+    Vec.drain_with(move wakers) { move w => w.release() }
+}
+
+priv fn eng_notify_wake_hub(hub_opt: Option<std.sync.Shared<std.sync.Mutex<WakeHub>>>, rev: u64) {
+    let .Some(hub_ref) = hub_opt else { return }
+    std.sync.Shared.with_mutex(hub_ref) { mut hub =>
+        let live_sinks: Vec<std.sync.Sink<u64>> = Vec.new_linear<std.sync.Sink<u64>>()
+        while hub.sinks.len_linear() > 0u64 {
+            match try hub.sinks.pop_linear() {
+                .Ok(s) => {
+                    match s.try_send(rev) {
+                        .Ok(()) => live_sinks.push_linear(move s)
+                        .Err(.Full { .. }) => live_sinks.push_linear(move s)
+                        .Err(.Closed { .. }) => std.sync.Sink.release(move s)
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+        while live_sinks.len_linear() > 0u64 {
+            match try live_sinks.pop_linear() {
+                .Ok(s) => hub.sinks.push_linear(move s)
+                .Err(_) => break
+            }
+        }
+        Vec.drain_with(move live_sinks) { move s => std.sync.Sink.release(move s) }
+
+        let live_wakers: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+        while hub.wakers.len_linear() > 0u64 {
+            match try hub.wakers.pop_linear() {
+                .Ok(w) => {
+                    if w.is_closed() {
+                        w.release()
+                    } else {
+                        w.wake()
+                        live_wakers.push_linear(move w)
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+        while live_wakers.len_linear() > 0u64 {
+            match try live_wakers.pop_linear() {
+                .Ok(w) => hub.wakers.push_linear(move w)
+                .Err(_) => break
+            }
+        }
+        Vec.drain_with(move live_wakers) { move w => w.release() }
+    }
+}
+
 /// Linear shared handle to a running `GatewayEngine` (safe across UI, HTTP, stdio, and watcher threads).
 pub linear struct GatewayEngine {
     pub state: std.sync.Shared<std.sync.Mutex<GatewayState>>
@@ -127,6 +231,8 @@ pub linear struct GatewayEngine {
     pub stop_flag: std.sync.Shared<std.sync.Atomic<bool>>
     pub auth_gens: std.sync.Shared<std.sync.Mutex<Map<str, u64>>>
     pub oauth_threads: std.sync.Shared<std.sync.Mutex<Vec<std.sys.Thread<()>>>>
+    pub debug_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    pub wake_hub: Option<std.sync.Shared<std.sync.Mutex<WakeHub>>> = .None
 }
 
 /// Clones the `RouteTable` for lock-free reads and UI snapshots.
@@ -150,7 +256,24 @@ pub fn RouteTable.clone_val(r: RouteTable) -> RouteTable {
         resources
         resource_template_servers: r.resource_template_servers.clone()
         context: r.context.clone()
+        aggregated_instructions: r.aggregated_instructions.clone()
     }
+}
+
+priv fn eng_clone_diagnostics_map(m: Map<str, ServerDiagnostic>) -> Map<str, ServerDiagnostic> {
+    let out: Map<str, ServerDiagnostic> = Map.new()
+    for (k, v) in m.entries() {
+        out.insert(k.clone(), v.clone())
+    }
+    out
+}
+
+priv fn eng_clone_client_sessions(m: Map<str, ClientSession>) -> Vec<ClientSession> {
+    let out: Vec<ClientSession> = []
+    for (_, v) in m.entries() {
+        out.push(v.clone())
+    }
+    out
 }
 
 /// Clones a `Map<str, ServerStatus>`.
@@ -217,6 +340,7 @@ priv fn publish_catalog(mut st: GatewayState, move built: BuiltCatalog) {
     st.pending_catalog = .Some(built.catalog)
     st.catalog_revision += 1
     st.revision += 1
+    st.event_revision += 1
 }
 
 // The downstream bridge owns its catalog. Transfer the validated snapshot once
@@ -224,14 +348,27 @@ priv fn publish_catalog(mut st: GatewayState, move built: BuiltCatalog) {
 priv fn take_catalog(mut st: GatewayState) -> mcp.Catalog fails { mcp.Error } {
     let pending = std.mem.replace<Option<mcp.Catalog>>(mut st.pending_catalog, .None)
     if move pending is .Some(cat) { return move cat }
-    let built = build_route_table(st.config, st.inventories)?
+    let built = build_route_table_with_state(st.config, st.inventories, st.approved_tool_hashes, st.tool_usage)?
     built.catalog
 }
 
-/// Rebuilds `routes` and `catalog` inside `st` from current `config` and `inventories`, bumping `revision`.
+/// Rebuilds `routes` and `catalog` inside `st` from current `config` and `inventories`,
+/// pinning baseline tool schema hashes (TOFU) and detecting rug-pull schema mutations.
 pub fn GatewayState.rebuild_catalog(mut st: GatewayState) fails { mcp.Error } {
     let sp = DebugSpan.begin(st.debug.enabled)
-    let built = build_route_table(st.config, st.inventories)?
+    let built = build_route_table_with_state(st.config, st.inventories, st.approved_tool_hashes, st.tool_usage)?
+    // Auto-pin baseline hashes on first discovery (TOFU) so later silent mutations raise `schema_changed`.
+    for tr in built.routes.tool_list {
+        if !tr.schema_hash.is_empty() && !st.approved_tool_hashes.contains(tr.public_name) {
+            st.approved_tool_hashes.insert(tr.public_name.clone(), ApprovedToolSchema {
+                hash: tr.schema_hash.clone()
+                description: tr.description.clone()
+                schema_bytes: tr.schema_bytes
+                approved_at_ms: 0u64
+            })
+            st.tool_hashes_dirty = true
+        }
+    }
     publish_catalog(mut st, move built)
     if st.debug.enabled {
         let ctx = st.routes.context
@@ -247,29 +384,565 @@ pub fn GatewayState.rebuild_catalog(mut st: GatewayState) fails { mcp.Error } {
     }
 }
 
+/// Rebuilds the catalog without silently swallowing errors: records any failure in `last_reload_error` & `DebugRing`.
+priv fn eng_rebuild_catalog_checked(mut st: GatewayState, context: str) -> bool {
+    match try st.rebuild_catalog() {
+        .Ok(()) => true
+        .Err(e) => {
+            let msg = "catalog rebuild failed ($context): ${e.message}"
+            st.last_reload_error = .Some(redact_and_bound(msg))
+            st.revision += 1
+            st.event_revision += 1
+            if st.debug.enabled {
+                let _ = st.debug.record("catalog", "catalog.rebuild", context, "error", DebugSample {}, msg)
+            }
+            false
+        }
+    }
+}
+
+priv fn eng_set_diagnostic(mut st: GatewayState, server_id: str, cause: DiagnosticCause, message: str) {
+    let bounded_msg = redact_and_bound(message)
+    let fix = cause.suggested_fix()
+    st.diagnostics.insert(server_id.clone(), ServerDiagnostic {
+        cause
+        message: bounded_msg.clone()
+        suggested_fix: fix.clone()
+    })
+    let updated = st.metrics.modify(server_id) { mut m =>
+        m.last_error = .Some(bounded_msg.clone())
+        m.last_cause = .Some(cause)
+        m.last_suggested_fix = .Some(fix.clone())
+    }
+    if !updated {
+        let m = ServerMetrics.new()
+        m.last_error = .Some(bounded_msg.clone())
+        m.last_cause = .Some(cause)
+        m.last_suggested_fix = .Some(fix.clone())
+        st.metrics.insert(server_id.clone(), move m)
+    }
+}
+
+priv fn eng_clear_diagnostic(mut st: GatewayState, server_id: str) {
+    st.diagnostics.remove(server_id)
+    let _ = st.metrics.modify(server_id) { mut m =>
+        m.last_error = .None
+        m.last_cause = .None
+        m.last_suggested_fix = .None
+    }
+}
+
+priv fn eng_retire_http_client(mut st: GatewayState, server_id: str) {
+    if st.http_clients.remove(server_id) is .Some(hc) {
+        st.http_retired_clients.push(move hc)
+    }
+}
+
+priv fn eng_close_retired_http_clients(eng: GatewayEngine) needs { http.Client, std.sys.Clock } {
+    let retired = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        std.mem.replace(mut st.http_retired_clients, [])
+    }
+    for hc in mut retired {
+        hc.close()
+    }
+}
+
+/// Registers a `std.sync.Sink<u64>` notified with `event_revision` on every gateway state change.
+pub fn GatewayEngine.register_wake_sink(eng: GatewayEngine, move sink: std.sync.Sink<u64>) {
+    match eng.wake_hub {
+        .Some(hub_ref) => {
+            std.sync.Shared.with_mutex(hub_ref) { mut hub =>
+                hub.sinks.push_linear(move sink)
+            }
+        }
+        .None => std.sync.Sink.release(move sink)
+    }
+}
+
+/// Registers a `std.sys.Waker` woken whenever gateway state changes (for event loops / reactors).
+pub fn GatewayEngine.register_wake_waker(eng: GatewayEngine, move waker: std.sys.Waker) {
+    match eng.wake_hub {
+        .Some(hub_ref) => {
+            std.sync.Shared.with_mutex(hub_ref) { mut hub =>
+                hub.wakers.push_linear(move waker)
+            }
+        }
+        .None => waker.release()
+    }
+}
+
+/// Creates a bounded `Channel<u64>` subscribed to every gateway `event_revision` change.
+pub fn GatewayEngine.subscribe_events(eng: GatewayEngine, cap: u64 = 64u64) -> std.sync.Channel<u64> {
+    let ch: std.sync.Channel<u64> = std.sync.Channel.new(if cap == 0u64 { 16u64 } else { cap })
+    eng.register_wake_sink(ch.sink())
+    ch
+}
+
+/// Clears all registered push wake listeners.
+pub fn GatewayEngine.clear_wake_listeners(eng: GatewayEngine) {
+    if eng.wake_hub is .Some(hub_ref) {
+        std.sync.Shared.with_mutex(hub_ref) { mut hub =>
+            while hub.sinks.len_linear() > 0u64 {
+                match try hub.sinks.pop_linear() {
+                    .Ok(s) => std.sync.Sink.release(move s)
+                    .Err(_) => break
+                }
+            }
+            while hub.wakers.len_linear() > 0u64 {
+                match try hub.wakers.pop_linear() {
+                    .Ok(w) => w.release()
+                    .Err(_) => break
+                }
+            }
+        }
+    }
+}
+
+/// Returns the monotonic state-change event revision counter.
+pub fn GatewayEngine.event_revision(eng: GatewayEngine) -> u64 {
+    std.sync.Shared.with_mutex(eng.state) { mut st => st.event_revision }
+}
+
+/// Increments `event_revision` and wakes all registered listeners outside the state lock.
+pub fn GatewayEngine.notify_change(eng: GatewayEngine) {
+    let rev = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.event_revision += 1
+        st.event_revision
+    }
+    eng_notify_wake_hub(eng.wake_hub, rev)
+}
+
+/// Flips `desktop_worker = true` immediately on launch and transitions enabled non-lazy servers
+/// into per-server `.Starting` status (eliminating the global `connecting` UI lockout).
+pub fn GatewayEngine.enable_desktop_worker(eng: GatewayEngine) {
+    let rev = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.desktop_worker = true
+        st.connecting = false
+        let ids: Vec<str> = []
+        for s in st.config.servers {
+            if s.enabled && !s.lazy_start && !st.mocks.contains(s.id) {
+                ids.push(s.id.clone())
+            }
+        }
+        for id in ids {
+            enqueue_connection(mut st, id)
+        }
+        st.revision += 1
+        st.event_revision += 1
+        st.event_revision
+    }
+    eng_notify_wake_hub(eng.wake_hub, rev)
+}
+
+/// Returns traffic entries recorded after `after_seq`, ordered newest-first (delta UI sync).
+pub fn GatewayEngine.traffic_since(eng: GatewayEngine, after_seq: u64) -> Vec<TrafficEntry> {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.traffic.snapshot_since(after_seq)
+    }
+}
+
+/// Returns aggregated upstream server instructions for downstream `Session.Config.instructions`.
+pub fn GatewayEngine.aggregated_instructions(eng: GatewayEngine) -> Option<str> {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.routes.aggregated_instructions.clone()
+    }
+}
+
+/// Records or updates an active downstream MCP client session from an `Initialized` event.
+pub fn GatewayEngine.record_client_session(
+    eng: GatewayEngine,
+    session_id: str,
+    client_name: str,
+    client_version: str,
+    transport: ClientTransport,
+) needs { std.sys.Clock } {
+    let now_ns = std.time.wall_ns()
+    let now_ms: u64 = if now_ns > 0 { (now_ns / 1_000_000).to_u64() } else { 0u64 }
+    let rev = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let key = if session_id.is_empty() {
+            match transport { .Http => "http:stateless", .Stdio => "stdio:local" }
+        } else {
+            session_id.clone()
+        }
+        let prev_calls: u64 = match st.client_sessions.get_view(key) {
+            .Some(ex) => ex.call_count
+            .None => 0u64
+        }
+        let connected_ms: u64 = match st.client_sessions.get_view(key) {
+            .Some(ex) if ex.connected_at_ms > 0u64 => ex.connected_at_ms
+            _ => now_ms
+        }
+        st.client_sessions.insert(key.clone(), ClientSession {
+            session_id: key
+            client_name: client_name.clone()
+            client_version: client_version.clone()
+            transport
+            connected_at_ms: connected_ms
+            last_seen_ms: now_ms
+            call_count: prev_calls
+        })
+        st.revision += 1
+        st.event_revision += 1
+        st.event_revision
+    }
+    eng_notify_wake_hub(eng.wake_hub, rev)
+}
+
+/// Updates `last_seen_ms` and `call_count` for an active client session and returns its `client_name`.
+pub fn GatewayEngine.touch_client_session(
+    eng: GatewayEngine,
+    session_id: str,
+) -> Option<str> needs { std.sys.Clock } {
+    if session_id.is_empty() {
+        return .None
+    }
+    let now_ns = std.time.wall_ns()
+    let now_ms: u64 = if now_ns > 0 { (now_ns / 1_000_000).to_u64() } else { 0u64 }
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let name_opt: Option<str> = .None
+        let _ = st.client_sessions.modify(session_id) { mut sess =>
+            sess.last_seen_ms = now_ms
+            sess.call_count = sess.call_count + 1u64
+            name_opt = .Some(sess.client_name.clone())
+        }
+        name_opt
+    }
+}
+
+/// Removes a closed or evicted downstream client session.
+pub fn GatewayEngine.remove_client_session(eng: GatewayEngine, session_id: str) {
+    let rev_opt: Option<u64> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if st.client_sessions.remove(session_id).is_some() {
+            st.revision += 1
+            st.event_revision += 1
+            .Some(st.event_revision)
+        } else {
+            .None
+        }
+    }
+    if rev_opt is .Some(rev) {
+        eng_notify_wake_hub(eng.wake_hub, rev)
+    }
+}
+
+/// Returns all currently active downstream MCP client sessions.
+pub fn GatewayEngine.active_client_sessions(eng: GatewayEngine) -> Vec<ClientSession> {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        eng_clone_client_sessions(st.client_sessions)
+    }
+}
+
+/// Loads persisted approved tool schema hashes from `<config_dir>/tool-hashes.json`.
+pub fn GatewayEngine.load_tool_hashes(eng: GatewayEngine) needs { std.sys.Env, std.sys.Fs } {
+    let cfg_path = std.sync.Shared.with_mutex(eng.state) { mut st => st.config_path.clone() }
+    let path_opt = resolve_tool_hashes_path(cfg_path)
+    let loaded: Map<str, ApprovedToolSchema> = match path_opt {
+        .Some(p) => load_tool_hashes(p)
+        .None => Map.new()
+    }
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.tool_hashes_path = path_opt
+        st.tool_hashes_loaded = true
+        for (k, v) in loaded.entries() {
+            st.approved_tool_hashes.insert(k.clone(), v.clone())
+        }
+        if !st.inventories.is_empty() {
+            let _ = eng_rebuild_catalog_checked(mut st, "load_tool_hashes")
+        }
+    }
+}
+
+/// Persists dirty approved tool schema hashes atomically (`0600`) to `tool-hashes.json` if a path is configured.
+pub fn GatewayEngine.flush_tool_hashes(eng: GatewayEngine) needs { std.sys.Fs, ProcessMetricsSys } {
+    let to_save: Option<(str, Map<str, ApprovedToolSchema>)> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if !st.tool_hashes_dirty {
+            .None
+        } else {
+            let path_opt: Option<str> = match st.tool_hashes_path {
+                .Some(p) if !p.is_empty() => .Some(p.clone())
+                _ => match st.config_path {
+                    .Some(cp) if !cp.is_empty() => {
+                        let dir = match try std.path.parent(cp) { .Ok(d) if !d.is_empty() => d, _ => "." }
+                        let p = std.path.join(dir, "tool-hashes.json")
+                        st.tool_hashes_path = .Some(p.clone())
+                        .Some(p)
+                    }
+                    _ => .None
+                }
+            }
+            match path_opt {
+                .Some(path) => {
+                    st.tool_hashes_dirty = false
+                    let cloned: Map<str, ApprovedToolSchema> = Map.new()
+                    for (k, v) in st.approved_tool_hashes.entries() {
+                        cloned.insert(k.clone(), v.clone())
+                    }
+                    .Some((path, move cloned))
+                }
+                .None => {
+                    st.tool_hashes_dirty = false
+                    .None
+                }
+            }
+        }
+    }
+    if to_save is .Some((path, hashes)) {
+        let _ = save_tool_hashes(path, hashes)
+    }
+}
+
+/// Approves the current mutated schema for `public_name` in memory, clearing `schema_changed`.
+pub fn GatewayEngine.approve_tool_schema_in_memory(eng: GatewayEngine, public_name: str) -> bool needs { std.sys.Clock } {
+    let now_ns = std.time.wall_ns()
+    let now_ms: u64 = if now_ns > 0 { (now_ns / 1_000_000).to_u64() } else { 0u64 }
+    let rev_opt: Option<u64> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let .Some(tr) = st.routes.tools.get_view(public_name) else {
+            return .None
+        }
+        let rec = ApprovedToolSchema {
+            hash: tr.schema_hash.clone()
+            description: tr.description.clone()
+            schema_bytes: tr.schema_bytes
+            approved_at_ms: now_ms
+        }
+        st.approved_tool_hashes.insert(public_name.clone(), move rec)
+        st.tool_hashes_dirty = true
+        let _ = eng_rebuild_catalog_checked(mut st, "approve_tool_schema:$public_name")
+        .Some(st.event_revision)
+    }
+    match rev_opt {
+        .Some(rev) => {
+            eng_notify_wake_hub(eng.wake_hub, rev)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Approves the current mutated schema for `public_name`, clearing `schema_changed` and persisting `tool-hashes.json` (`0600`).
+pub fn GatewayEngine.approve_tool_schema(
+    eng: GatewayEngine,
+    public_name: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock, ProcessMetricsSys } {
+    let ok = eng.approve_tool_schema_in_memory(public_name)
+    if ok {
+        eng.flush_tool_hashes()
+    }
+    ok
+}
+
+/// Returns all discovered tools currently flagged with `schema_changed == true` (rug-pull alerts).
+pub fn GatewayEngine.tool_schema_alerts(eng: GatewayEngine) -> Vec<ToolRoute> {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let out: Vec<ToolRoute> = []
+        for tr in st.routes.tool_list {
+            if tr.schema_changed {
+                out.push(tr.clone())
+            }
+        }
+        out
+    }
+}
+
+/// Persists any OAuth tokens refreshed during runtime dispatch to `oauth-tokens.json` (`0600`).
+pub fn GatewayEngine.flush_pending_oauth_saves(eng: GatewayEngine) needs { std.sys.Fs, ProcessMetricsSys } {
+    let (store_path, pending) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        (st.oauth_store_path.clone(), std.mem.replace(mut st.pending_oauth_saves, []))
+    }
+    if store_path.is_empty() || pending.is_empty() {
+        return
+    }
+    for (sid, rec) in pending {
+        if (try upsert_oauth_record(store_path, sid, rec)) is .Err(e) {
+            eng.record_debug("oauth", "oauth.persist", sid, "error", DebugSample {}, e.message)
+        }
+    }
+}
+
+/// Increments per-tool call count and last-called timestamp in `GatewayState` and active `RouteTable`.
+pub fn GatewayEngine.record_tool_usage(eng: GatewayEngine, public_name: str, called_ms: u64) {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let next_cnt: u64 = match st.tool_usage.get_view(public_name) {
+            .Some(u) => u.call_count + 1u64
+            .None => 1u64
+        }
+        st.tool_usage.insert(public_name.clone(), ToolUsageStats {
+            call_count: next_cnt
+            last_called_ms: .Some(called_ms)
+        })
+        let _ = st.routes.tools.modify(public_name) { mut tr =>
+            tr.call_count = next_cnt
+            tr.last_called_ms = .Some(called_ms)
+        }
+        for tr in mut st.routes.tool_list {
+            if tr.public_name == public_name {
+                tr.call_count = next_cnt
+                tr.last_called_ms = .Some(called_ms)
+                break
+            }
+        }
+    }
+}
+
+/// Handles a live stdio child exit (idle or mid-call) with idempotent connection-ID guarding,
+/// restart counting, exponential backoff, and crash-loop circuit breaking.
+priv fn eng_handle_stdio_crash_state(
+    st_ref: std.sync.Shared<std.sync.Mutex<GatewayState>>,
+    server_id: str,
+    conn_id: u64,
+    reason: str,
+    stderr_tail: Option<str>,
+    wake_opt: Option<std.sync.Shared<std.sync.Mutex<WakeHub>>> = .None,
+) {
+    let rev_opt: Option<u64> = std.sync.Shared.with_mutex(st_ref) { mut st =>
+        if conn_id != 0u64 && connection_id(st, server_id) != conn_id {
+            return .None
+        }
+        if stderr_tail is .Some(tail) {
+            st.stderr_tails.insert(server_id.clone(), redact_and_bound(tail))
+        }
+        let restart = false
+        for server in st.config.servers {
+            if server.id == server_id {
+                restart = server.enabled && server.auto_restart
+                break
+            }
+        }
+        let _ = st.metrics.modify(server_id) { mut metric =>
+            metric.pid = .None
+            metric.rss_kb = .None
+        }
+        // Clear old inventory so stale tools are withdrawn immediately.
+        st.inventories.remove(server_id)
+        if restart {
+            let now_ns = std.perf.now_ns()
+            let ct: CrashTracker = match st.crash_trackers.get_view(server_id) {
+                .Some(prev) => prev.to_owned()
+                .None => CrashTracker { window_start_ns: now_ns }
+            }
+            if ct.window_start_ns == 0u64 || now_ns.saturating_sub(ct.window_start_ns) > ENG_CRASH_WINDOW_NS {
+                ct.window_start_ns = now_ns
+                ct.crash_count = 1u64
+                ct.last_delay_s = 0u64
+                ct.circuit_open = false
+            } else {
+                ct.crash_count = ct.crash_count + 1u64
+            }
+            if ct.crash_count >= ENG_CRASH_MAX_IN_WINDOW {
+                ct.circuit_open = true
+                st.crash_trackers.insert(server_id.clone(), ct)
+                st.stdio_retries.remove(server_id)
+                let msg = "Server crash-looping (${ct.crash_count} exits in 60s); automatic restart paused."
+                st.statuses.insert(server_id.clone(), .Error { message: msg.clone() })
+                eng_set_diagnostic(mut st, server_id, .ProcessExited, msg)
+            } else {
+                let delay = if ct.last_delay_s == 0u64 {
+                    1u64
+                } else {
+                    std.num.min(ENG_CRASH_MAX_BACKOFF_S, ct.last_delay_s * 2u64)
+                }
+                ct.last_delay_s = delay
+                st.crash_trackers.insert(server_id.clone(), ct)
+                let _ = st.metrics.modify(server_id) { mut metric =>
+                    metric.restarts = metric.restarts + 1u64
+                }
+                st.stdio_retries.insert(server_id.clone(), DiscoveryRetry {
+                    due_ns: now_ns + delay * 1_000_000_000u64
+                    delay_s: delay
+                })
+                let msg = "$reason · Restarting in ${delay}s"
+                st.statuses.insert(server_id.clone(), .Error { message: msg.clone() })
+                eng_set_diagnostic(mut st, server_id, .ProcessExited, msg)
+            }
+        } else {
+            let msg = "Local server disconnected. Automatic restart is off."
+            st.statuses.insert(server_id.clone(), .Error { message: msg.clone() })
+            eng_set_diagnostic(mut st, server_id, .ProcessExited, msg)
+        }
+        let _ = eng_rebuild_catalog_checked(mut st, "stdio_crash:$server_id")
+        if st.debug.enabled {
+            let _ = st.debug.record("upstream", "upstream.closed", server_id, "error", DebugSample {}, "restart=$restart reason=$reason")
+        }
+        .Some(st.event_revision)
+    }
+    if rev_opt is .Some(rev) {
+        eng_notify_wake_hub(wake_opt, rev)
+    }
+}
+
+/// Applies a dynamic catalog refresh triggered by an upstream `notifications/*/list_changed` event.
+priv fn eng_apply_refreshed_inventory_state(
+    st_ref: std.sync.Shared<std.sync.Mutex<GatewayState>>,
+    server_id: str,
+    conn_id: u64,
+    move new_inv: ServerInventory,
+    wake_opt: Option<std.sync.Shared<std.sync.Mutex<WakeHub>>> = .None,
+) {
+    let rev_opt: Option<u64> = std.sync.Shared.with_mutex(st_ref) { mut st =>
+        let cur_cid = connection_id(st, server_id)
+        if conn_id != 0u64 && cur_cid != conn_id {
+            return .None
+        }
+        new_inv.connection_id = if cur_cid != 0u64 { cur_cid } else { conn_id }
+        st.inventories.insert(server_id.clone(), move new_inv)
+        let _ = eng_rebuild_catalog_checked(mut st, "list_changed:$server_id")
+        if st.debug.enabled {
+            let _ = st.debug.record("upstream", "upstream.list_changed", server_id, "ok", DebugSample {}, "catalog refreshed")
+        }
+        .Some(st.event_revision)
+    }
+    if rev_opt is .Some(rev) {
+        eng_notify_wake_hub(wake_opt, rev)
+    }
+}
+
 /// Builds a fresh `GatewayEngine`.
 pub fn GatewayEngine.new(move config: GatewayConfig, config_path: Option<str>) -> GatewayEngine fails { mcp.Error } {
+    let dbg_on = config.gateway.debug
     let st = GatewayState.new(move config, config_path)?
     let pool: Vec<LiveStdioSlot> = Vec.new_linear<LiveStdioSlot>()
     let gens: Map<str, u64> = Map.new()
     let othreads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let hub = WakeHub {
+        sinks: Vec.new_linear<std.sync.Sink<u64>>()
+        wakers: Vec.new_linear<std.sys.Waker>()
+    }
     GatewayEngine {
         state: std.sync.Shared.new_mutex(move st)
         stdio_pool: std.sync.Shared.new_mutex(move pool)
         stop_flag: std.sync.Shared.new_atomic(false)
         auth_gens: std.sync.Shared.new_mutex(move gens)
         oauth_threads: std.sync.Shared.new_mutex(move othreads)
+        debug_flag: .Some(std.sync.Shared.new_atomic(dbg_on))
+        wake_hub: .Some(std.sync.Shared.new_mutex(move hub))
     }
 }
 
 /// Increments refcounts to pass `GatewayEngine` to another thread.
 pub fn GatewayEngine.share(eng: GatewayEngine) -> GatewayEngine {
+    let dbg_copy: Option<std.sync.Shared<std.sync.Atomic<bool>>> = match eng.debug_flag {
+        .Some(f) => .Some(f.share())
+        .None => .None
+    }
+    let wake_copy: Option<std.sync.Shared<std.sync.Mutex<WakeHub>>> = match eng.wake_hub {
+        .Some(h) => .Some(h.share())
+        .None => .None
+    }
     GatewayEngine {
         state: eng.state.share()
         stdio_pool: eng.stdio_pool.share()
         stop_flag: eng.stop_flag.share()
         auth_gens: eng.auth_gens.share()
         oauth_threads: eng.oauth_threads.share()
+        debug_flag: move dbg_copy
+        wake_hub: move wake_copy
+    }
+}
+
+/// Updates the lock-free atomic debug flag (kept in sync with `GatewayState.debug.enabled`).
+pub fn GatewayEngine.sync_debug_flag(eng: GatewayEngine, enabled: bool) {
+    if eng.debug_flag is .Some(f) {
+        f.with { a => a.store(enabled, .Release) }
     }
 }
 
@@ -285,7 +958,7 @@ pub fn GatewayEngine.should_stop(eng: GatewayEngine) -> bool {
 
 /// Releases one reference to `GatewayEngine` (shutting down stdio children only via `shutdown_all`).
 pub fn GatewayEngine.release(move eng: GatewayEngine) {
-    let GatewayEngine { state, stdio_pool, stop_flag, auth_gens, oauth_threads } = move eng
+    let GatewayEngine { state, stdio_pool, stop_flag, auth_gens, oauth_threads, debug_flag, wake_hub } = move eng
     std.sync.Shared.release_mutex(move state)
     std.sync.Shared.release_mutex_with(move stdio_pool) { move pool =>
         Vec.drain_with(move pool) { move slot => shutdown_stdio_slot(move slot) }
@@ -294,6 +967,12 @@ pub fn GatewayEngine.release(move eng: GatewayEngine) {
     std.sync.Shared.release_mutex(move auth_gens)
     std.sync.Shared.release_mutex_with(move oauth_threads) { move threads =>
         Vec.drain_with(move threads) { move thr => std.sys.Thread.join(move thr) }
+    }
+    if move debug_flag is .Some(f) {
+        std.sync.Shared.release_atomic(move f)
+    }
+    if move wake_hub is .Some(h) {
+        std.sync.Shared.release_mutex_with(move h) { move wh => eng_release_wake_hub(move wh) }
     }
 }
 
@@ -309,6 +988,18 @@ pub fn GatewayEngine.shutdown_stdio_all(eng: GatewayEngine) {
         }
     }
     Vec.drain_with(move drained) { move slot => shutdown_stdio_slot(move slot) }
+}
+
+/// Returns a cloned shared `StdioActorHandle` without removing `LiveStdioSlot` from `stdio_pool`.
+priv fn eng_get_stdio_handle(eng: GatewayEngine, server_id: str, expected_conn: u64) -> Option<StdioActorHandle> {
+    std.sync.Shared.with_mutex(eng.stdio_pool) { mut pool =>
+        for slot in pool.view_linear() {
+            if slot.server_id == server_id && (expected_conn == 0u64 || slot.connection_id == expected_conn) {
+                return .Some(slot.handle())
+            }
+        }
+        .None
+    }
 }
 
 priv fn take_stdio_slot(eng: GatewayEngine, server_id: str) -> Option<LiveStdioSlot> {
@@ -345,22 +1036,61 @@ priv fn take_stdio_slot(eng: GatewayEngine, server_id: str) -> Option<LiveStdioS
     found
 }
 
-/// Removes and shuts down a single stdio upstream actor by `server_id`.
-pub fn GatewayEngine.stop_stdio_server(eng: GatewayEngine, server_id: str) {
-    match take_stdio_slot(eng, server_id) {
+priv fn eng_take_stdio_slot_if_conn(eng: GatewayEngine, server_id: str, conn_id: u64) -> Option<LiveStdioSlot> {
+    let found: Option<LiveStdioSlot> = .None
+    std.sync.Shared.with_mutex(eng.stdio_pool) { mut pool =>
+        let kept: Vec<LiveStdioSlot> = Vec.new_linear<LiveStdioSlot>()
+        while pool.len_linear() > 0 {
+            match try pool.pop_linear() {
+                .Ok(slot) => {
+                    let is_match = slot.server_id == server_id && (conn_id == 0u64 || slot.connection_id == conn_id)
+                    match move found {
+                        .None if is_match => found = .Some(move slot)
+                        .None => {
+                            found = .None
+                            kept.push_linear(move slot)
+                        }
+                        .Some(prev) => {
+                            found = .Some(move prev)
+                            kept.push_linear(move slot)
+                        }
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+        while kept.len_linear() > 0 {
+            match try kept.pop_linear() {
+                .Ok(slot) => pool.push_linear(move slot)
+                .Err(_) => break
+            }
+        }
+        Vec.drain_with(move kept) { move slot => shutdown_stdio_slot(move slot) }
+    }
+    found
+}
+
+/// Removes and shuts down a single stdio upstream actor by `server_id` if its `connection_id` matches.
+priv fn eng_stop_stdio_server_if_conn(eng: GatewayEngine, server_id: str, conn_id: u64) {
+    match eng_take_stdio_slot_if_conn(eng, server_id, conn_id) {
         .Some(slot) => {
             std.sync.Shared.with_mutex(eng.state) { mut st =>
-                if st.metrics.get_view(server_id) is .Some(existing) && existing.pid == slot.pid {
-                    let updated = existing.clone_val()
-                    updated.pid = .None
-                    updated.rss_kb = .None
-                    st.metrics.insert(server_id.clone(), move updated)
+                let _ = st.metrics.modify(server_id) { mut existing =>
+                    if existing.pid == slot.pid {
+                        existing.pid = .None
+                        existing.rss_kb = .None
+                    }
                 }
             }
             shutdown_stdio_slot(move slot)
         }
         .None => ()
     }
+}
+
+/// Removes and shuts down a single stdio upstream actor by `server_id`.
+pub fn GatewayEngine.stop_stdio_server(eng: GatewayEngine, server_id: str) {
+    eng_stop_stdio_server_if_conn(eng, server_id, 0u64)
 }
 
 priv fn build_snapshot_from_state(st: GatewayState, move prior: Option<RouteTable> = .None) -> GatewaySnapshot {
@@ -394,12 +1124,18 @@ priv fn build_snapshot_from_state(st: GatewayState, move prior: Option<RouteTabl
         listener: st.listener.clone()
         bound_port: st.bound_port
         started_at_ms: st.started_at_ms
+        diagnostics: eng_clone_diagnostics_map(st.diagnostics)
+        client_sessions: eng_clone_client_sessions(st.client_sessions)
+        event_revision: st.event_revision
     }
 }
 
-/// Returns whether structured debug logging and profiling is enabled.
+/// Returns whether structured debug logging and profiling is enabled (lock-free atomic load).
 pub fn GatewayEngine.is_debug_enabled(eng: GatewayEngine) -> bool {
-    std.sync.Shared.with_mutex(eng.state) { mut st => st.debug.enabled }
+    match eng.debug_flag {
+        .Some(f) => f.with { a => a.load(.Acquire) }
+        .None => std.sync.Shared.with_mutex(eng.state) { mut st => st.debug.enabled }
+    }
 }
 
 /// Records a structured debug event when debug mode is enabled.
@@ -412,6 +1148,9 @@ pub fn GatewayEngine.record_debug(
     sample: DebugSample,
     detail: str,
 ) {
+    if !eng.is_debug_enabled() {
+        return
+    }
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         if st.debug.enabled {
             let _ = st.debug.record(category, op, target, status, sample, detail)
@@ -509,7 +1248,8 @@ pub fn GatewayEngine.debug_snapshot(eng: GatewayEngine) -> DebugSnapshot {
     }
 }
 
-/// Refreshes self, peak, and child-server RSS readings into `eng.state` using native OS APIs.
+/// Refreshes self, peak, and child-server RSS readings into `eng.state` using native OS APIs
+/// without cloning `ServerMetrics` or acquiring redundant locks.
 pub fn GatewayEngine.refresh_rss(eng: GatewayEngine) needs { std.sys.Fs, ProcessMetricsSys } {
     let dbg_on = eng.is_debug_enabled()
     let sp = DebugSpan.begin(dbg_on)
@@ -520,25 +1260,42 @@ pub fn GatewayEngine.refresh_rss(eng: GatewayEngine) needs { std.sys.Fs, Process
         st.gateway_rss_kb = self_rss
         st.physical_footprint_kb = footprint
         st.peak_rss_kb = peak_rss
-        for (sid, m) in st.metrics.entries() {
-            pids.push((sid.clone(), m.pid))
+        st.metrics.for_each { sid, m =>
+            if m.pid.is_some() {
+                pids.push((sid.clone(), m.pid))
+            }
         }
     }
-    let rss_updates: Vec<(str, Option<i32>, Option<u64>)> = []
+    if pids.is_empty() {
+        if dbg_on {
+            eng.record_debug(
+                "rss",
+                "rss.refresh",
+                "self+children",
+                "ok",
+                sp.finish(),
+                "gw_kb=${self_rss ?? 0u64} peak_kb=${peak_rss ?? 0u64} srv_kb=0"
+            )
+        }
+        eng.flush_tool_hashes()
+        eng.flush_pending_oauth_saves()
+        return
+    }
+    let rss_updates: Vec<(str, Option<i32>, Option<u64>)> = Vec.with_capacity(pids.len())
     for (sid, pid) in pids {
-        let r: Option<u64> = if pid is .Some(_) { read_process_rss_kb(pid) } else { .None }
+        let r: Option<u64> = read_process_rss_kb(pid)
         rss_updates.push((sid.clone(), pid, r))
     }
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         let srv_sum: u64 = 0u64
         for (sid, pid, r_opt) in rss_updates {
-            if st.metrics.get_view(sid) is .Some(existing) && existing.pid == pid {
-                if r_opt is .Some(kb) {
-                    srv_sum = srv_sum + kb
+            let _ = st.metrics.modify(sid) { mut existing =>
+                if existing.pid == pid {
+                    if r_opt is .Some(kb) {
+                        srv_sum = srv_sum + kb
+                    }
+                    existing.rss_kb = r_opt
                 }
-                let updated = existing.clone_val()
-                updated.rss_kb = r_opt
-                st.metrics.insert(sid.clone(), move updated)
             }
         }
         if st.debug.enabled {
@@ -553,6 +1310,8 @@ pub fn GatewayEngine.refresh_rss(eng: GatewayEngine) needs { std.sys.Fs, Process
             )
         }
     }
+    eng.flush_tool_hashes()
+    eng.flush_pending_oauth_saves()
 }
 
 /// Takes a full `GatewaySnapshot` and refreshes live process RSS readings.
@@ -608,9 +1367,30 @@ priv fn server_matches_http_url(st: GatewayState, server_id: str, url: str) -> b
     false
 }
 
+priv fn server_matches_stdio(
+    st: GatewayState,
+    server_id: str,
+    expected_transport: TransportConfig,
+) -> bool {
+    for s in st.config.servers {
+        if s.id == server_id {
+            if !s.enabled {
+                return false
+            }
+            return s.transport is .Stdio { .. } && transport_eq(s.transport, expected_transport)
+        }
+    }
+    false
+}
+
 priv fn install_inventory(mut st: GatewayState, id: str, move inventory: ServerInventory) {
     st.last_connection_id += 1
     inventory.connection_id = st.last_connection_id
+    st.inventories.insert(id.clone(), move inventory)
+}
+
+priv fn eng_install_inventory_with_id(mut st: GatewayState, id: str, conn_id: u64, move inventory: ServerInventory) {
+    inventory.connection_id = conn_id
     st.inventories.insert(id.clone(), move inventory)
 }
 

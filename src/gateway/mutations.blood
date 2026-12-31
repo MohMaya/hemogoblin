@@ -76,34 +76,52 @@ priv fn GatewayEngine.replace_config(
                 }
             }
             st.debug.configure(new_cfg.gateway.debug, new_cfg.gateway.debug_log, new_cfg.gateway.debug_capacity)
+            st.traffic.set_capacity(new_cfg.gateway.traffic_capacity)
             st.config = new_cfg.clone_val()
             st.last_reload_error = .None
             for id in purge_oauth_ids {
                 st.oauth_records.remove(id)
-                st.http_clients.remove(id)
+                eng_retire_http_client(mut st, id)
                 st.inventories.remove(id)
             }
             for id in diff.removed {
                 st.http_retries.remove(id)
+                st.stdio_retries.remove(id)
+                st.crash_trackers.remove(id)
                 st.statuses.remove(id)
+                st.diagnostics.remove(id)
                 st.auth.remove(id)
                 st.inventories.remove(id)
                 st.metrics.remove(id)
                 st.stderr_tails.remove(id)
-                st.http_clients.remove(id)
+                st.protocol_versions.remove(id)
+                eng_retire_http_client(mut st, id)
                 st.mocks.remove(id)
             }
             for id in diff.transport_changed {
                 st.http_retries.remove(id)
+                st.stdio_retries.remove(id)
+                st.crash_trackers.remove(id)
+                st.diagnostics.remove(id)
+                st.protocol_versions.remove(id)
                 // A replacement can reuse the same ID and URL with different settings.
                 st.inventories.remove(id)
-                st.http_clients.remove(id)
-                if purge_oauth_ids.contains(id) {
-                    for s in new_cfg.servers {
-                        if s.id == id {
-                            st.auth.insert(id.clone(), compute_static_auth_info(s, parent_env, .None, now_s))
-                            break
+                eng_retire_http_client(mut st, id)
+                for s in new_cfg.servers {
+                    if s.id == id {
+                        let rec_opt: Option<StoredOAuthRecord> = if purge_oauth_ids.contains(id) {
+                            .None
+                        } else {
+                            match s.transport {
+                                .Http { url, .. } => match st.oauth_records.get_view(id) {
+                                    .Some(r) if stored_record_matches_url(r, url) => .Some(r.clone_val())
+                                    _ => .None
+                                }
+                                .Stdio { .. } => .None
+                            }
                         }
+                        st.auth.insert(id.clone(), compute_static_auth_info(s, parent_env, rec_opt, now_s))
+                        break
                     }
                 }
             }
@@ -124,16 +142,20 @@ priv fn GatewayEngine.replace_config(
                     }
                 }
             }
-            let _ = try st.rebuild_catalog()
+            let _ = eng_rebuild_catalog_checked(mut st, "replace_config")
         }
         for id in purge_oauth_ids {
             let next = match gm.get_view(id) { .Some(v) => v + 1u64, .None => 1u64 }
             gm.insert(id.clone(), next)
         }
     }
+    eng.sync_debug_flag(new_cfg.gateway.debug)
+    eng_close_retired_http_clients(eng)
     if !store_path.is_empty() {
         for id in purge_oauth_ids {
-            let _ = try delete_oauth_record(store_path, id)
+            if (try delete_oauth_record(store_path, id)) is .Err(e) {
+                eng.record_debug("oauth", "oauth.purge", id, "error", DebugSample {}, e.message)
+            }
         }
     }
     for id in diff.removed {
@@ -149,6 +171,7 @@ priv fn GatewayEngine.replace_config(
             eng.connect_server_with_env(id, parent_env)
         }
     }
+    eng.notify_change()
     if dbg_on {
         eng.record_debug(
             "config",
@@ -248,7 +271,7 @@ priv fn GatewayState.save_candidate(st: GatewayState, cfg: GatewayConfig) needs 
 }
 
 priv fn GatewayState.commit_metadata(mut st: GatewayState, move cfg: GatewayConfig) needs { std.sys.Fs } fails { ConfigError } {
-    let built = build_route_table(cfg, st.inventories) ?? fail ConfigError { message: "Could not update the tool list." }
+    let built = build_route_table_with_state(cfg, st.inventories, st.approved_tool_hashes, st.tool_usage) ?? fail ConfigError { message: "Could not update the tool list." }
     st.save_candidate(cfg)?
     st.config = cfg
     publish_catalog(mut st, move built)
@@ -281,15 +304,15 @@ pub fn GatewayEngine.repair_command(
             fail ConfigError { message: changed.clone() }
         }
         let candidate = st.config.clone_val()
-        let found = false
-        for srv in mut candidate.servers {
+        let found = for srv in mut candidate.servers {
             if srv.id != repair.id { continue }
             if !srv.enabled || !transport_eq(srv.transport, repair.original) {
                 fail ConfigError { message: changed.clone() }
             }
             srv.transport = .Stdio { command: command.clone(), args: args.clone(), cwd: cwd.clone(), env: env.clone() }
-            found = true
-            break
+            break true
+        } else {
+            false
         }
         if !found { fail ConfigError { message: changed.clone() } }
         st.commit_metadata(move candidate)?
@@ -319,24 +342,78 @@ pub fn GatewayEngine.set_server_enabled(
             }
         }
         if found {
-            st.commit_metadata(move candidate)?
             if !enabled {
+                // Save config BEFORE mutating in-memory state, then remove inventory BEFORE rebuilding routes
+                // so disabled servers leave zero phantom tools or saved_tokens in RouteTable.
+                st.save_candidate(candidate)?
+                st.config = candidate
                 st.http_retries.remove(server_id)
+                st.stdio_retries.remove(server_id)
+                st.crash_trackers.remove(server_id)
+                st.diagnostics.remove(server_id)
                 st.statuses.insert(server_id.clone(), .Stopped)
                 st.inventories.remove(server_id)
-                let _ = st.http_clients.remove(server_id)
-            } else if st.desktop_worker {
-                enqueue_connection(mut st, server_id)
-                scheduled = true
+                eng_retire_http_client(mut st, server_id)
+                let _ = eng_rebuild_catalog_checked(mut st, "set_server_enabled:$server_id")
+            } else {
+                st.commit_metadata(move candidate)?
+                if st.desktop_worker {
+                    enqueue_connection(mut st, server_id)
+                    scheduled = true
+                }
             }
         }
     }
-    if !found || scheduled { return }
+    eng_close_retired_http_clients(eng)
+    if !found { return }
+    eng.notify_change()
+    if scheduled { return }
     if enabled {
         eng.connect_server(server_id)
     } else {
         eng.stop_stdio_server(server_id)
     }
+}
+
+/// Bulk enables or disables all non-locked tools for a single server and persists cleanly.
+pub fn GatewayEngine.set_server_tools_bulk(
+    eng: GatewayEngine,
+    server_id: str,
+    enabled: bool,
+) needs { std.sys.Fs } fails { ConfigError } {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let candidate = st.config.clone_val()
+        let found = false
+        for s in mut candidate.servers {
+            if s.id != server_id { continue }
+            found = true
+            if enabled {
+                let kept: Vec<str> = []
+                let exclusions = std.mem.replace(mut s.filters.disabled_tools, [])
+                for pat in exclusions {
+                    if pat.contains("*") || pat.contains("?") {
+                        kept.push(pat.clone())
+                    }
+                }
+                s.filters.disabled_tools = move kept
+            } else {
+                if st.inventories.get_view(server_id) is .Some(inv) {
+                    for tool in inv.tools {
+                        let (_, locked) = tool_visibility(s.filters, tool.name)
+                        if !locked && !tool.name.contains("*") && !tool.name.contains("?") && !s.filters.disabled_tools.contains(tool.name) {
+                            s.filters.disabled_tools.push(tool.name.clone())
+                        }
+                    }
+                }
+            }
+            break
+        }
+        if !found {
+            fail ConfigError { message: "Server '$server_id' not found." }
+        }
+        st.commit_metadata(move candidate)?
+    }
+    eng.notify_change()
 }
 
 /// Save individual exclusions only. Policy rules and replaced accounts
@@ -377,6 +454,7 @@ pub fn GatewayEngine.set_tool_enabled(
             st.commit_metadata(move candidate)?
         }
     }
+    eng.notify_change()
 }
 
 /// Adds a new server config, persists, and connects it.
@@ -419,7 +497,9 @@ pub fn GatewayEngine.clear_traffic(eng: GatewayEngine) {
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         st.traffic.clear()
         st.revision = st.revision + 1
+        st.event_revision += 1
     }
+    eng.notify_change()
 }
 
 /// Build a separate OAuth connection, preserving the source account's tool restrictions.
@@ -524,4 +604,5 @@ pub fn GatewayEngine.update_settings(
         candidate.gateway.theme = theme
         st.commit_metadata(move candidate)?
     }
+    eng.notify_change()
 }

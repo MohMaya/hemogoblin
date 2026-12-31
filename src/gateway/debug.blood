@@ -150,7 +150,7 @@ pub fn OpProfileStats.avg_allocs(s: OpProfileStats) -> u64 {
     if s.count == 0u64 { 0u64 } else { s.total_allocs / s.count }
 }
 
-/// Percentile duration (`pct` in `0..=100`) over the recent sample ring.
+/// Nearest-rank percentile duration (`pct` in `0..=100`) over the recent sample ring.
 pub fn OpProfileStats.percentile_us(s: OpProfileStats, pct: u64) -> u64 {
     if s.samples_us.is_empty() {
         return 0u64
@@ -158,7 +158,14 @@ pub fn OpProfileStats.percentile_us(s: OpProfileStats, pct: u64) -> u64 {
     let sorted = s.samples_us.clone()
     sorted.sort()
     let clamped = if pct > 100u64 { 100u64 } else { pct }
-    let rank = ((sorted.len() - 1u64) * clamped) / 100u64
+    let n = sorted.len()
+    let rank = if clamped == 0u64 {
+        0u64
+    } else {
+        let ceil_idx = ((n * clamped) + 99u64) / 100u64
+        let idx = ceil_idx.saturating_sub(1u64)
+        if idx >= n { n - 1u64 } else { idx }
+    }
     sorted[rank]
 }
 
@@ -271,12 +278,13 @@ pub fn DebugRing.record(
         buf_copies: sample.buf_copies
         detail: redact_preview(detail)
     }
+    let ret = ev.clone_val()
     bump_op_stats(mut r, category, op, status, sample)
     if r.events.len() >= r.capacity {
         let _ = r.events.pop_front()
     }
-    r.events.push_back(ev.clone_val())
-    .Some(ev)
+    r.events.push_back(move ev)
+    .Some(ret)
 }
 
 /// Drains newly recorded events (ascending `seq`) for streaming to `stderr` / NDJSON log.
@@ -519,7 +527,7 @@ pub fn build_debug_events_json(snap: DebugSnapshot) -> str {
     buf.to_str() ?? "{}"
 }
 
-/// Appends NDJSON lines to `path`, creating parent directories when needed.
+/// Appends NDJSON lines to `path`, creating parent directories only on first missing-parent error.
 pub fn append_debug_lines_to_file(path: str, lines: [str]) needs { std.sys.Fs } {
     if lines.is_empty() {
         return
@@ -529,17 +537,28 @@ pub fn append_debug_lines_to_file(path: str, lines: [str]) needs { std.sys.Fs } 
         payload.push_str(line)
         payload.push_byte('\n')
     }
-    let write_res = try {
-        if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
-            std.sys.Fs.make_dir_all(parent)?
+    let fd_res = try std.sys.Fs.open(path, .Append)
+    let fd_opt: Option<std.os.Fd> = match move fd_res {
+        .Ok(fd) => .Some(move fd)
+        .Err(_) => {
+            if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
+                match try std.sys.Fs.make_dir_all(parent) {
+                    .Ok(()) => ()
+                    .Err(_) => return
+                }
+            }
+            match try std.sys.Fs.open(path, .Append) {
+                .Ok(fd2) => .Some(move fd2)
+                .Err(_) => .None
+            }
         }
-        let fd = std.sys.Fs.open(path, .Append)?
-        defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, payload.view_of())?
     }
-    match write_res {
-        .Ok(()) => ()
-        .Err(_) => ()
+    if move fd_opt is .Some(fd) {
+        defer std.sys.Fs.close_quiet(move fd)
+        match try std.sys.Fs.write_all(fd, payload.view_of()) {
+            .Ok(()) => ()
+            .Err(_) => ()
+        }
     }
 }
 

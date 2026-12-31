@@ -104,11 +104,181 @@ pub struct ServerInventory {
     pub resources: Vec<mcp.Resource> = []
     pub resource_templates: Vec<mcp.Resource.Template> = []
     pub prompts: Vec<mcp.Prompt> = []
+    pub instructions: Option<str> = .None
 }
 
 /// Creates an empty `ServerInventory`.
 pub fn ServerInventory.new() -> ServerInventory {
     ServerInventory {}
+}
+
+/// Per-tool invocation counters powering usage-aware token pruning.
+@derive(Copy, Eq, Show)
+pub struct ToolUsageStats {
+    pub call_count: u64 = 0u64
+    pub last_called_ms: Option<u64> = .None
+}
+
+/// Approved SHA-256 schema fingerprint for one exposed tool (MCP Rug-Pull Guard).
+@derive(Eq, Show)
+pub struct ApprovedToolSchema {
+    pub hash: str
+    pub description: str = ""
+    pub schema_bytes: u64 = 0u64
+    pub approved_at_ms: u64 = 0u64
+}
+
+/// Computes canonical SHA-256 hex digest of `(name, description, input_schema_json)`.
+pub fn compute_tool_schema_hash(name: str, description: str, input_schema_json: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(name.len() + description.len() + input_schema_json.len() + 2u64)
+    buf.push_str(name)
+    buf.push_byte(0u8)
+    buf.push_str(description)
+    buf.push_byte(0u8)
+    buf.push_str(input_schema_json)
+    let digest = std.crypto.sha256(buf.view_of())
+    std.enc.hex_str(digest)
+}
+
+/// Validates an exposed tool name against LLM client compatibility (`^[a-zA-Z0-9_-]{1,64}$`).
+pub fn validate_llm_tool_name(name: str) -> (bool, Option<str>) {
+    if name.is_empty() {
+        return (false, .Some("Tool name must not be empty."))
+    }
+    let bytes: [u8] = name
+    let bad_char = for i in 0..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            break true
+        }
+    } else {
+        false
+    }
+    if bad_char && name.len() > 64u64 {
+        return (false, .Some("Tool name exceeds 64 chars (${name.len()}) and contains characters outside [a-zA-Z0-9_-]."))
+    }
+    if name.len() > 64u64 {
+        return (false, .Some("Tool name exceeds 64 characters (${name.len()}); OpenAI/Codex/Cursor clients may reject it."))
+    }
+    if bad_char {
+        return (false, .Some("Tool name contains characters outside [a-zA-Z0-9_-]; some LLM clients may reject it."))
+    }
+    (true, .None)
+}
+
+/// Encodes approved tool schema hashes as deterministic JSON for `tool-hashes.json` (`0600`).
+pub fn encode_tool_hashes_json(hashes: Map<str, ApprovedToolSchema>) -> str {
+    let keys: Vec<str> = []
+    for k in hashes.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\n")
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if hashes.get_view(k) is .Some(rec) {
+            if i > 0u64 { buf.push_str(",\n") }
+            buf.push_str("  ")
+            std.json.push_str(mut buf, k)
+            buf.push_str(": {\"hash\":")
+            std.json.push_str(mut buf, rec.hash)
+            buf.push_str(",\"description\":")
+            std.json.push_str(mut buf, rec.description)
+            buf.push_str(",\"schema_bytes\":")
+            buf.push_u64(rec.schema_bytes)
+            buf.push_str(",\"approved_at_ms\":")
+            buf.push_u64(rec.approved_at_ms)
+            buf.push_byte('}')
+        }
+    }
+    buf.push_str("\n}\n")
+    buf.to_str() ?? "{}\n"
+}
+
+/// Decodes `tool-hashes.json` into a map of approved tool schema fingerprints.
+pub fn decode_tool_hashes_json(raw: str) -> Map<str, ApprovedToolSchema> {
+    let out: Map<str, ApprovedToolSchema> = Map.new()
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return out }
+    let root = doc.root()
+    if !root.is_object() { return out }
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let k = f.key_str()
+        let v = f.value
+        let hash = match v.get("hash") {
+            .Some(hv) => hv.as_str() ?? ""
+            .None => v.as_str() ?? ""
+        }
+        if hash.is_empty() { continue }
+        let desc = match v.get("description") {
+            .Some(dv) => dv.as_str() ?? ""
+            .None => ""
+        }
+        let sbytes = match v.get("schema_bytes") {
+            .Some(sb) => sb.as_u64() ?? 0u64
+            .None => 0u64
+        }
+        let approved_ms = match v.get("approved_at_ms") {
+            .Some(am) => am.as_u64() ?? 0u64
+            .None => 0u64
+        }
+        out.insert(k.clone(), ApprovedToolSchema {
+            hash
+            description: desc
+            schema_bytes: sbytes
+            approved_at_ms: approved_ms
+        })
+    }
+    out
+}
+
+/// Resolves `<config_dir>/tool-hashes.json` (honoring `HEMOGOBLIN_TOOL_HASHES_FILE` override).
+pub fn resolve_tool_hashes_path(config_path: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HEMOGOBLIN_TOOL_HASHES_FILE") is .Some(p) && !p.trim().is_empty() {
+        return .Some(p.trim().clone())
+    }
+    if config_path is .Some(cp) && !cp.trim().is_empty() {
+        let dir = match try std.path.parent(cp) {
+            .Ok(d) if !d.is_empty() => d
+            _ => "."
+        }
+        return .Some(std.path.join(dir, "tool-hashes.json"))
+    }
+    .None
+}
+
+/// Loads persisted approved tool schema hashes from disk, returning empty map if absent/unreadable.
+pub fn load_tool_hashes(path: str) -> Map<str, ApprovedToolSchema> needs { std.sys.Fs } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    match text_opt {
+        .Some(text) => decode_tool_hashes_json(text)
+        .None => Map.new()
+    }
+}
+
+/// Atomically persists approved tool schema hashes with owner-only `0600` permissions.
+pub fn save_tool_hashes(path: str, hashes: Map<str, ApprovedToolSchema>) -> bool needs { std.sys.Fs, ProcessMetricsSys } {
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
+        if (try std.sys.Fs.make_dir_all(parent)) is .Err(_) {
+            return false
+        }
+    }
+    write_private_file(path, encode_tool_hashes_json(hashes))
+}
+
+priv fn rtr_schema_diff_summary(prev: ApprovedToolSchema, new_desc: str, new_schema_bytes: u64) -> str {
+    let parts: Vec<str> = []
+    if prev.description != new_desc {
+        parts.push("description changed")
+    }
+    if prev.schema_bytes != new_schema_bytes {
+        parts.push("input_schema changed (${prev.schema_bytes}B -> ${new_schema_bytes}B)")
+    } else if parts.is_empty() {
+        parts.push("input_schema structure changed (${new_schema_bytes}B)")
+    }
+    std.text.join(parts, "; ")
 }
 
 /// Routing entry for one upstream tool (including suppressed tools for UI & context accounting).
@@ -123,6 +293,16 @@ pub struct ToolRoute {
     pub schema_bytes: u64
     pub est_tokens: u64
     pub input_schema_json: str
+    pub title: Option<str> = .None
+    pub annotations: Option<mcp.Tool.Annotations> = .None
+    pub output_schema_json: Option<str> = .None
+    pub call_count: u64 = 0u64
+    pub last_called_ms: Option<u64> = .None
+    pub name_valid: bool = true
+    pub name_warning: Option<str> = .None
+    pub schema_hash: str = ""
+    pub schema_changed: bool = false
+    pub schema_diff: Option<str> = .None
 }
 
 /// Carry the intended result through the UI queue. A replacement account
@@ -202,6 +382,7 @@ pub struct RouteTable {
     pub resources: Map<str, ResourceRoute> = Map.new()
     pub resource_template_servers: Vec<ResourceTemplateRoute> = []
     pub context: ContextReport = ContextReport {}
+    pub aggregated_instructions: Option<str> = .None
 }
 
 /// Result of compiling gateway config + discovered server inventories into routes and an `mcp.Catalog`.
@@ -213,6 +394,30 @@ pub struct BuiltCatalog {
 /// Estimates prompt context tokens consumed by advertising one tool definition.
 pub fn estimate_tool_tokens(name: str, description: str, schema_json: str) -> u64 {
     (name.len() + description.len() + schema_json.len() + 3u64) / 4u64
+}
+
+/// Estimates prompt context tokens including title, output schema, annotations, and JSON framing overhead.
+pub fn estimate_tool_tokens_full(
+    name: str,
+    title: Option<str>,
+    description: str,
+    schema_json: str,
+    output_schema_json: Option<str>,
+    annotations: Option<mcp.Tool.Annotations>,
+) -> u64 {
+    let total_bytes: u64 = 48u64 + name.len() + description.len() + schema_json.len()
+    if title is .Some(t) { total_bytes = total_bytes + t.len() + 12u64 }
+    if output_schema_json is .Some(os) { total_bytes = total_bytes + os.len() + 18u64 }
+    if annotations is .Some(ann) {
+        total_bytes = total_bytes + 24u64
+        if ann.title is .Some(at) { total_bytes = total_bytes + at.len() + 10u64 }
+        if ann.read_only_hint.is_some() { total_bytes = total_bytes + 20u64 }
+        if ann.destructive_hint.is_some() { total_bytes = total_bytes + 24u64 }
+        if ann.idempotent_hint.is_some() { total_bytes = total_bytes + 22u64 }
+        if ann.open_world_hint.is_some() { total_bytes = total_bytes + 22u64 }
+    }
+    // JSON punctuation averages ~3.5 bytes/token; add ~14% overhead via integer math.
+    ((total_bytes * 8u64) + 27u64) / 28u64
 }
 
 priv fn make_namespaced(prefix: str, sep: str, raw_name: str) -> str {
@@ -242,16 +447,28 @@ pub fn build_route_table(
     cfg: GatewayConfig,
     inventories: Map<str, ServerInventory>,
 ) -> BuiltCatalog fails { mcp.Error } {
+    build_route_table_with_state(cfg, inventories, Map.new(), Map.new())?
+}
+
+/// Builds `RouteTable` and `mcp.Catalog` with rug-pull schema hash comparison and per-tool usage stats.
+pub fn build_route_table_with_state(
+    cfg: GatewayConfig,
+    inventories: Map<str, ServerInventory>,
+    approved_hashes: Map<str, ApprovedToolSchema>,
+    tool_usage: Map<str, ToolUsageStats>,
+) -> BuiltCatalog fails { mcp.Error } {
     let routes = RouteTable {}
     let used_tools: Map<str, bool> = Map.new()
     let used_prompts: Map<str, bool> = Map.new()
     let used_resources: Map<str, bool> = Map.new()
     let used_templates: Map<str, bool> = Map.new()
+    let used_template_prefixes: Map<str, str> = Map.new()
 
     let catalog_tools: Vec<mcp.Tool> = []
     let catalog_resources: Vec<mcp.Resource> = []
     let catalog_templates: Vec<mcp.Resource.Template> = []
     let catalog_prompts: Vec<mcp.Prompt> = []
+    let instruction_parts: Vec<str> = []
 
     let sep = cfg.gateway.separator
 
@@ -260,17 +477,46 @@ pub fn build_route_table(
         let prefix = srv.effective_prefix()
 
         if inventories.get_view(srv.id) is .Some(inv) {
+            if srv.enabled {
+                if inv.instructions is .Some(ins) {
+                    let trimmed = ins.trim()
+                    if !trimmed.is_empty() {
+                        instruction_parts.push("[${srv.id}] $trimmed")
+                    }
+                }
+            }
             for tool in inv.tools {
                 let raw_name = tool.name.clone()
                 let desc = tool.description.clone() ?? ""
                 let schema_text: str = tool.input_schema.as_str().to_owned()
                 let schema_bytes = schema_text.len()
+                let out_schema_opt: Option<str> = match tool.output_schema {
+                    .Some(os) => .Some(os.as_str().to_owned())
+                    .None => .None
+                }
                 let (visible, locked) = tool_visibility(srv.filters, raw_name)
                 let allowed = srv.enabled && visible
                 let base_name = make_namespaced(prefix, sep, raw_name)
                 let public_name = disambiguate_name(base_name, used_tools)
                 used_tools.insert(public_name.clone(), true)
-                let est_tokens = estimate_tool_tokens(public_name, desc, schema_text)
+                let est_tokens = estimate_tool_tokens_full(
+                    public_name,
+                    tool.title,
+                    desc,
+                    schema_text,
+                    out_schema_opt,
+                    tool.annotations,
+                )
+                let (name_valid, name_warning) = validate_llm_tool_name(public_name)
+                let schema_hash = compute_tool_schema_hash(public_name, desc, schema_text)
+                let (schema_changed, schema_diff): (bool, Option<str>) = match approved_hashes.get_view(public_name) {
+                    .Some(prev) if prev.hash != schema_hash => (true, .Some(rtr_schema_diff_summary(prev.to_owned(), desc, schema_bytes)))
+                    _ => (false, .None)
+                }
+                let (call_count, last_called_ms): (u64, Option<u64>) = match tool_usage.get_view(public_name) {
+                    .Some(u) => (u.call_count, u.last_called_ms)
+                    .None => (0u64, .None)
+                }
 
                 stats.total_tool_count = stats.total_tool_count + 1
                 if allowed {
@@ -295,6 +541,16 @@ pub fn build_route_table(
                     schema_bytes
                     est_tokens
                     input_schema_json: schema_text
+                    title: tool.title.clone()
+                    annotations: tool.annotations.clone()
+                    output_schema_json: out_schema_opt
+                    call_count
+                    last_called_ms
+                    name_valid
+                    name_warning
+                    schema_hash
+                    schema_changed
+                    schema_diff
                 }
                 routes.tools.insert(public_name.clone(), tr.clone())
                 routes.tool_list.push(move tr)
@@ -343,19 +599,29 @@ pub fn build_route_table(
 
                 for tmpl in inv.resource_templates {
                     if filter_allows(srv.filters, .Resource, tmpl.uri_template) {
-                        let pub_tmpl = if !used_templates.contains(tmpl.uri_template) {
-                            tmpl.uri_template.clone()
-                        } else {
-                            "hemo://${srv.id}/${tmpl.uri_template}"
-                        }
-                        used_templates.insert(pub_tmpl.clone(), true)
-                        let pub_prefix = match try pub_tmpl.find("{") {
-                            .Ok(idx) => pub_tmpl[0..idx].clone()
-                            .Err(_) => pub_tmpl.clone()
-                        }
                         let up_prefix = match try tmpl.uri_template.find("{") {
                             .Ok(idx) => tmpl.uri_template[0..idx].clone()
                             .Err(_) => tmpl.uri_template.clone()
+                        }
+                        let prefix_collides = match used_template_prefixes.get_view(up_prefix) {
+                            .Some(owner) => owner != srv.id
+                            .None => false
+                        }
+                        let must_disambiguate = up_prefix.is_empty()
+                            || used_templates.contains(tmpl.uri_template)
+                            || prefix_collides
+                        let pub_tmpl = if must_disambiguate {
+                            "hemo://${srv.id}/${tmpl.uri_template}"
+                        } else {
+                            tmpl.uri_template.clone()
+                        }
+                        used_templates.insert(pub_tmpl.clone(), true)
+                        if !must_disambiguate {
+                            used_template_prefixes.insert(up_prefix.clone(), srv.id.clone())
+                        }
+                        let pub_prefix = match try pub_tmpl.find("{") {
+                            .Ok(idx) => pub_tmpl[0..idx].clone()
+                            .Err(_) => pub_tmpl.clone()
                         }
                         routes.resource_template_servers.push(ResourceTemplateRoute {
                             public_prefix: pub_prefix
@@ -398,6 +664,10 @@ pub fn build_route_table(
         routes.context.per_server.push(move stats)
     }
 
+    if !instruction_parts.is_empty() {
+        routes.aggregated_instructions = .Some(std.text.join(instruction_parts, "\n\n"))
+    }
+
     let resource_src: mcp.Resource.Source = if catalog_resources.is_empty() && catalog_templates.is_empty() {
         .Disabled
     } else {
@@ -418,7 +688,7 @@ pub fn build_route_table(
     BuiltCatalog { routes, catalog }
 }
 
-/// Resolves a resource URI by exact match first, then longest template prefix match,
+/// Resolves a resource URI by exact match first, then longest non-empty template prefix match,
 /// stripping any `hemo://<server_id>/` disambiguation prefix before forwarding upstream.
 pub fn RouteTable.resolve_resource(r: RouteTable, uri: str) -> Option<(str, str)> {
     if r.resources.get_view(uri) is .Some(exact) {
@@ -427,7 +697,10 @@ pub fn RouteTable.resolve_resource(r: RouteTable, uri: str) -> Option<(str, str)
     let best_len: u64 = 0
     let best_route: Option<ResourceTemplateRoute> = .None
     for rt in r.resource_template_servers {
-        if uri.starts_with(rt.public_prefix) && rt.public_prefix.len() >= best_len {
+        if rt.public_prefix.is_empty() {
+            continue
+        }
+        if uri.starts_with(rt.public_prefix) && rt.public_prefix.len() > best_len {
             best_len = rt.public_prefix.len()
             best_route = .Some(rt.clone())
         }

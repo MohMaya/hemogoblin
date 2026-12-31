@@ -74,7 +74,7 @@ test "DebugRing redacts secrets, bounds capacity, sorts hottest ops, drains, and
     assert ops[0].total_us == 1400u64
     assert ops[0].max_us == 900u64
     assert ops[0].p50_us() == 500u64
-    assert ops[0].p95_us() == 500u64
+    assert ops[0].p95_us() == 900u64
     assert ops[1].op == "http.request"
 
     // Drain advances flushed_seq

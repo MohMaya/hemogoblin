@@ -49,6 +49,110 @@ test "TrafficRing redacts bearer tokens and bounds huge previews" {
     assert redact_preview(clean) == clean
 }
 
+test "redact_preview blocks double-space Bearer, Basic, x-api-key, JSON secrets, provider keys, and JWTs" {
+    // Double-space and tab bypasses
+    let dbl = redact_preview("Authorization: Bearer   top-secret-tok-123")
+    assert !dbl.contains("top-secret-tok-123")
+    assert dbl.contains("Bearer ••••••••")
+
+    let tab = redact_preview("Authorization: Bearer\ttab-secret-456")
+    assert !tab.contains("tab-secret-456")
+    assert tab.contains("Bearer ••••••••")
+
+    // Basic auth
+    let basic = redact_preview("Authorization: Basic  dXNlcjpwYXNzMTIz")
+    assert !basic.contains("dXNlcjpwYXNzMTIz")
+    assert basic.contains("Basic ••••••••")
+
+    // x-api-key header & query style
+    let xkey = redact_preview("x-api-key: my-super-secret-key-99\nother=ok")
+    assert !xkey.contains("my-super-secret-key-99")
+    assert xkey.contains("x-api-key: ••••••••")
+
+    // JSON secret keys
+    let json_sec = redact_preview(r#"{"api_key":"ak_12345","access_token":"at_67890","refresh_token":"rt_abcde","secret":"sec_val","password":"pw_val","token":"tok_val","safe":"visible"}"#)
+    assert !json_sec.contains("ak_12345")
+    assert !json_sec.contains("at_67890")
+    assert !json_sec.contains("rt_abcde")
+    assert !json_sec.contains("sec_val")
+    assert !json_sec.contains("pw_val")
+    assert !json_sec.contains("tok_val")
+    assert json_sec.contains("\"safe\":\"visible\"")
+
+    // Standalone provider tokens and JWTs
+    let keys = redact_preview("keys: sk-proj-abc123456789 ghp_abcdef0123456789 github_pat_11ABCDEF0123456789 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123")
+    assert !keys.contains("abc123456789")
+    assert !keys.contains("abcdef0123456789")
+    assert !keys.contains("11ABCDEF0123456789")
+    assert !keys.contains("eyJhbGciOiJIUzI1NiJ9")
+    assert keys.contains("sk-••••••••")
+    assert keys.contains("ghp_••••••••")
+    assert keys.contains("github_pat_••••••••")
+    assert keys.contains("eyJ••••••••")
+}
+
+test "TrafficRing and ServerMetrics bound and redact error_message, last_error, and support delta snapshots" {
+    let huge_err = "upstream failed with Bearer  leak-me-9999: "
+    for _ in 0..400 {
+        huge_err.push("0123456789")
+    }
+    let ring = TrafficRing.new(4u64)
+    let s1 = ring.record(TrafficEntry {
+        seq: 0u64
+        timestamp_ms: 100u64
+        transport: .Http
+        server_id: "srv"
+        method: "tools/call"
+        target: "srv__op"
+        status: .Error
+        latency_us: 500u64
+        req_bytes: 10u64
+        res_bytes: 20u64
+        est_tokens: 8u64
+        request_preview: "{}"
+        response_preview: "err"
+        error_message: .Some(huge_err.clone())
+        client_name: .Some("Cursor")
+    })
+    let s2 = ring.record(TrafficEntry {
+        seq: 0u64
+        timestamp_ms: 200u64
+        transport: .Http
+        server_id: "srv"
+        method: "tools/call"
+        target: "srv__op2"
+        status: .Ok
+        latency_us: 900u64
+        req_bytes: 10u64
+        res_bytes: 20u64
+        est_tokens: 8u64
+        request_preview: "{}"
+        response_preview: "ok"
+        error_message: .None
+        client_name: .Some("Claude Desktop")
+    })
+    let snap = ring.snapshot_newest_first()
+    assert snap.len() == 2u64
+    assert snap[0].client_name == .Some("Claude Desktop")
+    let assert .Some(em) = snap[1].error_message
+    assert em.len() <= MAX_TRAFFIC_PREVIEW_BYTES + 8u64
+    assert !em.contains("leak-me-9999")
+    assert em.contains("Bearer ••••••••")
+
+    let delta = ring.snapshot_since(s1)
+    assert delta.len() == 1u64
+    assert delta[0].seq == s2
+
+    let m = ServerMetrics.new()
+    m.record_call(.Ok, 500u64, 10u64, 10u64, .None)
+    m.record_call(.Error, 900u64, 10u64, 10u64, .Some(huge_err))
+    assert m.p50_us() == 500u64
+    assert m.p95_us() == 900u64
+    let assert .Some(le) = m.last_error
+    assert le.len() <= MAX_TRAFFIC_PREVIEW_BYTES + 8u64
+    assert !le.contains("leak-me-9999")
+}
+
 test "ServerMetrics computes p50 and p95 latency" {
     let m = ServerMetrics.new()
     for i in 1..=20u64 {
