@@ -3,11 +3,13 @@ set -euo pipefail
 
 # Primary build & packaging script for Hemogoblin on Apple Silicon macOS (arm64, macOS 15+).
 export PATH="$HOME/.blood/bin:$PATH"
+export MACOSX_DEPLOYMENT_TARGET="15.0"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 SKIP_TESTS=0
+SKIP_WEB=0
 NO_APP=0
 DO_INSTALL=0
 DO_OPEN=0
@@ -18,13 +20,14 @@ usage() {
   cat <<'EOF'
 Usage: scripts/build-macos.sh [OPTIONS]
 
-Build Hemogoblin for Apple Silicon macOS (arm64) and package target/Hemogoblin.app.
+Build Hemogoblin for Apple Silicon macOS (arm64, macOS 15+) and package target/Hemogoblin.app.
 
 Options:
   --dev              Build fast dev binary (target/hemogoblin-dev) and skip .app packaging
   --skip-tests       Skip running `blood test --show-output`
+  --skip-web         Skip building `web/` assets (still copies pre-built `web/dist/` if present)
   --no-app           Build only target/hemogoblin (skip .app bundle packaging)
-  --install          Install CLI to ~/.local/bin/hemogoblin and app to ~/Applications/Hemogoblin.app
+  --install          Install app to ~/Applications/Hemogoblin.app and symlink ~/.local/bin/hemogoblin
   --open             Launch target/Hemogoblin.app after building
   --allow-non-arm64  Bypass the arm64 architecture check
   -h, --help         Show this help text and exit
@@ -35,6 +38,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dev) DEV_BUILD=1 ;;
     --skip-tests) SKIP_TESTS=1 ;;
+    --skip-web) SKIP_WEB=1 ;;
     --no-app) NO_APP=1 ;;
     --install) DO_INSTALL=1 ;;
     --open) DO_OPEN=1 ;;
@@ -79,6 +83,7 @@ fi
 
 VERSION="$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([^"]+)".*/\1/p' package.blood | head -n 1)"
 VERSION="${VERSION:-0.1.0}"
+YEAR="$(date +%Y)"
 
 echo "==> Hemogoblin v${VERSION} (${OS_NAME} ${ARCH_NAME})"
 echo "==> Toolchain: $(blood --version)"
@@ -109,6 +114,27 @@ if [[ "$DEV_BUILD" -eq 1 ]]; then
   exit 0
 fi
 
+if [[ "$NO_APP" -eq 0 && "$SKIP_WEB" -eq 0 ]]; then
+  if [[ -f web/package.json ]]; then
+    if ! command -v bun >/dev/null 2>&1; then
+      echo "error: bun not found on PATH (required to build web/ UI bundle; pass --skip-web to skip)." >&2
+      exit 1
+    fi
+    echo "==> Building web UI bundle (web/dist/)..."
+    (
+      cd web
+      if [[ -f bun.lock || -f bun.lockb ]]; then
+        bun install --frozen-lockfile
+      else
+        bun install
+      fi
+      bun run build
+    )
+  else
+    echo "==> Skipping web UI build (web/package.json not present)"
+  fi
+fi
+
 echo "==> Building release binary (target/hemogoblin)..."
 mkdir -p target
 blood build --release -o target/hemogoblin
@@ -132,6 +158,14 @@ if [[ "$NO_APP" -eq 0 ]]; then
   cp target/hemogoblin "$APP_DIR/Contents/MacOS/hemogoblin"
   chmod +x "$APP_DIR/Contents/MacOS/hemogoblin"
 
+  if [[ -d web/dist && -f web/dist/index.html ]]; then
+    echo "==> Bundling web/dist/ into ${APP_DIR}/Contents/Resources/web/..."
+    rm -rf "$APP_DIR/Contents/Resources/web"
+    cp -a web/dist "$APP_DIR/Contents/Resources/web"
+  else
+    echo "==> Note: web/dist/index.html not present; WKWebView will look for local web/dist/ or HEMOGOBLIN_DEV_UI."
+  fi
+
   ICON_TMP="$(mktemp -d)"
   ICONSET="${ICON_TMP}/AppIcon.iconset"
   ICON_GEN="${ICON_TMP}/hemo_icon_gen"
@@ -146,7 +180,7 @@ if [[ "$NO_APP" -eq 0 ]]; then
     echo "error: iconutil not found (required to package AppIcon.icns)" >&2
     exit 1
   fi
-  if ! clang -O2 -fobjc-arc -DHEMO_ICON_GEN_MAIN native/macos_icon.m -framework AppKit -framework CoreGraphics -o "$ICON_GEN"; then
+  if ! clang -O2 -std=c23 -fobjc-arc -mmacosx-version-min=15.0 -DHEMO_ICON_GEN_MAIN native/macos_icon.m -framework AppKit -framework CoreGraphics -o "$ICON_GEN"; then
     rm -rf "$ICON_TMP"
     echo "error: failed to compile macOS icon generator from native/macos_icon.m" >&2
     exit 1
@@ -190,12 +224,22 @@ if [[ "$NO_APP" -eq 0 ]]; then
   <key>CFBundleVersion</key>
   <string>${VERSION}</string>
 ${ICON_PLIST_ENTRY}
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.developer-tools</string>
   <key>LSMinimumSystemVersion</key>
   <string>15.0</string>
+  <key>NSHumanReadableCopyright</key>
+  <string>Copyright © ${YEAR} MohMaya. All rights reserved.</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
+  <key>SUFeedURL</key>
+  <string>https://github.com/MohMaya/hemogoblin/releases/latest/download/appcast.xml</string>
+  <key>SUPublicEDKey</key>
+  <string></string>
+  <key>SUEnableAutomaticChecks</key>
+  <false/>
 </dict>
 </plist>
 EOF
@@ -208,13 +252,16 @@ fi
 
 if [[ "$DO_INSTALL" -eq 1 ]]; then
   mkdir -p "$HOME/.local/bin" "$HOME/Applications"
-  cp target/hemogoblin "$HOME/.local/bin/hemogoblin"
-  chmod +x "$HOME/.local/bin/hemogoblin"
-  echo "==> Installed CLI to $HOME/.local/bin/hemogoblin"
   if [[ "$NO_APP" -eq 0 && -d "$APP_DIR" ]]; then
     rm -rf "$HOME/Applications/Hemogoblin.app"
     cp -a "$APP_DIR" "$HOME/Applications/Hemogoblin.app"
+    ln -sfn "$HOME/Applications/Hemogoblin.app/Contents/MacOS/hemogoblin" "$HOME/.local/bin/hemogoblin"
     echo "==> Installed app to $HOME/Applications/Hemogoblin.app"
+    echo "==> Symlinked CLI $HOME/.local/bin/hemogoblin -> $HOME/Applications/Hemogoblin.app/Contents/MacOS/hemogoblin"
+  else
+    cp target/hemogoblin "$HOME/.local/bin/hemogoblin"
+    chmod +x "$HOME/.local/bin/hemogoblin"
+    echo "==> Installed standalone CLI to $HOME/.local/bin/hemogoblin"
   fi
 fi
 

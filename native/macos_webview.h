@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define HEMO_WEBVIEW_ABI_VERSION 1
+#define HEMO_WEBVIEW_ABI_VERSION 2
 
 // Modifier bitmask for synthetic key-equivalent testing.
 enum {
@@ -19,7 +19,7 @@ enum {
     HEMO_MOD_COMMAND = 1u << 3,
 };
 
-// Bitmask returned by hemo_webview_check_edit_menu().
+// Bitmask returned by hemo_webview_verify_menus().
 enum {
     HEMO_MENU_UNDO       = 1u << 0,
     HEMO_MENU_REDO       = 1u << 1,
@@ -45,7 +45,7 @@ typedef struct HemoWebViewConfig {
     double height;                  // <= 0 -> 720
     double min_width;               // <= 0 -> 720
     double min_height;              // <= 0 -> 480
-    uint32_t bg_rgba;               // 0xRRGGBBAA; 0 -> 0x141416FF
+    uint32_t bg_rgba;               // 0xRRGGBBAA; 0 -> 0x0C0D0FFF
     bool dark_appearance;           // true -> NSAppearanceNameDarkAqua
     bool follow_system_appearance;  // if true, ignores dark_appearance
     bool use_vibrancy;              // NSVisualEffectView (.sidebar, behindWindow)
@@ -82,13 +82,16 @@ HemoWebViewConfig hemo_webview_default_config(void);
 // Returns HEMO_WEBVIEW_ABI_VERSION (useful for link & FFI smoke checks).
 int32_t hemo_webview_abi_version(void);
 
-// Initializes NSApplication, native Edit/File/App menus, and RPC queue.
+// Initializes NSApplication, native App/File/Edit/Window menus, AppleEvents, and RPC queue.
 // Safe to call multiple times; must be called on the main thread before run().
 int32_t hemo_webview_init(void);
 
+// Sets the filesystem asset directory served by hemo://app/ when no in-memory asset matches.
+// Defaults automatically to Contents/Resources/web (inside .app) or ./web/dist in dev.
+int32_t hemo_webview_set_asset_root(const uint8_t *dir, size_t dir_len);
+
 // Registers an embedded asset served under hemo://app/<path>.
 // Leading '/' is optional ("index.html" and "/index.html" map identically).
-// Copies all input bytes so callers may free buffers immediately.
 int32_t hemo_webview_register_asset(
     const uint8_t *path,
     size_t path_len,
@@ -102,11 +105,29 @@ int32_t hemo_webview_register_asset(
 void hemo_webview_clear_assets(void);
 
 // Sets an explicit localhost dev UI URL (e.g. "http://localhost:5173").
-// Passing NULL or len == 0 clears the override (falls back to HEMOGOBLIN_DEV_UI env var, then hemo://app/).
 // Rejects non-loopback origins for security and returns -1.
 int32_t hemo_webview_set_dev_url(const uint8_t *url, size_t url_len);
 
-// Opens (or focuses if already open) the desktop window using default config.
+// Updates live macOS window & app appearance ("system", "dark", or "light").
+// Thread-safe: dispatches to the main queue.
+int32_t hemo_webview_set_appearance(const uint8_t *mode, size_t mode_len);
+
+// Controls NSApplicationActivationPolicyAccessory when the main window is closed.
+// Thread-safe: dispatches to the main queue.
+int32_t hemo_webview_set_hide_dock_when_closed(int32_t enabled);
+
+// Installs the fast native menu-bar icon (horned-droplet template) + NSPopover.
+// Must be called after hemo_webview_init() on the main thread (or thread-safely dispatches).
+int32_t hemo_webview_install_status_popover(void);
+
+// Pushes a JSON state snapshot into the native menu-bar NSPopover & icon status.
+// Thread-safe.
+int32_t hemo_webview_update_popover(const uint8_t *json, size_t len);
+
+// Returns 1 if the app was launched as a macOS Login Item, 0 otherwise.
+int32_t hemo_webview_was_login_launch(void);
+
+// Opens (or focuses if already open) the desktop window using current appearance/default config.
 // Thread-safe: dispatches to the main queue if called from a worker thread.
 int32_t hemo_webview_open(void);
 
@@ -115,7 +136,7 @@ int32_t hemo_webview_open(void);
 int32_t hemo_webview_open_with_config(const HemoWebViewConfig *cfg);
 
 // Closes the window and tears down WKWebView (breaks retain cycles, cancels pending RPCs).
-// Thread-safe: dispatches to the main queue if called from a worker thread.
+// Thread-safe.
 int32_t hemo_webview_close(void);
 
 // Returns 1 if a window is currently open, 0 otherwise.
@@ -132,9 +153,6 @@ void hemo_webview_run(void);
 void hemo_webview_stop(void);
 
 // Worker-thread blocking pop from the in-process WKScriptMessageHandlerWithReply RPC queue.
-// timeout_ms < 0 waits indefinitely; timeout_ms == 0 polls non-blocking.
-// On HEMO_RPC_OK (1): writes request id to *out_req_id, copies payload to out_buf, writes len to *out_len.
-// On HEMO_RPC_BUF_TOO_SMALL (-2): writes required length to *out_len and keeps item at queue head.
 int32_t hemo_webview_recv_rpc(
     uint64_t *out_req_id,
     uint8_t *out_buf,
@@ -143,10 +161,16 @@ int32_t hemo_webview_recv_rpc(
     int32_t timeout_ms
 );
 
+// Blood FFI wrapper with explicit uint64_t *out_len.
+int32_t hemo_webview_recv_rpc_u64(
+    uint64_t *out_req_id,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint64_t *out_len,
+    int32_t timeout_ms
+);
+
 // Worker-thread reply to a pending JS postMessage() Promise.
-// Dispatches to the main queue via dispatch_async and invokes WebKit's replyHandler.
-// ok != 0 resolves the JS Promise (parsed JSON if valid JSON, else UTF-8 string);
-// ok == 0 rejects the JS Promise with the UTF-8 error string.
 int32_t hemo_webview_reply_rpc(
     uint64_t req_id,
     int32_t ok,
@@ -155,24 +179,47 @@ int32_t hemo_webview_reply_rpc(
 );
 
 // Worker-thread push event into JS via evaluateJavaScript: -> window.__hemoEmit(parsedOrRaw).
-// Thread-safe; queues early events until initial navigation finishes.
 int32_t hemo_webview_emit_event(const uint8_t *json, size_t len);
 
 // Evaluates arbitrary JavaScript in the active WKWebView (intended for diagnostics/tests).
-// Thread-safe; returns 0 if dispatched, -1 if no active window.
 int32_t hemo_webview_eval_js(const uint8_t *js, size_t len);
 
 // Copies current lifecycle and performance diagnostics into *out_diag.
 void hemo_webview_get_diagnostics(HemoWebViewDiagnostics *out_diag);
 
-// Verifies native AppKit Edit/File/App menu items exist and checks responder-chain
-// target resolution ([NSApp targetForAction:to:from:]) for each Edit selector.
-// Writes HEMO_MENU_* bitmasks into *out_menu_mask (menu items wired) and *out_target_mask (targets resolved).
+// Verifies native AppKit Edit/File/App menu items exist and checks responder-chain targets.
 int32_t hemo_webview_verify_menus(uint32_t *out_menu_mask, uint32_t *out_target_mask);
 
 // Dispatches a synthetic key equivalent through NSApp.mainMenu / key window (for automated tests).
-// Returns 1 if handled by mainMenu, 2 if dispatched to key window, -1 if no open window.
 int32_t hemo_webview_send_key_equivalent(const char *chars, uint32_t modifiers);
+
+// Native macOS folder picker (NSOpenPanel). Thread-safe.
+// Returns >= 0 byte length written into out_buf on selection, -1 on cancel, -2 on error.
+int64_t hemo_macos_pick_folder(
+    const uint8_t *title,
+    size_t title_len,
+    const uint8_t *default_path,
+    size_t default_len,
+    uint8_t *out_buf,
+    size_t out_cap
+);
+
+// Reveals a file or directory in Finder. Thread-safe. Returns 0 on success, -1 on error.
+int32_t hemo_macos_reveal_in_finder(const uint8_t *path, size_t path_len);
+
+// Returns 1 if running as io.hemogoblin.app inside /Applications (or subfolder) or ~/Applications (or subfolder).
+int32_t hemo_macos_is_in_applications(void);
+
+// Copies the running .app bundle into /Applications (falling back to ~/Applications).
+// Writes destination path into out_buf and returns > 0 byte length on success, 0 if already installed, -1 on error.
+int64_t hemo_macos_move_to_applications(uint8_t *out_buf, size_t out_cap);
+
+// Returns Open at Login SMAppService status: 1=enabled, 0=off, 2=requires approval, -1=unsupported/not installed.
+int32_t hemo_macos_open_at_login_status(void);
+
+// Explicitly enables or disables SMAppService Open at Login (only on user action!).
+// Returns 0=ok, 2=requires approval (System Settings opened), -1=unsupported/error.
+int32_t hemo_macos_set_open_at_login(int32_t enabled);
 
 #ifdef __cplusplus
 }

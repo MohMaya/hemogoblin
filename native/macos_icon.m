@@ -227,6 +227,12 @@ static CGImageRef hemo_render_icon_cgimage(size_t px) {
 void hemo_macos_set_app_icon(void) {
     @autoreleasepool {
         if (NSApp == nil) return;
+        // .app bundles already provide multi-resolution Contents/Resources/AppIcon.icns;
+        // skip 1024px CPU rasterization at launch inside packaged bundles.
+        NSString *bundlePath = NSBundle.mainBundle.bundlePath;
+        if (bundlePath.length > 0 && [bundlePath.lowercaseString hasSuffix:@".app"]) {
+            return;
+        }
         CGImageRef cg1024 = hemo_render_icon_cgimage(1024);
         if (cg1024 == NULL) return;
         NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cg1024];

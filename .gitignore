@@ -3,6 +3,10 @@ target/
 .blood/
 *.tmp
 
+# Web frontend build & dependency artifacts
+web/dist/
+web/node_modules/
+
 # Local runtime config
 hemogoblin.toml
 oauth-tokens.json

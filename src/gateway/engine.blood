@@ -106,6 +106,12 @@ pub fn LaunchOptions.apply(opts: LaunchOptions, mut g: GatewaySettings) {
     if opts.debug_log is .Some(path) { g.debug_log = .Some(path.clone()) }
 }
 
+/// One reversible configuration snapshot stored on the in-memory undo stack.
+pub struct ConfigUndoEntry {
+    pub label: str
+    pub config: GatewayConfig
+}
+
 /// Core mutable gateway state protected by a `Mutex`.
 pub struct GatewayState {
     // Desktop discovery shares the watch worker so external edits and queued
@@ -164,6 +170,8 @@ pub struct GatewayState {
     pub listening: bool = false
     pub listener: Option<HttpListenerSettings> = .None
     pub bound_port: u16 = 0u16
+    pub undo_stack: Vec<ConfigUndoEntry> = []
+    pub client_profiles: Map<str, str> = Map.new()
 }
 
 /// Thread-safe wake listener registry for push notifications (Wave 3 UI / SSE event streams).
@@ -349,10 +357,38 @@ priv fn publish_catalog(mut st: GatewayState, move built: BuiltCatalog) {
 // The downstream bridge owns its catalog. Transfer the validated snapshot once
 // per revision. A second bridge starting on that revision needs its own copy.
 priv fn take_catalog(mut st: GatewayState) -> mcp.Catalog fails { mcp.Error } {
+    if !st.config.profiles.is_empty() || st.config.default_profile.is_some() {
+        let _ = std.mem.replace<Option<mcp.Catalog>>(mut st.pending_catalog, .None)
+        let built = build_profile_catalog_with_state(
+            st.config,
+            st.inventories,
+            st.approved_tool_hashes,
+            st.tool_usage,
+            .None,
+        )?
+        return built.catalog
+    }
     let pending = std.mem.replace<Option<mcp.Catalog>>(mut st.pending_catalog, .None)
     if move pending is .Some(cat) { return move cat }
     let built = build_route_table_with_state(st.config, st.inventories, st.approved_tool_hashes, st.tool_usage)?
     built.catalog
+}
+
+/// Builds a profile-scoped downstream `mcp.Catalog` (honoring explicit vs dynamic mode).
+pub fn GatewayEngine.take_profile_catalog(
+    eng: GatewayEngine,
+    requested_profile: Option<str>,
+) -> mcp.Catalog fails { mcp.Error } {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let built = build_profile_catalog_with_state(
+            st.config,
+            st.inventories,
+            st.approved_tool_hashes,
+            st.tool_usage,
+            requested_profile,
+        )?
+        built.catalog
+    }
 }
 
 /// Rebuilds `routes` and `catalog` inside `st` from current `config` and `inventories`,

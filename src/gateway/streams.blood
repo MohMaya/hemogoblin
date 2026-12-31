@@ -9,9 +9,10 @@ priv const MAX_DISCOVERY_QUERY: u64 = 16384u64
 // for catalog changes. Keep live listeners, cold-start discovery reads, and
 // offloaded async MCP calls here.
 pub enum GatewayStream {
-    Listen { sid: u64 }
-    Discovery { request: mcp.http.Request, deadline: u64 }
-    Call { sid: u64 }
+    Listen { sid: u64, profile: Option<str> = .None }
+    Discovery { request: mcp.http.Request, deadline: u64, profile: Option<str> = .None }
+    Call { sid: u64, profile: Option<str> = .None }
+    ControlEvents { last_rev: u64, last_activity_seq: u64 }
     Flushing
 }
 
@@ -40,17 +41,132 @@ pub fn StreamSecurityHook.check_request(hook: StreamSecurityHook, req: http.Requ
 priv fn strm_handle_http(
     bridge: std.sync.Shared<std.sync.Mutex<HttpBridgeState>>,
     req: http.Request,
+    profile: Option<str> = .None,
 ) -> Result<mcp.http.Outcome, Option<mcp.http.Error>> needs { std.sys.Clock, std.sys.Random } {
     std.sync.Shared.with_mutex(bridge) { mut br =>
-        try {
-            let outcome = br.mcp_server.handle_http(req)?
-            if !outcome.closed_streams.is_empty() {
-                br.notify_streams = true
+        match profile {
+            .None => {
+                try {
+                    let o = br.mcp_server.handle_http(req)?
+                    if !o.closed_streams.is_empty() { br.notify_streams = true }
+                    Result.Ok<mcp.http.Outcome, Option<mcp.http.Error>>(move o)
+                } catch {
+                    mcp.http.Error { kind, message } => Result.Err<mcp.http.Outcome, Option<mcp.http.Error>>(Option.Some(mcp.http.Error { kind, message }))
+                    std.os.Errno { .. } => Result.Err<mcp.http.Outcome, Option<mcp.http.Error>>(Option.None)
+                }
             }
-            Result.Ok<mcp.http.Outcome, Option<mcp.http.Error>>(move outcome)
-        } catch {
-            mcp.http.Error { kind, message } => Result.Err<mcp.http.Outcome, Option<mcp.http.Error>>(Option.Some(mcp.http.Error { kind, message }))
-            std.os.Errno { .. } => Result.Err<mcp.http.Outcome, Option<mcp.http.Error>>(Option.None)
+            .Some(pname) => {
+                let .Some(pb) = br.profile_servers.remove(pname) else {
+                    return Result.Err<mcp.http.Outcome, Option<mcp.http.Error>>(Option.None)
+                }
+                let res: Result<mcp.http.Outcome, Option<mcp.http.Error>> = try {
+                    let o = pb.mcp_server.handle_http(req)?
+                    if !o.closed_streams.is_empty() { br.notify_streams = true }
+                    Result.Ok<mcp.http.Outcome, Option<mcp.http.Error>>(move o)
+                } catch {
+                    mcp.http.Error { kind, message } => Result.Err<mcp.http.Outcome, Option<mcp.http.Error>>(Option.Some(mcp.http.Error { kind, message }))
+                    std.os.Errno { .. } => Result.Err<mcp.http.Outcome, Option<mcp.http.Error>>(Option.None)
+                }
+                br.profile_servers.insert(pname.clone(), move pb)
+                move res
+            }
+        }
+    }
+}
+
+priv fn strm_reply_tool(mut br: HttpBridgeState, profile: Option<str>, sid: u64, move res: mcp.Tool.Result) {
+    match profile {
+        .None => { let _ = br.mcp_server.reply_tool(sid, move res) }
+        .Some(pname) => {
+            if br.profile_servers.remove(pname) is .Some(pb) {
+                let _ = pb.mcp_server.reply_tool(sid, move res)
+                br.profile_servers.insert(pname.clone(), move pb)
+            }
+        }
+    }
+    br.notify_streams = true
+}
+
+priv fn strm_reply_error(mut br: HttpBridgeState, profile: Option<str>, sid: u64, move err: jsonrpc.RpcError) {
+    match profile {
+        .None => { let _ = br.mcp_server.reply_error(sid, move err) }
+        .Some(pname) => {
+            if br.profile_servers.remove(pname) is .Some(pb) {
+                let _ = pb.mcp_server.reply_error(sid, move err)
+                br.profile_servers.insert(pname.clone(), move pb)
+            }
+        }
+    }
+    br.notify_streams = true
+}
+
+priv fn strm_reply_resource_contents(mut br: HttpBridgeState, profile: Option<str>, sid: u64, move contents: Vec<mcp.Resource.Contents>) {
+    match profile {
+        .None => {
+            match try br.mcp_server.reply_resource_contents(sid, move contents) {
+                .Ok(_) => ()
+                .Err(e) => { let _ = br.mcp_server.reply_error(sid, jsonrpc.RpcError { code: -32603, message: "failed to encode resource contents: ${e.message}" }) }
+            }
+        }
+        .Some(pname) => {
+            if br.profile_servers.remove(pname) is .Some(pb) {
+                match try pb.mcp_server.reply_resource_contents(sid, move contents) {
+                    .Ok(_) => ()
+                    .Err(e) => { let _ = pb.mcp_server.reply_error(sid, jsonrpc.RpcError { code: -32603, message: "failed to encode resource contents: ${e.message}" }) }
+                }
+                br.profile_servers.insert(pname.clone(), move pb)
+            }
+        }
+    }
+    br.notify_streams = true
+}
+
+priv fn strm_reply_prompt(mut br: HttpBridgeState, profile: Option<str>, sid: u64, move res: mcp.Prompt.Result) {
+    match profile {
+        .None => { let _ = br.mcp_server.reply_prompt(sid, move res) }
+        .Some(pname) => {
+            if br.profile_servers.remove(pname) is .Some(pb) {
+                let _ = pb.mcp_server.reply_prompt(sid, move res)
+                br.profile_servers.insert(pname.clone(), move pb)
+            }
+        }
+    }
+    br.notify_streams = true
+}
+
+priv fn strm_disconnect(mut br: HttpBridgeState, profile: Option<str>, sid: u64) {
+    match profile {
+        .None => { let _ = br.mcp_server.disconnect(sid) }
+        .Some(pname) => {
+            if br.profile_servers.remove(pname) is .Some(pb) {
+                let _ = pb.mcp_server.disconnect(sid)
+                br.profile_servers.insert(pname.clone(), move pb)
+            }
+        }
+    }
+}
+
+priv fn strm_finish_response(mut br: HttpBridgeState, profile: Option<str>, move resp: mcp.http.Response) -> http.Response {
+    match profile {
+        .None => br.mcp_server.finish_http_response(move resp)
+        .Some(pname) => {
+            if br.profile_servers.remove(pname) is .Some(pb) {
+                let out = pb.mcp_server.finish_http_response(move resp)
+                br.profile_servers.insert(pname.clone(), move pb)
+                out
+            } else {
+                http.Response.status(500u16)
+            }
+        }
+    }
+}
+
+priv fn strm_request_id(br: HttpBridgeState, profile: Option<str>, sid: u64) -> Option<jsonrpc.Id> {
+    match profile {
+        .None => br.mcp_server.request_id(sid)
+        .Some(pname) => match br.profile_servers.get_view(pname) {
+            .Some(pb) => pb.mcp_server.request_id(sid)
+            .None => .None
         }
     }
 }
@@ -115,13 +231,14 @@ priv fn strm_sse_error_frame(message: str) -> Vec<u8> {
 /// One offloaded MCP request executed on `GatewayDispatchPool` off the reactor thread.
 pub linear struct DispatchJob {
     pub stream_id: u64
+    pub profile: Option<str> = .None
     pub event: mcp.Event
     pub client_name: Option<str> = .None
     pub cancel_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
 }
 
 priv fn strm_release_dispatch_job(move job: DispatchJob) {
-    let DispatchJob { stream_id: _, event: _, client_name: _, cancel_flag } = move job
+    let DispatchJob { stream_id: _, profile: _, event: _, client_name: _, cancel_flag } = move job
     if move cancel_flag is .Some(cf) {
         std.sync.Shared.release_atomic(move cf)
     }
@@ -229,7 +346,7 @@ priv fn strm_execute_job(
     progress_queues: std.sync.Shared<std.sync.Mutex<Vec<StreamProgressQueue>>>,
     move job: DispatchJob,
 ) needs { std.sys.Clock, std.sys.Fs, http.Client, ProcessMetricsSys } {
-    let DispatchJob { stream_id: sid, event, client_name, cancel_flag } = move job
+    let DispatchJob { stream_id: sid, profile, event, client_name, cancel_flag } = move job
     let dbg_on = eng.is_debug_enabled()
     let sp = DebugSpan.begin(dbg_on)
     let p_ch: std.sync.Channel<mcp.Progress> = std.sync.Channel.new(32u64)
@@ -240,8 +357,9 @@ priv fn strm_execute_job(
     let failed = false
     match move event {
         .CallTool { call } => {
-            let outcome = try eng.dispatch_tool_call_checked(
+            let outcome = try eng.dispatch_profile_tool_call_checked(
                 .Http,
+                profile.clone(),
                 call.name,
                 call.arguments_raw,
                 client_name,
@@ -252,16 +370,14 @@ priv fn strm_execute_job(
                 .Ok(res) => {
                     failed = res.is_error()
                     std.sync.Shared.with_mutex(bridge) { mut br =>
-                        let _ = br.mcp_server.reply_tool(sid, move res)
-                        br.notify_streams = true
+                        strm_reply_tool(mut br, profile.clone(), sid, move res)
                     }
                 }
                 .Err(ue) => {
                     failed = true
                     let code = ue.rpc_code ?? -32603i32
                     std.sync.Shared.with_mutex(bridge) { mut br =>
-                        let _ = br.mcp_server.reply_error(sid, jsonrpc.RpcError { code, message: ue.message })
-                        br.notify_streams = true
+                        strm_reply_error(mut br, profile.clone(), sid, jsonrpc.RpcError { code, message: ue.message })
                     }
                 }
             }
@@ -277,20 +393,12 @@ priv fn strm_execute_job(
             failed = rr.is_err()
             std.sync.Shared.with_mutex(bridge) { mut br =>
                 match move rr {
-                    .Ok(contents) => {
-                        match try br.mcp_server.reply_resource_contents(sid, move contents) {
-                            .Ok(_) => ()
-                            .Err(e) => {
-                                let _ = br.mcp_server.reply_error(sid, jsonrpc.RpcError { code: -32603, message: "failed to encode resource contents: ${e.message}" })
-                            }
-                        }
-                    }
+                    .Ok(contents) => strm_reply_resource_contents(mut br, profile.clone(), sid, move contents)
                     .Err(ue) => {
                         let code = ue.rpc_code ?? -32002i32
-                        let _ = br.mcp_server.reply_error(sid, jsonrpc.RpcError { code, message: ue.message })
+                        strm_reply_error(mut br, profile.clone(), sid, jsonrpc.RpcError { code, message: ue.message })
                     }
                 }
-                br.notify_streams = true
             }
         }
         .GetPrompt { request } => {
@@ -305,15 +413,12 @@ priv fn strm_execute_job(
             failed = pr.is_err()
             std.sync.Shared.with_mutex(bridge) { mut br =>
                 match move pr {
-                    .Ok(res) => {
-                        let _ = br.mcp_server.reply_prompt(sid, move res)
-                    }
+                    .Ok(res) => strm_reply_prompt(mut br, profile.clone(), sid, move res)
                     .Err(ue) => {
                         let code = ue.rpc_code ?? -32602i32
-                        let _ = br.mcp_server.reply_error(sid, jsonrpc.RpcError { code, message: ue.message })
+                        strm_reply_error(mut br, profile.clone(), sid, jsonrpc.RpcError { code, message: ue.message })
                     }
                 }
-                br.notify_streams = true
             }
         }
         _ => {
@@ -534,8 +639,8 @@ pub layer GatewayStreams(
     fn on_stream_close(id: http.ConnId, reason: http.StreamCloseReason) {
         std.sync.Shared.with_mutex(bridge) { mut br =>
             match br.streams.remove(id) {
-                .Some(.Listen { sid }) | .Some(.Call { sid }) => {
-                    let _ = br.mcp_server.disconnect(sid)
+                .Some(.Listen { sid, profile }) | .Some(.Call { sid, profile }) => {
+                    strm_disconnect(mut br, profile, sid)
                 }
                 _ => ()
             }
@@ -597,6 +702,7 @@ pub layer GatewayStreamsAsync(
     dispatch_tx: std.sync.Sink<DispatchJob>,
     cancels: std.sync.Shared<std.sync.Mutex<Vec<CancelEntry>>>,
     security_check: StreamSecurityHook,
+    web_control: WebControlConfig,
 ): http.StreamApp needs { http.App, std.sys.Net, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn check_head(req: http.Request) -> http.HeadVerdict { http.HeadVerdict.for_head(req.head) }
@@ -604,12 +710,12 @@ pub layer GatewayStreamsAsync(
     fn on_stream_close(id: http.ConnId, reason: http.StreamCloseReason) {
         let cancel_sid: Option<u64> = std.sync.Shared.with_mutex(bridge) { mut br =>
             match br.streams.remove(id) {
-                .Some(.Listen { sid }) => {
-                    let _ = br.mcp_server.disconnect(sid)
+                .Some(.Listen { sid, profile }) => {
+                    strm_disconnect(mut br, profile, sid)
                     .None
                 }
-                .Some(.Call { sid }) => {
-                    let _ = br.mcp_server.disconnect(sid)
+                .Some(.Call { sid, profile }) => {
+                    strm_disconnect(mut br, profile, sid)
                     .Some(sid)
                 }
                 _ => .None
@@ -621,8 +727,44 @@ pub layer GatewayStreamsAsync(
     }
     fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
         let path_str = std.text.from_utf8_slice(req.path()) ?? ""
-        // Non-MCP routes (/health, /api/*) delegate straight to GatewayHttpApp.
-        if req.route_id != 1u32 && req.route_id != 2u32 && req.route_id != 3u32 {
+
+        // Opt-in `--web` SSE control event stream (`GET /api/control/events`)
+        if req.route_id == 17u32 && web_control.enabled {
+            let pol = security_check.policy ?? HttpSecurityPolicy {}
+            if validate_web_control_request(req, pol, web_control.token, true) is .Some(rejected) {
+                http.write_response(mut tx, move rejected, date, close, .Full)
+                return .Respond
+            }
+            let dbg_copy: Option<std.sync.Shared<std.sync.Atomic<bool>>> = match eng_debug { .Some(f) => .Some(f.share()), .None => .None }
+            let wake_copy: Option<std.sync.Shared<std.sync.Mutex<WakeHub>>> = match eng_wake { .Some(h) => .Some(h.share()), .None => .None }
+            let eng = GatewayEngine {
+                state: eng_state.share()
+                stdio_pool: eng_pool.share()
+                stop_flag: eng_stop.share()
+                auth_gens: eng_gens.share()
+                oauth_threads: eng_oauth_threads.share()
+                debug_flag: move dbg_copy
+                wake_hub: move wake_copy
+            }
+            let (cur_rev, latest_seq) = std.sync.Shared.with_mutex(eng_state) { mut st =>
+                let items = st.traffic.snapshot_newest_first()
+                let seq = if items.is_empty() { 0u64 } else { items[0].seq }
+                (st.revision + st.event_revision, seq)
+            }
+            let init_ev = build_state_changed_event_json(eng)
+            eng.release()
+            let rw = http.begin_response(mut tx, 200u16, date)
+            http.SseWriter.from_response(mut tx, move rw).finish()
+            tx.push_str("data: $init_ev\n\n")
+            std.sync.Shared.with_mutex(bridge) { mut br =>
+                br.streams.insert(id, .ControlEvents { last_rev: cur_rev, last_activity_seq: latest_seq })
+            }
+            return .StartSse { config: http.SseConfig { heartbeat_ms: 15000u64, max_queue_bytes: 1_048_576u64 } }
+        }
+
+        // Non-MCP routes (/health, /api/*, static --web SPA) delegate straight to App.
+        let is_mcp = req.route_id >= 1u32 && req.route_id <= 6u32
+        if !is_mcp {
             let response = http.App.handle(mut req)
             let mode: http.BodyMode = if req.method() is .Head { .HeadOnly } else { .Full }
             http.write_response(mut tx, move response, date, close, mode)
@@ -632,6 +774,11 @@ pub layer GatewayStreamsAsync(
             http.write_response(mut tx, move rejected, date, close, .Full)
             return .Respond
         }
+
+        let profile_opt: Option<str> = if req.route_id >= 4u32 { req.param(0u64) } else { .None }
+        let is_post = req.route_id == 1u32 || req.route_id == 4u32
+        let is_get = req.route_id == 2u32 || req.route_id == 5u32
+        let is_delete = req.route_id == 3u32 || req.route_id == 6u32
 
         let dbg_copy: Option<std.sync.Shared<std.sync.Atomic<bool>>> = match eng_debug {
             .Some(f) => .Some(f.share())
@@ -653,10 +800,22 @@ pub layer GatewayStreamsAsync(
         let dbg_on = eng.is_debug_enabled()
         let req_sp = DebugSpan.begin(dbg_on)
 
-        // GET /mcp SSE listen stream
-        if req.route_id == 2u32 && req.method() is .Get {
-            let _ = eng.sync_http_catalog(bridge, dbg_on)
-            let outcome = match strm_handle_http(bridge, req) {
+        if eng.ensure_profile_http_server(bridge, profile_opt.clone(), dbg_on) is .Err((status, msg)) {
+            eng.release()
+            let eb = std.bytes.Bytes.new()
+            eb.push_str("{\"error\":")
+            std.json.push_str(mut eb, msg)
+            eb.push_byte('}')
+            let resp = http.Response.text(status, eb.to_str() ?? "{\"error\":\"profile error\"}")
+                .with_content_type("application/json")
+                .with_header("Cache-Control", "no-store")
+            http.write_response(mut tx, move resp, date, close, .Full)
+            return .Respond
+        }
+
+        // GET /mcp or GET /mcp/{profile} SSE listen stream
+        if is_get && req.method() is .Get {
+            let outcome = match strm_handle_http(bridge, req, profile_opt.clone()) {
                 .Ok(o) => move o
                 .Err(.Some(mcp_err)) => {
                     if dbg_on { eng.record_debug("http", "http.request", path_str, "error", req_sp.finish(), mcp_err.message) }
@@ -674,21 +833,21 @@ pub layer GatewayStreamsAsync(
             if outcome.response.body is .Sse { stream_id, initial } {
                 let initial_copy = initial.clone()
                 std.sync.Shared.with_mutex(bridge) { mut br =>
-                    br.streams.insert(id, .Listen { sid: stream_id })
+                    br.streams.insert(id, .Listen { sid: stream_id, profile: profile_opt })
                 }
                 strm_write_sse_head(mut tx, outcome.response, initial_copy.view_of(), date)
                 return .StartSse { config: http.SseConfig { heartbeat_ms: 15000u64, max_queue_bytes: 16_777_216u64 } }
             }
             let resp = std.sync.Shared.with_mutex(bridge) { mut br =>
-                br.mcp_server.finish_http_response(move outcome.response)
+                strm_finish_response(mut br, profile_opt, move outcome.response)
             }
             http.write_response(mut tx, move resp, date, close, .Full)
             return .Respond
         }
 
-        // DELETE /mcp session teardown
-        if req.route_id == 3u32 && req.method() is .Delete {
-            match strm_handle_http(bridge, req) {
+        // DELETE /mcp or DELETE /mcp/{profile} session teardown
+        if is_delete && req.method() is .Delete {
+            match strm_handle_http(bridge, req, profile_opt.clone()) {
                 .Err(.Some(mcp_err)) => {
                     if dbg_on { eng.record_debug("http", "http.request", path_str, "error", req_sp.finish(), mcp_err.message) }
                     eng.release()
@@ -706,7 +865,7 @@ pub layer GatewayStreamsAsync(
                     }
                     eng.release()
                     let resp = std.sync.Shared.with_mutex(bridge) { mut br =>
-                        br.mcp_server.finish_http_response(move outcome.response)
+                        strm_finish_response(mut br, profile_opt, move outcome.response)
                     }
                     http.write_response(mut tx, move resp, date, close, .Full)
                     return .Respond
@@ -714,21 +873,21 @@ pub layer GatewayStreamsAsync(
             }
         }
 
-        // POST /mcp
+        // POST /mcp or POST /mcp/{profile}
+        let _ = is_post
         let starting = std.sync.Shared.with_mutex(eng_state) { mut st => st.connecting }
         if starting && strm_discovery_candidate(req) is .Some(request) {
             let deadline = std.sys.Clock.now() / 1_000_000u64 + DISCOVERY_WAIT_MS
             std.sync.Shared.with_mutex(bridge) { mut br =>
-                br.streams.insert(id, .Discovery { request: move request, deadline })
+                br.streams.insert(id, .Discovery { request: move request, deadline, profile: profile_opt })
             }
             eng.release()
             return .StartSse { config: http.SseConfig { max_queue_bytes: 16_777_216u64 } }
         }
 
-        let _ = eng.sync_http_catalog(bridge, dbg_on)
         let req_session_hdr = req.header("mcp-session-id")
         let accepts_sse = strm_accepts_sse(req)
-        let outcome = match strm_handle_http(bridge, req) {
+        let outcome = match strm_handle_http(bridge, req, profile_opt.clone()) {
             .Ok(o) => move o
             .Err(.Some(mcp_err)) => {
                 if dbg_on { eng.record_debug("http", "http.request", path_str, "error", req_sp.finish(), mcp_err.message) }
@@ -758,8 +917,8 @@ pub layer GatewayStreamsAsync(
                 let matching_sids: Vec<u64> = []
                 std.sync.Shared.with_mutex(bridge) { mut br =>
                     for (_, strm) in br.streams.entries() {
-                        if strm is .Call { sid } {
-                            if br.mcp_server.request_id(sid) == .Some(request_id.clone()) {
+                        if strm is .Call { sid, profile: cprof } {
+                            if strm_request_id(br, cprof, sid) == .Some(request_id.clone()) {
                                 matching_sids.push(sid)
                             }
                         }
@@ -772,7 +931,6 @@ pub layer GatewayStreamsAsync(
             (.Some(ev), .Some(sid)) if (ev is .CallTool { .. } || ev is .ReadResource { .. } || ev is .GetPrompt { .. }) => {
                 let client_name = eng.touch_client_session(effective_sid)
                 if accepts_sse {
-                    // Non-blocking offload to GatewayDispatchPool!
                     let cf = std.sync.Shared.new_atomic(false)
                     let cf_worker = cf.share()
                     std.sync.Shared.with_mutex(cancels) { mut list =>
@@ -780,6 +938,7 @@ pub layer GatewayStreamsAsync(
                     }
                     match dispatch_tx.try_send(DispatchJob {
                         stream_id: sid
+                        profile: profile_opt.clone()
                         event: move ev
                         client_name
                         cancel_flag: .Some(move cf_worker)
@@ -790,7 +949,7 @@ pub layer GatewayStreamsAsync(
                                 _ => []
                             }
                             std.sync.Shared.with_mutex(bridge) { mut br =>
-                                br.streams.insert(id, .Call { sid })
+                                br.streams.insert(id, .Call { sid, profile: profile_opt })
                             }
                             strm_write_sse_head(mut tx, response, initial_bytes.view_of(), date)
                             eng.release()
@@ -804,7 +963,7 @@ pub layer GatewayStreamsAsync(
                             strm_release_dispatch_job(move item)
                             strm_remove_cancel_entry(cancels, sid)
                             std.sync.Shared.with_mutex(bridge) { mut br =>
-                                let _ = br.mcp_server.disconnect(sid)
+                                strm_disconnect(mut br, profile_opt, sid)
                             }
                             eng.release()
                             let overload = http.Response.text(503u16, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"gateway dispatch queue saturated; retry shortly\"}}")
@@ -815,10 +974,6 @@ pub layer GatewayStreamsAsync(
                         }
                     }
                 } else {
-                    // Client explicitly refused SSE (Accept: application/json only): reply error if we can't stream or run inline via App?
-                    // Note: handle_http already opened `sid` on mcp_server; reply via worker synchronously on a 1-shot wait?
-                    // Better: offload to worker and wait only for this non-SSE client, or handle inline cleanly via worker!
-                    // Wait: we don't have http.Client in StreamApp.handle, so offload to worker and wait on reply_ready via bridge!
                     let cf = std.sync.Shared.new_atomic(false)
                     let cf_worker = cf.share()
                     std.sync.Shared.with_mutex(cancels) { mut list =>
@@ -826,18 +981,18 @@ pub layer GatewayStreamsAsync(
                     }
                     match dispatch_tx.try_send(DispatchJob {
                         stream_id: sid
+                        profile: profile_opt.clone()
                         event: move ev
                         client_name
                         cancel_flag: .Some(move cf_worker)
                     }) {
                         .Ok(()) => {
                             skip_ok_debug = true
-                            // Poll until worker posts reply into mcp_server (keeps http.Client inside worker thread).
                             let start_ms = std.sys.Clock.now() / 1_000_000u64
                             let timeout_ms = std.sync.Shared.with_mutex(eng_state) { mut st => st.config.gateway.call_timeout_ms }
                             loop {
                                 let done = std.sync.Shared.with_mutex(bridge) { mut br =>
-                                    br.mcp_server.request_id(sid).is_none()
+                                    strm_request_id(br, profile_opt.clone(), sid).is_none()
                                 }
                                 if done || eng.should_stop() { break }
                                 if (std.sys.Clock.now() / 1_000_000u64).saturating_sub(start_ms) >= timeout_ms + 2000u64 {
@@ -855,7 +1010,7 @@ pub layer GatewayStreamsAsync(
                             strm_release_dispatch_job(move item)
                             strm_remove_cancel_entry(cancels, sid)
                             std.sync.Shared.with_mutex(bridge) { mut br =>
-                                let _ = br.mcp_server.reply_error(sid, jsonrpc.RpcError { code: -32000, message: "gateway dispatch queue saturated" })
+                                strm_reply_error(mut br, profile_opt.clone(), sid, jsonrpc.RpcError { code: -32000, message: "gateway dispatch queue saturated" })
                             }
                         }
                     }
@@ -869,7 +1024,7 @@ pub layer GatewayStreamsAsync(
         }
         eng.release()
         let final_resp = std.sync.Shared.with_mutex(bridge) { mut br =>
-            br.mcp_server.finish_http_response(move response)
+            strm_finish_response(mut br, profile_opt, move response)
         }
         let mode: http.BodyMode = if req.method() is .Head { .HeadOnly } else { .Full }
         http.write_response(mut tx, move final_resp, date, close, mode)
@@ -880,12 +1035,35 @@ pub layer GatewayStreamsAsync(
 priv fn HttpBridgeState.next_frames(mut br: HttpBridgeState, id: http.ConnId, now: u64) -> (Vec<u8>, bool) {
     let .Some(stream) = br.streams.get_view(id) else { return ([], true) }
     match stream {
-        .Listen { sid } | .Call { sid } => {
-            let frames = br.mcp_server.take_stream_frames(sid)
-            (move frames.bytes, frames.finished)
+        .Listen { sid, profile } | .Call { sid, profile } => {
+            match profile {
+                .None => {
+                    let frames = br.mcp_server.take_stream_frames(sid)
+                    (move frames.bytes, frames.finished)
+                }
+                .Some(pname) => {
+                    let out_bytes: Vec<u8> = []
+                    let out_fin = true
+                    let _ = br.profile_servers.modify(pname) { mut pb =>
+                        let frames = pb.mcp_server.take_stream_frames(sid)
+                        out_bytes = move frames.bytes
+                        out_fin = frames.finished
+                    }
+                    (move out_bytes, out_fin)
+                }
+            }
         }
-        .Discovery { request, .. } => {
-            let outcome_res = try br.mcp_server.handle(request, now * 1_000_000u64)
+        .Discovery { request, profile, .. } => {
+            let outcome_res: Result<mcp.http.Outcome, mcp.http.Error> = match profile {
+                .None => try br.mcp_server.handle(request, now * 1_000_000u64)
+                .Some(pname) => {
+                    let res_slot: Result<mcp.http.Outcome, mcp.http.Error> = .Err(mcp.http.Error { kind: .InvalidConfig, message: "profile server gone" })
+                    let _ = br.profile_servers.modify(pname) { mut pb =>
+                        res_slot = try pb.mcp_server.handle(request, now * 1_000_000u64)
+                    }
+                    move res_slot
+                }
+            }
             match move outcome_res {
                 .Err(e) => (strm_sse_error_frame("discovery failed: ${e.message}"), true)
                 .Ok(outcome) => match move outcome.response.body {
@@ -894,12 +1072,23 @@ priv fn HttpBridgeState.next_frames(mut br: HttpBridgeState, id: http.ConnId, no
                         (move framed, true)
                     }
                     .Sse { stream_id, initial } => {
-                        let frames = br.mcp_server.take_stream_frames(stream_id)
-                        if !frames.finished {
-                            let _ = br.mcp_server.finish_stream(stream_id)
+                        let extra: Vec<u8> = []
+                        match profile {
+                            .None => {
+                                let frames = br.mcp_server.take_stream_frames(stream_id)
+                                if !frames.finished { let _ = br.mcp_server.finish_stream(stream_id) }
+                                extra = move frames.bytes
+                            }
+                            .Some(pname) => {
+                                let _ = br.profile_servers.modify(pname) { mut pb =>
+                                    let frames = pb.mcp_server.take_stream_frames(stream_id)
+                                    if !frames.finished { let _ = pb.mcp_server.finish_stream(stream_id) }
+                                    extra = move frames.bytes
+                                }
+                            }
                         }
                         let combined = move initial
-                        combined.append_move(move frames.bytes)
+                        combined.append_move(move extra)
                         if combined.is_empty() {
                             (strm_sse_error_frame("discovery produced empty stream"), true)
                         } else {
@@ -910,6 +1099,7 @@ priv fn HttpBridgeState.next_frames(mut br: HttpBridgeState, id: http.ConnId, no
                 }
             }
         }
+        .ControlEvents { .. } => ([], false)
         .Flushing => ([], true)
     }
 }
@@ -923,10 +1113,18 @@ priv fn pump_gateway_streams(
 ) needs { std.sys.Net, std.sys.Poll } {
     let debug = eng.is_debug_enabled()
     let starting = eng.sync_http_catalog(bridge, debug)
+    let cur_ev_rev = std.sync.Shared.with_mutex(eng.state) { mut st => st.revision + st.event_revision }
     let waits: Vec<u64> = []
+    let ctrl_ids: Vec<(http.ConnId, u64, u64)> = []
     std.sync.Shared.with_mutex(bridge) { mut br =>
         let ids: Vec<http.ConnId> = []
         for (id, stream) in br.streams.entries() {
+            if stream is .ControlEvents { last_rev, last_activity_seq } {
+                if cur_ev_rev != last_rev {
+                    ctrl_ids.push((id, last_rev, last_activity_seq))
+                }
+                continue
+            }
             if !br.notify_streams && (stream is .Listen { .. } || stream is .Call { .. }) { continue }
             if starting && stream is .Discovery { deadline, .. } && now < deadline { continue }
             if debug && stream is .Discovery { deadline, .. } {
@@ -950,15 +1148,31 @@ priv fn pump_gateway_streams(
                         br.streams.insert(id, .Flushing)
                     }
                     .None => {
-                        // Connection already gone; remove instead of spinning in `.Flushing` forever.
                         let _ = br.streams.remove(id)
                     }
                 }
             }
         }
     }
-    // A span across reactor turns would charge other clients' allocations
-    // to the waiting request. Measure just the time spent waiting.
+    // Push `--web` control SSE updates without holding bridge lock while reading engine state.
+    if !ctrl_ids.is_empty() {
+        let state_ev = build_state_changed_event_json(eng)
+        for (cid, _, last_seq) in ctrl_ids {
+            let frame_buf = std.bytes.Bytes.new()
+            frame_buf.push_str("data: $state_ev\n\n")
+            let next_seq = last_seq
+            if build_activity_delta_event_json(eng, last_seq) is .Some((ns, act_ev)) {
+                next_seq = ns
+                frame_buf.push_str("data: $act_ev\n\n")
+            }
+            let _ = reactor.push_sse_raw_sockets(transport, cid, frame_buf.view_of(), now)
+            std.sync.Shared.with_mutex(bridge) { mut br =>
+                if br.streams.contains(cid) {
+                    br.streams.insert(cid, .ControlEvents { last_rev: cur_ev_rev, last_activity_seq: next_seq })
+                }
+            }
+        }
+    }
     for ms in waits {
         let reason = if starting { "deadline" } else { "ready" }
         eng.record_debug("http", "http.discovery_wait", "catalog", "ok", DebugSample { dur_us: ms * 1000u64 }, reason)
@@ -1044,6 +1258,7 @@ pub fn serve_gateway_streams_async(
     workers: u64 = 8u64,
     max_queue: u64 = 64u64,
     security_check: StreamSecurityHook = StreamSecurityHook {},
+    web_control: WebControlConfig = WebControlConfig {},
 ) needs { http.App, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } fails { std.sys.IoError, http.RouteConflict } {
     std.sys.Net.set_nonblocking(listener, true)?
     let raw = listener.borrow().raw_fd()
@@ -1052,6 +1267,9 @@ pub fn serve_gateway_streams_async(
     defer reactor.close_sockets(transport)
 
     let waker = reactor.waker()?
+    if web_control.enabled {
+        eng.register_wake_waker(waker.share())
+    }
     let pool = GatewayDispatchPool.spawn(eng, bridge, move waker, workers, max_queue)
     defer pool.shutdown()
 
@@ -1109,6 +1327,7 @@ pub fn serve_gateway_streams_async(
             app_tx,
             app_cancels,
             security_check,
+            web_control,
         )
     } {
         let router = http.compile_stream_app()?

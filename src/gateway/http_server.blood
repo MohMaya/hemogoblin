@@ -426,11 +426,173 @@ pub fn build_status_json(snap: GatewaySnapshot) -> str {
     buf.to_str() ?? "{}"
 }
 
-/// Shared `mcp.http.Server` state paired with the synced catalog revision.
+/// Per-profile `mcp.http.Server` state serving `/mcp/<profile>` alongside the default `/mcp` bridge.
+pub struct ProfileHttpBridge {
+    pub mcp_server: mcp.http.Server
+    pub synced_revision: u64 = 0u64
+}
+
+/// Opt-in `--web` mode configuration serving `web/dist/` + `/api/control/rpc` + `/api/control/events`
+/// gated by a per-launch 256-bit bearer token. Disabled by default so desktop macOS exposes ZERO TCP mutations.
+pub struct WebControlConfig {
+    pub enabled: bool = false
+    pub token: str = ""
+    pub dist_dir: str = "web/dist"
+    pub runtime: ControlRuntime = ControlRuntime {}
+}
+
+pub fn WebControlConfig.clone_val(w: WebControlConfig) -> WebControlConfig {
+    WebControlConfig {
+        enabled: w.enabled
+        token: w.token.clone()
+        dist_dir: w.dist_dir.clone()
+        runtime: w.runtime.clone_val()
+    }
+}
+
+/// Generates a fresh per-launch 256-bit hex bearer token for opt-in `--web` control mode.
+pub fn generate_ephemeral_control_token() -> str needs { std.sys.Random } {
+    match try std.sys.Random.bytes(32u64) {
+        .Ok(b) if b.len() >= 32u64 => httpsec_hex_encode(b.view_of())
+        _ => ""
+    }
+}
+
+priv fn httpweb_extract_query_param(query_bytes: [u8], key: str) -> Option<str> {
+    let q = std.text.from_utf8_slice(query_bytes) ?? return .None
+    if q.is_empty() { return .None }
+    let prefix = "$key="
+    for part in q.split("&") {
+        if part.starts_with(prefix) {
+            let val = part[prefix.len()..part.len()].trim()
+            if !val.is_empty() {
+                return .Some(val.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Enforces `Host` + `Origin` + `Sec-Fetch-Site` + per-launch 256-bit bearer token on `--web` control routes.
+pub fn validate_web_control_request(
+    req: http.Request,
+    policy: HttpSecurityPolicy,
+    web_token: str,
+    allow_query_token: bool,
+) -> Option<http.Response> {
+    if httpsec_has_duplicate_host_header(req) {
+        return .Some(http.Response.text(400u16, "{\"error\":\"Duplicate Host header\"}").with_content_type("application/json"))
+    }
+    let path_str = std.text.from_utf8_slice(req.path()) ?? ""
+    // Run Host + Origin + Sec-Fetch-Site checks first (pass non-control path to check token explicitly below).
+    let base_policy = HttpSecurityPolicy {
+        bind_host: policy.bind_host.clone()
+        bound_port: policy.bound_port
+        loopback_only: policy.loopback_only
+        require_auth: false
+        bearer_token: .None
+    }
+    if check_http_security_headers(
+        req.header("host"),
+        req.header("origin"),
+        req.header("sec-fetch-site"),
+        .None,
+        "/health",
+        base_policy,
+    ) is .Err((status, msg)) {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"error\":")
+        std.json.push_str(mut buf, msg)
+        buf.push_byte('}')
+        return .Some(
+            http.Response.text(status, buf.to_str() ?? "{\"error\":\"forbidden\"}")
+                .with_content_type("application/json")
+                .with_header("Cache-Control", "no-store")
+                .with_header("X-Content-Type-Options", "nosniff")
+        )
+    }
+    let _ = path_str
+    if web_token.is_empty() {
+        return .Some(http.Response.text(401u16, "{\"error\":\"Unauthorized\"}").with_content_type("application/json"))
+    }
+    let got_tok: Option<str> = match req.header("authorization") {
+        .Some(ah) => httpsec_extract_bearer(ah)
+        .None => if allow_query_token { httpweb_extract_query_param(req.query(), "token") } else { .None }
+    }
+    let authed = match got_tok {
+        .Some(tok) => constant_time_eq(tok, web_token)
+        .None => false
+    }
+    if !authed {
+        return .Some(
+            http.Response.text(401u16, "{\"error\":\"Unauthorized: valid --web bearer token required\"}")
+                .with_content_type("application/json")
+                .with_header("Cache-Control", "no-store")
+                .with_header("WWW-Authenticate", "Bearer realm=\"hemogoblin-web\"")
+        )
+    }
+    .None
+}
+
+priv fn httpweb_mime_for_path(p: str) -> str {
+    let low = std.text.ascii_lower_str(p)
+    if low.ends_with(".html") || low.ends_with(".htm") { return "text/html; charset=utf-8" }
+    if low.ends_with(".js") || low.ends_with(".mjs") { return "application/javascript; charset=utf-8" }
+    if low.ends_with(".css") { return "text/css; charset=utf-8" }
+    if low.ends_with(".svg") { return "image/svg+xml" }
+    if low.ends_with(".json") { return "application/json; charset=utf-8" }
+    if low.ends_with(".png") { return "image/png" }
+    if low.ends_with(".jpg") || low.ends_with(".jpeg") { return "image/jpeg" }
+    if low.ends_with(".webp") { return "image/webp" }
+    if low.ends_with(".ico") { return "image/x-icon" }
+    if low.ends_with(".woff2") { return "font/woff2" }
+    if low.ends_with(".woff") { return "font/woff" }
+    "application/octet-stream"
+}
+
+priv fn httpweb_serve_static(dist_dir: str, req_path: str) -> http.Response needs { std.sys.Fs } {
+    if req_path.contains("..") || req_path.contains("\\") {
+        return http.Response.text(403u16, "Forbidden").with_header("Cache-Control", "no-store")
+    }
+    let clean_root = std.sys.Fs.resolve(dist_dir) ?? std.path.normalize(dist_dir)
+    let rel = if req_path == "/" || req_path.is_empty() {
+        "index.html"
+    } else if req_path.starts_with("/") {
+        req_path[1..req_path.len()].clone()
+    } else {
+        req_path.clone()
+    }
+    let cand = std.path.join(clean_root, rel)
+    let resolved = std.sys.Fs.resolve(cand) ?? ""
+    let root_prefix = if clean_root.ends_with("/") { clean_root.clone() } else { "$clean_root/" }
+    let file_to_read: Option<str> = if !resolved.is_empty() && (resolved == clean_root || resolved.starts_with(root_prefix)) && (std.sys.Fs.exists(resolved) ?? false) {
+        .Some(resolved)
+    } else if !rel.contains(".") {
+        let idx = std.path.join(clean_root, "index.html")
+        if std.sys.Fs.exists(idx) ?? false { .Some(idx) } else { .None }
+    } else {
+        .None
+    }
+    let .Some(path) = file_to_read else {
+        return http.Response.text(404u16, "Not Found (run `cd web && bun run build` to generate web/dist/)")
+            .with_content_type("text/plain; charset=utf-8")
+            .with_header("Cache-Control", "no-store")
+    }
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => http.Response.bytes(200u16, move bytes)
+            .with_content_type(httpweb_mime_for_path(path))
+            .with_header("Cache-Control", "no-store")
+            .with_header("X-Content-Type-Options", "nosniff")
+        .Err(_) => http.Response.text(404u16, "Not Found").with_header("Cache-Control", "no-store")
+    }
+}
+
+/// Shared `mcp.http.Server` state paired with the synced catalog revision and per-profile servers.
 pub struct HttpBridgeState {
     pub streams: Map<http.ConnId, GatewayStream> = Map.new()
     pub notify_streams: bool = false
     pub mcp_server: mcp.http.Server
+    pub profile_servers: Map<str, ProfileHttpBridge> = Map.new()
     pub synced_revision: u64 = 0u64
     pub endpoint: str
 }
@@ -493,10 +655,32 @@ pub fn GatewayEngine.sync_http_catalog(
     debug: bool,
 ) -> bool {
     let sp = DebugSpan.begin(debug)
-    let rev = std.sync.Shared.with_mutex(bridge) { mut br => br.synced_revision }
-    let (starting, latest, catalog) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+    let (rev, stale_profiles) = std.sync.Shared.with_mutex(bridge) { mut br =>
+        let names: Vec<str> = []
+        for (pname, pb) in br.profile_servers.entries() {
+            names.push(pname.clone())
+        }
+        (br.synced_revision, names)
+    }
+    let (starting, latest, catalog, prof_updates) = std.sync.Shared.with_mutex(eng.state) { mut st =>
         let next: Option<mcp.Catalog> = if st.catalog_revision > rev { try take_catalog(mut st) } else { .None }
-        (st.connecting, st.catalog_revision, move next)
+        let updates: Vec<(str, Option<mcp.Catalog>)> = []
+        if st.catalog_revision > rev {
+            for pname in stale_profiles {
+                if st.config.effective_profile(.Some(pname.clone())).is_some() {
+                    let pcat: Option<mcp.Catalog> = match try build_profile_catalog_with_state(
+                        st.config, st.inventories, st.approved_tool_hashes, st.tool_usage, .Some(pname.clone())
+                    ) {
+                        .Ok(b) => .Some(b.catalog)
+                        .Err(_) => .None
+                    }
+                    updates.push((pname.clone(), move pcat))
+                } else {
+                    updates.push((pname.clone(), .None))
+                }
+            }
+        }
+        (st.connecting, st.catalog_revision, move next, move updates)
     }
     if move catalog is .Some(cat) {
         std.sync.Shared.with_mutex(bridge) { mut br =>
@@ -504,6 +688,15 @@ pub fn GatewayEngine.sync_http_catalog(
                 br.mcp_server.set_catalog(move cat)
                 br.synced_revision = latest
                 br.notify_streams = true
+            }
+            for (pname, pcat_opt) in move prof_updates {
+                if move pcat_opt is .Some(pcat) {
+                    if br.profile_servers.remove(pname) is .Some(pb) {
+                        pb.mcp_server.set_catalog(move pcat)
+                        pb.synced_revision = latest
+                        br.profile_servers.insert(pname.clone(), move pb)
+                    }
+                }
             }
         }
         if debug {
@@ -513,8 +706,83 @@ pub fn GatewayEngine.sync_http_catalog(
     starting
 }
 
-/// Live `http.App` layer bridging Hemogoblin's HTTP endpoint, `/health`, `/api/*`, and `/api/control/*`,
-/// enforcing strict `Host` + `Origin` + `Sec-Fetch-Site` + bearer auth middleware on ALL routes.
+/// Ensures a profile-scoped `mcp.http.Server` exists and is synced for `/mcp/<profile>`.
+/// Returns `.Err((404, msg))` if `profile` does not exist in the gateway config.
+pub fn GatewayEngine.ensure_profile_http_server(
+    eng: GatewayEngine,
+    bridge: std.sync.Shared<std.sync.Mutex<HttpBridgeState>>,
+    profile: Option<str>,
+    debug: bool,
+) -> Result<(), (u16, str)> {
+    let _ = eng.sync_http_catalog(bridge, debug)
+    let .Some(pname) = profile else {
+        return .Ok(())
+    }
+    let existing_rev: Option<u64> = std.sync.Shared.with_mutex(bridge) { mut br =>
+        match br.profile_servers.get_view(pname) {
+            .Some(pb) => .Some(pb.synced_revision)
+            .None => .None
+        }
+    }
+    let build_res: Result<Option<(u64, mcp.http.Server.Config, mcp.Catalog)>, (u16, str)> =
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            if st.config.effective_profile(.Some(pname.clone())).is_none() {
+                return .Err((404u16, "Unknown profile '$pname'"))
+            }
+            if existing_rev == .Some(st.catalog_revision) {
+                return .Ok(.None)
+            }
+            match try build_profile_catalog_with_state(
+                st.config, st.inventories, st.approved_tool_hashes, st.tool_usage, .Some(pname.clone())
+            ) {
+                .Ok(b) => {
+                    let port = if st.bound_port > 0u16 { st.bound_port } else { st.config.gateway.port }
+                    let cfg_tmpl = gateway_mcp_http_config(st.config, port)
+                    cfg_tmpl.session.instructions = b.routes.aggregated_instructions
+                    .Ok(.Some((st.catalog_revision, move cfg_tmpl, move b.catalog)))
+                }
+                .Err(e) => .Err((500u16, "Failed to build profile '$pname' catalog: ${e.message}"))
+            }
+        }
+    let .Some((latest_rev, cfg_tmpl, cat)) = (match move build_res {
+        .Ok(opt) => move opt
+        .Err(err) => return .Err(err)
+    }) else {
+        return .Ok(())
+    }
+    let create_err: Option<str> = std.sync.Shared.with_mutex(bridge) { mut br =>
+        if br.profile_servers.remove(pname) is .Some(pb) {
+            pb.mcp_server.set_catalog(move cat)
+            pb.synced_revision = latest_rev
+            br.profile_servers.insert(pname.clone(), move pb)
+            br.notify_streams = true
+            return .None
+        }
+        match try mcp.http.Server.new(move cfg_tmpl, move cat) {
+            .Ok(srv) => {
+                br.profile_servers.insert(pname.clone(), ProfileHttpBridge {
+                    mcp_server: move srv
+                    synced_revision: latest_rev
+                })
+                .None
+            }
+            .Err(e) => .Some(e.message)
+        }
+    }
+    match create_err {
+        .Some(msg) => .Err((500u16, "Failed to start profile '$pname' server: $msg"))
+        .None => .Ok(())
+    }
+}
+
+priv fn http_profile_endpoint(endpoint: str) -> str {
+    let base = normalize_endpoint_path(endpoint)
+    if base == "/" { "/{profile}" } else { "$base/{profile}" }
+}
+
+/// Live `http.App` layer bridging Hemogoblin's HTTP endpoint (`/mcp` and `/mcp/{profile}`),
+/// `/health`, and `/api/*`, enforcing strict `Host` + `Origin` + `Sec-Fetch-Site` + bearer auth middleware.
+/// Exposes ZERO TCP mutation endpoints by default (strict in-process security rule!).
 pub layer GatewayHttpApp(
     eng_state: std.sync.Shared<std.sync.Mutex<GatewayState>>,
     eng_pool: std.sync.Shared<std.sync.Mutex<Vec<LiveStdioSlot>>>,
@@ -533,6 +801,7 @@ pub layer GatewayHttpApp(
         b.add(.Post, "/api/debug/reset", 14u32)?
         b.add(.Get, "/api/control/status", 15u32)?
         mcp.http.register_routes(mut b, endpoint, 1u32, 2u32, 3u32)?
+        mcp.http.register_routes(mut b, http_profile_endpoint(endpoint), 4u32, 5u32, 6u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -827,6 +1096,319 @@ pub fn serve_gateway_http(
         GatewayHttpApp(app_state, app_pool, app_stop, app_gens, app_oauth_threads, app_bridge, endpoint, security)
     } {
         serve_gateway_streams_async(eng, bridge, listener, opts, 8u64, 64u64, stream_sec)?
+    }
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.listening = false
+        st.revision = st.revision + 1
+    }
+}
+
+priv linear struct WebRpcReq {
+    pub body: str
+    pub reply_tx: std.sync.Sink<str>
+}
+
+priv fn httpweb_rpc_worker_entry(
+    eng: GatewayEngine,
+    move ch: std.sync.Channel<WebRpcReq>,
+    runtime: ControlRuntime,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+    provide {
+        tls.awslc.Live,
+        SafeHttpClientFetch,
+    } {
+        loop {
+            match try ch.recv() {
+                .Ok(req) => {
+                    let WebRpcReq { body, reply_tx } = move req
+                    let resp = dispatch_control_rpc(eng, body, runtime)
+                    let _ = reply_tx.send(resp)
+                    std.sync.Sink.release(move reply_tx)
+                }
+                .Err(_) => break
+            }
+        }
+    }
+    std.sync.Channel.close_drain(move ch) { move req =>
+        let WebRpcReq { reply_tx, .. } = move req
+        std.sync.Sink.release(move reply_tx)
+    }
+}
+
+/// Opt-in `--web` HTTP app layer: exposes `web/dist/` static SPA + token-gated `POST /api/control/rpc`
+/// + `GET /api/control/events` SSE alongside `/mcp`, `/mcp/{profile}`, `/health`, and `/api/*`.
+pub layer GatewayWebHttpApp(
+    eng_state: std.sync.Shared<std.sync.Mutex<GatewayState>>,
+    eng_pool: std.sync.Shared<std.sync.Mutex<Vec<LiveStdioSlot>>>,
+    eng_stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    eng_gens: std.sync.Shared<std.sync.Mutex<Map<str, u64>>>,
+    eng_oauth_threads: std.sync.Shared<std.sync.Mutex<Vec<std.sys.Thread<()>>>>,
+    bridge: std.sync.Shared<std.sync.Mutex<HttpBridgeState>>,
+    endpoint: str,
+    security: HttpSecurityPolicy,
+    web_control: WebControlConfig,
+    rpc_tx: std.sync.Sink<WebRpcReq>,
+): http.App needs { std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client, ProcessMetricsSys } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 10u32)?
+        b.add(.Get, "/api/status", 11u32)?
+        b.add(.Get, "/api/debug/profile", 12u32)?
+        b.add(.Get, "/api/debug/events", 13u32)?
+        b.add(.Post, "/api/debug/reset", 14u32)?
+        b.add(.Get, "/api/control/status", 15u32)?
+        b.add(.Post, "/api/control/rpc", 16u32)?
+        b.add(.Get, "/api/control/events", 17u32)?
+        mcp.http.register_routes(mut b, endpoint, 1u32, 2u32, 3u32)?
+        mcp.http.register_routes(mut b, http_profile_endpoint(endpoint), 4u32, 5u32, 6u32)?
+        b.add(.Get, "/", 18u32)?
+        b.add(.Get, "/*path", 19u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path_str = std.text.from_utf8_slice(req.path()) ?? ""
+        if req.route_id == 16u32 {
+            if validate_web_control_request(req, security, web_control.token, false) is .Some(rejected) {
+                return rejected
+            }
+            let body_str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let reply_ch = std.sync.Channel.new<str>(1u64)
+            let reply_tx = reply_ch.sink()
+            let send_res = rpc_tx.send(WebRpcReq {
+                body: body_str
+                reply_tx: move reply_tx
+            })
+            let reply_json = match move send_res {
+                .Ok(()) => {
+                    match reply_ch.recv_timeout(30_000_000_000u64) {
+                        .Ok(r) => r
+                        .Err(_) => ctrl_err("timeout", "Control RPC timed out.")
+                    }
+                }
+                .Err(se) => {
+                    let req_back = match move se {
+                        .Full { item } => move item
+                        .Closed { item } => move item
+                    }
+                    let WebRpcReq { reply_tx: dropped_tx, .. } = move req_back
+                    std.sync.Sink.release(move dropped_tx)
+                    ctrl_err("unavailable", "Control RPC worker is not running.")
+                }
+            }
+            std.sync.Channel.release(move reply_ch)
+            return http.Response.ok(reply_json)
+                .with_content_type("application/json")
+                .with_header("Cache-Control", "no-store")
+                .with_header("X-Content-Type-Options", "nosniff")
+        }
+        if req.route_id == 18u32 || req.route_id == 19u32 {
+            // Static web UI assets: still strictly validate Host + Origin + Sec-Fetch-Site.
+            let static_pol = HttpSecurityPolicy {
+                bind_host: security.bind_host.clone()
+                bound_port: security.bound_port
+                loopback_only: security.loopback_only
+                require_auth: false
+                bearer_token: .None
+            }
+            if validate_http_security(req, static_pol) is .Some(rejected) {
+                return rejected
+            }
+            return httpweb_serve_static(web_control.dist_dir, path_str)
+        }
+        // Standard gateway routes (/health, /api/status, /api/debug/*)
+        if validate_http_security(req, security) is .Some(rejected) {
+            return rejected
+        }
+        if http.unmatched_response(req) is .Some(ans) {
+            return ans
+        }
+        let eng = GatewayEngine {
+            state: eng_state.share()
+            stdio_pool: eng_pool.share()
+            stop_flag: eng_stop.share()
+            auth_gens: eng_gens.share()
+            oauth_threads: eng_oauth_threads.share()
+        }
+        let dbg_on = eng.is_debug_enabled()
+        if path_str == "/health" {
+            let snap = eng.snapshot_for_http()
+            eng.release()
+            return http.Response.ok(build_health_json(snap))
+                .with_content_type("application/json")
+                .with_header("Cache-Control", "no-store")
+        }
+        if path_str == "/api/status" || path_str == "/api/control/status" {
+            let snap = eng.snapshot_for_http()
+            eng.release()
+            return http.Response.ok(build_status_json(snap))
+                .with_content_type("application/json")
+                .with_header("Cache-Control", "no-store")
+        }
+        if path_str == "/api/debug/profile" {
+            if !dbg_on {
+                eng.release()
+                return http.Response.text(404u16, "{\"error\":\"debug mode not enabled\"}").with_content_type("application/json")
+            }
+            let dsnap = eng.debug_snapshot()
+            eng.release()
+            return http.Response.ok(build_debug_profile_json(dsnap))
+                .with_content_type("application/json")
+                .with_header("Cache-Control", "no-store")
+        }
+        if path_str == "/api/debug/events" {
+            if !dbg_on {
+                eng.release()
+                return http.Response.text(404u16, "{\"error\":\"debug mode not enabled\"}").with_content_type("application/json")
+            }
+            let dsnap = eng.debug_snapshot()
+            eng.release()
+            return http.Response.ok(build_debug_events_json(dsnap))
+                .with_content_type("application/json")
+                .with_header("Cache-Control", "no-store")
+        }
+        if path_str == "/api/debug/reset" {
+            if !dbg_on {
+                eng.release()
+                return http.Response.text(404u16, "{\"error\":\"debug mode not enabled\"}").with_content_type("application/json")
+            }
+            eng.reset_debug()
+            eng.release()
+            return http.Response.ok("{\"status\":\"reset\"}")
+                .with_content_type("application/json")
+                .with_header("Cache-Control", "no-store")
+        }
+        eng.release()
+        http.Response.text(404u16, "{\"error\":\"not found\"}").with_content_type("application/json")
+    }
+}
+
+/// Runs the Streamable HTTP server with opt-in `--web` UI (`web/dist/` + token-gated `/api/control/rpc` + SSE).
+pub fn serve_gateway_http_web(
+    eng: GatewayEngine,
+    web_control: WebControlConfig,
+    port_override: Option<u16> = .None,
+    desktop: bool = false,
+    require_auth_override: bool = false,
+    explicit_bearer_token: Option<str> = .None,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys, WebViewSys } fails { std.sys.IoError, http.RouteConflict, mcp.Error, mcp.http.Error } {
+    let (cfg, cfg_path, cat, rev) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let cat = take_catalog(mut st)?
+        (st.config.clone_val(), st.config_path.clone(), move cat, st.catalog_revision)
+    }
+    let port = port_override ?? cfg.gateway.port
+    let .Some(bind_ip) = parse_bind_ip(cfg.gateway.host) else {
+        fail mcp.Error { kind: .InvalidConfig, message: "Use localhost, an IPv4 address, or an IPv6 address (e.g. ::1) for gateway.host" }
+    }
+    let loopback = is_loopback_bind_host(cfg.gateway.host)
+    let token_opt: Option<str> = match explicit_bearer_token {
+        .Some(t) if !t.trim().is_empty() => .Some(t.trim().clone())
+        _ => match cfg_path {
+            .Some(cp) => load_or_create_gateway_token(gateway_token_path_for(cp), loopback)
+            .None => .None
+        }
+    }
+    let require_auth = require_auth_override || cfg.gateway.auth_token_required
+    let _ = validate_bind_security(cfg.gateway.host, port, token_opt.clone(), require_auth)?
+    let endpoint = cfg.gateway.endpoint.clone()
+    let listener = httpsec_listen_gateway(eng, bind_ip, port, desktop)?
+    defer std.sys.Net.close_quiet(move listener)
+    let actual_port = std.sys.Net.local_port(listener) ?? port
+
+    let security = validate_bind_security(cfg.gateway.host, actual_port, token_opt, require_auth)?
+    let mcp_http_cfg = gateway_mcp_http_config(cfg, actual_port)
+    mcp_http_cfg.session.instructions = eng.aggregated_instructions()
+    let mcp_srv = mcp.http.Server.new(move mcp_http_cfg, move cat)?
+    let http_cfg = mcp_srv.http_config()
+
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.listener_error = .None
+        st.retrying_port = .None
+        st.listening = true
+        st.listener = .Some(HttpListenerSettings.from_settings(cfg.gateway))
+        st.bound_port = actual_port
+        st.revision = st.revision + 1
+        st.event_revision = st.event_revision + 1
+    }
+
+    let ui_host = gateway_client_host(cfg.gateway.host)
+    let _ = try std.sys.Stdio.write_out("Hemogoblin Web UI: http://$ui_host:$actual_port/?token=${web_control.token}\n")
+
+    let bridge = std.sync.Shared.new_mutex(HttpBridgeState {
+        mcp_server: move mcp_srv
+        synced_revision: rev
+        endpoint: endpoint.clone()
+    })
+    defer std.sync.Shared.release_mutex(move bridge)
+    let app_state = eng.state.share()
+    defer std.sync.Shared.release_mutex(move app_state)
+    let app_pool = eng.stdio_pool.share()
+    defer std.sync.Shared.release_mutex_with(move app_pool) { move pool =>
+        Vec.drain_with(move pool) { move slot => shutdown_stdio_slot(move slot) }
+    }
+    let app_stop = eng.stop_flag.share()
+    defer std.sync.Shared.release_atomic(move app_stop)
+    let app_gens = eng.auth_gens.share()
+    defer std.sync.Shared.release_mutex(move app_gens)
+    let app_oauth_threads = eng.oauth_threads.share()
+    defer std.sync.Shared.release_mutex_with(move app_oauth_threads) { move threads =>
+        Vec.drain_with(move threads) { move thr => std.sys.Thread.join(move thr) }
+    }
+    let app_bridge = bridge.share()
+    defer std.sync.Shared.release_mutex(move app_bridge)
+    let rpc_ch = std.sync.Channel.new<WebRpcReq>(64u64)
+    let rpc_tx = rpc_ch.sink()
+    let rpc_eng = eng.share()
+    let rpc_rt = web_control.runtime.clone_val()
+    let rpc_spawned = std.sys.Thread.spawn((move rpc_eng, move rpc_ch, move rpc_rt)) { move tup =>
+        let (e, ch, rt) = move tup
+        httpweb_rpc_worker_entry(e, move ch, rt)
+        e.release()
+    }
+    let rpc_thread: Option<std.sys.Thread<()>> = match move rpc_spawned {
+        .Ok(t) => .Some(move t)
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: (e, ch, _), .. } = move err
+            std.sync.Channel.close_drain(move ch) { move req =>
+                let WebRpcReq { reply_tx, .. } = move req
+                std.sync.Sink.release(move reply_tx)
+            }
+            e.release()
+            .None
+        }
+    }
+    defer {
+        if move rpc_thread is .Some(thr) {
+            std.sys.Thread.join(move thr)
+        }
+    }
+    defer {
+        rpc_tx.close()
+        std.sync.Sink.release(move rpc_tx)
+    }
+    let opts_addr: u32 = match bind_ip { .V4(v4) => v4.bits(), .V6(_) => http.LOOPBACK }
+    let opts = http.ServeOptions {
+        addr: opts_addr
+        config: http_cfg
+        max_conns: 128u64
+        tick_ms: .Some(250u64)
+        drain_ms: 500u64
+    }
+    eng.refresh_rss()
+    let stream_sec = StreamSecurityHook.for_policy(security)
+    provide {
+        GatewayWebHttpApp(
+            app_state,
+            app_pool,
+            app_stop,
+            app_gens,
+            app_oauth_threads,
+            app_bridge,
+            endpoint,
+            security,
+            web_control.clone_val(),
+            rpc_tx,
+        )
+    } {
+        serve_gateway_streams_async(eng, bridge, listener, opts, 8u64, 64u64, stream_sec, web_control)?
     }
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         st.listening = false

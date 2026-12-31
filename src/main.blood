@@ -28,6 +28,7 @@ pub struct CliParsedArgs {
     pub lines_raw: Option<str> = .None
     pub client: Option<str> = .None
     pub auto_daemon: bool = false
+    pub web: bool = false
     pub help: bool = false
     pub version: bool = false
 }
@@ -59,6 +60,7 @@ GLOBAL OPTIONS (accepted before or after subcommand; --flag=value supported):
   --host HOST       Override bind host (e.g. 127.0.0.1, ::1, or 0.0.0.0 with bearer token)
   --port PORT       Override bind port (default: 7420)
   --profile NAME    Select a named client profile for stdio / clients connect
+  --web             Opt-in browser Control UI (prints tokenized http://127.0.0.1:<port>/?token=... URL)
   --require-auth    Require Authorization: Bearer <token> even on loopback HTTP
   --standalone      Run `stdio` as an isolated in-process gateway instead of bridging to the daemon
   --json            Emit machine-readable JSON output
@@ -123,7 +125,7 @@ pub fn parse_cli_args(args: [str]) -> Result<CliParsedArgs, str> {
         let (flag, eq_val) = cli_split_flag_eq(raw)
         match flag {
             "--debug" | "--json" | "--standalone" | "--require-auth" | "--no-browser"
-            | "--connect" | "--write" | "--overwrite" | "--force" | "--auto-daemon" => {
+            | "--connect" | "--write" | "--overwrite" | "--force" | "--auto-daemon" | "--web" => {
                 if eq_val.is_some() {
                     return .Err("option '$flag' does not take a value")
                 }
@@ -138,6 +140,7 @@ pub fn parse_cli_args(args: [str]) -> Result<CliParsedArgs, str> {
                     "--overwrite" => out.overwrite = true
                     "--force" => out.force = true
                     "--auto-daemon" => out.auto_daemon = true
+                    "--web" => out.web = true
                     _ => ()
                 }
                 i = i + 1u64
@@ -377,12 +380,13 @@ priv fn cli_flush_session_outbound(fd: i32, mut session: mcp.Session) -> bool ne
 }
 
 priv fn cli_build_profile_catalog(st: GatewayState, profile: Option<str>) -> Result<mcp.Catalog, mcp.Error> {
-    let projected = if profile.is_some() {
-        st.config.apply_profile(profile)
-    } else {
-        st.config.clone_val()
-    }
-    let built = try build_route_table(projected, st.inventories)
+    let built = try build_profile_catalog_with_state(
+        st.config,
+        st.inventories,
+        st.approved_tool_hashes,
+        st.tool_usage,
+        profile,
+    )
     match move built {
         .Ok(b) => .Ok(b.catalog)
         .Err(e) => .Err(e)
@@ -515,7 +519,10 @@ priv fn cli_serve_unix_mcp_session(
                 .CallTool { call } => {
                     let dbg_on = eng.is_debug_enabled()
                     let sp = DebugSpan.begin(dbg_on)
-                    let res = eng.dispatch_tool_call(.Stdio, call.name, call.arguments_raw)
+                    let res = match try eng.dispatch_profile_tool_call_checked(.Stdio, profile, call.name, call.arguments_raw) {
+                        .Ok(r) => r
+                        .Err(ue) => mcp.Tool.Result.error(ue.message)
+                    }
                     let failed = res.is_error()
                     let _ = session.reply_tool(call.id, move res)
                     if !cli_flush_session_outbound(client_fd, mut session) { break }
@@ -610,7 +617,7 @@ priv fn cli_handle_ipc_connection(
     active_stdio: std.sync.Shared<std.sync.Atomic<u64>>,
     daemon_cleaned_up: std.sync.Shared<std.sync.Atomic<bool>>,
     auto_daemon: bool,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
     let raw = std.buf.filled<u8>(16384u64, 0u8)
     let buf = std.buf.slice_u8_mut(mut raw, 0u64, 16384u64)
     let n = DaemonIpcSys.read_line(client_fd, mut buf, 2000i32)
@@ -668,6 +675,9 @@ priv fn cli_handle_ipc_connection(
         }
         "focus_window" => {
             eng.record_debug("ipc", "ipc.focus_window", "ui", "ok", DebugSample {}, "focus requested")
+            if std.os.target() is .MacOs {
+                let _ = WebViewSys.open()
+            }
             let _ = cli_write_line(client_fd, "{\"ok\":true}")
             DaemonIpcSys.close_fd(client_fd)
         }
@@ -728,7 +738,7 @@ priv fn cli_handle_ipc_connection_worker(
     active_stdio: std.sync.Shared<std.sync.Atomic<u64>>,
     daemon_cleaned_up: std.sync.Shared<std.sync.Atomic<bool>>,
     auto_daemon: bool,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
     provide {
         tls.awslc.Live,
         SafeHttpClientFetch,
@@ -748,7 +758,7 @@ priv fn cli_run_daemon_ipc_server(
     active_stdio: std.sync.Shared<std.sync.Atomic<u64>>,
     daemon_cleaned_up: std.sync.Shared<std.sync.Atomic<bool>>,
     auto_daemon: bool,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
     let client_threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     while !eng.should_stop() {
         if DaemonIpcSys.stop_signal_received() != 0i32 {
@@ -1909,7 +1919,7 @@ priv fn cmd_install_cli(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sy
     }
 }
 
-priv fn cmd_serve(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.tasks.Tasks, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+priv fn cmd_serve(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.tasks.Tasks, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
     let cfg_path = cli_canonical_path(parsed.config ?? resolve_default_config_path())
     let load_sp = DebugSpan.begin(parsed.debug || cli_env_truthy("HEMOGOBLIN_DEBUG"))
     let .Some(cfg) = load_or_default_config(cfg_path) else { return 1u8 }
@@ -2034,7 +2044,19 @@ priv fn cmd_serve(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
 
     std.sys.Stdio.eprintln("hemogoblin v$VERSION starting on $ep_url (RSS: ${format_rss_kb(read_process_rss_kb(.None))})")
     let rc: u8 = try {
-        serve_gateway_http(eng, .None, false, parsed.require_auth, explicit_tok)?
+        if parsed.web {
+            let web_tok = generate_ephemeral_control_token()
+            let web_rt = ControlRuntime.from_env(cli_self_executable(), false)
+            let web_cfg = WebControlConfig {
+                enabled: true
+                token: web_tok
+                dist_dir: "web/dist"
+                runtime: web_rt
+            }
+            serve_gateway_http_web(eng, web_cfg, .None, false, parsed.require_auth, explicit_tok)?
+        } else {
+            serve_gateway_http(eng, .None, false, parsed.require_auth, explicit_tok)?
+        }
         0u8
     } catch {
         std.sys.IoError { kind, path: ep_p } => {
@@ -2161,15 +2183,10 @@ priv fn cli_try_connect_stdio_bridge(
 priv fn cmd_stdio_standalone(parsed: CliParsedArgs, cfg_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.tasks.Tasks, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     DaemonIpcSys.install_signal_handlers()
     let load_sp = DebugSpan.begin(parsed.debug || cli_env_truthy("HEMOGOBLIN_DEBUG"))
-    let .Some(raw_cfg) = load_or_default_config(cfg_path) else { return 1u8 }
-    let cfg = if parsed.profile is .Some(p) {
-        if raw_cfg.effective_profile(.Some(p.clone())).is_none() {
-            std.sys.Stdio.eprintln("hemogoblin stdio: unknown profile '$p'")
-            return 2u8
-        }
-        raw_cfg.apply_profile(.Some(p.clone()))
-    } else {
-        raw_cfg
+    let .Some(cfg) = load_or_default_config(cfg_path) else { return 1u8 }
+    if parsed.profile is .Some(p) && cfg.effective_profile(.Some(p.clone())).is_none() {
+        std.sys.Stdio.eprintln("hemogoblin stdio: unknown profile '$p'")
+        return 2u8
     }
     let path_opt = Option.Some(cfg_path.clone())
     let load_smp = load_sp.finish()
@@ -2198,7 +2215,7 @@ priv fn cmd_stdio_standalone(parsed: CliParsedArgs, cfg_path: str) -> u8 needs {
     if dbg_on {
         eng.flush_debug_sink()
     }
-    let rc = if watch { serve_watched_stdio(eng, cfg_path) } else { serve_gateway_stdio(eng) }
+    let rc = if watch { serve_watched_stdio(eng, cfg_path, parsed.profile) } else { serve_gateway_stdio(eng, .None, parsed.profile) }
     eng.request_stop()
     eng.shutdown_stdio_all()
     if dbg_on {
@@ -2265,7 +2282,7 @@ priv fn cmd_stdio(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
     cmd_stdio_standalone(parsed, cfg_path)
 }
 
-priv fn cmd_ui(parsed: CliParsedArgs) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+priv fn cmd_ui(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
     let cfg_path = cli_canonical_path(parsed.config ?? resolve_default_config_path())
 
     // Acquire single-instance lock BEFORE starting servers or binding HTTP port!
@@ -2294,6 +2311,7 @@ priv fn cmd_ui(parsed: CliParsedArgs) -> u8 needs { ui.WindowHost, std.sys.Env, 
         cfg.gateway.auth_token_required = true
     }
     let dbg_on = cfg.gateway.debug
+    let explicit_tok = cli_explicit_bearer_token(cfg_path)
     let init_sp = DebugSpan.begin(dbg_on)
     let eng_res = try GatewayEngine.new(move cfg, path_opt.clone())
     let .Ok(eng) = move eng_res else {
@@ -2350,7 +2368,68 @@ priv fn cmd_ui(parsed: CliParsedArgs) -> u8 needs { ui.WindowHost, std.sys.Env, 
         .None
     }
 
-    let rc = run_desktop_ui(eng, path_opt)
+    let use_web_mode = parsed.web || !(std.os.target() is .MacOs)
+    let rc: u8 = if use_web_mode {
+        eng.enable_desktop_worker()
+        eng.load_tool_hashes()
+        let w_eng = eng.share()
+        let w_path = path_opt.clone()
+        let w_env = snapshot_env()
+        let w_spawn = std.sys.Thread.spawn((move w_eng, w_path, w_env)) { move tup =>
+            let (worker, p_opt, env_m) = move tup
+            ctrl_watch_worker_entry(worker, p_opt, env_m)
+            worker.release()
+        }
+        let w_thread: Option<std.sys.Thread<()>> = match move w_spawn {
+            .Ok(t) => .Some(move t)
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg: (e, _, _), .. } = move err
+                e.release()
+                .None
+            }
+        }
+        let web_tok = generate_ephemeral_control_token()
+        let web_rt = ControlRuntime.from_env(cli_self_executable(), false)
+        let web_cfg = WebControlConfig {
+            enabled: true
+            token: web_tok
+            dist_dir: "web/dist"
+            runtime: web_rt
+        }
+        let web_rc: u8 = try {
+            serve_gateway_http_web(eng, web_cfg, .None, true, parsed.require_auth, explicit_tok)?
+            0u8
+        } catch {
+            std.sys.IoError { kind, path: ep_p } => {
+                std.sys.Stdio.eprintln("hemogoblin ui --web: IO error ($kind): $ep_p")
+                1u8
+            }
+            http.RouteConflict.Duplicate { .. }
+                | http.RouteConflict.AmbiguousParam { .. }
+                | http.RouteConflict.AmbiguousAffix { .. }
+                | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. }
+                | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                std.sys.Stdio.eprintln("hemogoblin ui --web: HTTP route conflict")
+                1u8
+            }
+            mcp.Error { message, .. } => {
+                std.sys.Stdio.eprintln("hemogoblin ui --web: MCP error: $message")
+                1u8
+            }
+            mcp.http.Error { message, .. } => {
+                std.sys.Stdio.eprintln("hemogoblin ui --web: MCP HTTP error: $message")
+                1u8
+            }
+        }
+        eng.request_stop()
+        if move w_thread is .Some(wt) { std.sys.Thread.join(move wt) }
+        web_rc
+    } else {
+        let rt = ControlRuntime.from_env(cli_self_executable(), true)
+        run_desktop_webview_ui(eng, path_opt, rt, parsed.require_auth, explicit_tok)
+    }
+
     eng.request_stop()
     eng.shutdown_stdio_all()
     if eng.is_debug_enabled() {
@@ -2379,9 +2458,9 @@ pub fn main() -> u8 {
         tls.awslc.Live,
         http.DnsLookup,
         SafeHttpClientFetch,
-        ui.WindowHost,
         ProcessMetricsSys,
         DaemonIpcSys,
+        WebViewSys,
     } {
         let args = std.os.args()
         let parsed = match parse_cli_args(args.view_of()) {

@@ -71,48 +71,33 @@ pub fn bench_strip_jsonc(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
-pub fn bench_ui_draw_overview(mut b: std.perf.Bencher) -> u64 {
+pub fn bench_dynamic_search_tools(mut b: std.perf.Bencher) -> u64 {
     let cfg = GatewayConfig {}
     cfg.servers.push(ServerConfig {
-        id: "fs"
-        name: "Filesystem"
-        transport: .Stdio { command: "npx" }
+        id: "linear"
+        name: "Linear"
+        transport: .Http { url: "https://mcp.linear.app/mcp" }
     })
-    let statuses: Map<str, ServerStatus> = Map.new()
-    statuses.insert("fs", .Connected)
-    let metrics: Map<str, ServerMetrics> = Map.new()
-    let m1 = ServerMetrics.new()
-    m1.pid = .Some(1234i32)
-    m1.rss_kb = .Some(48_200u64)
-    metrics.insert("fs", move m1)
-    let snap = GatewaySnapshot {
-        config: cfg
-        config_path: .Some("hemogoblin.toml")
-        statuses
-        metrics
-        routes: RouteTable {}
-        traffic: []
-        stderr_tails: Map.new()
-        protocol_versions: Map.new()
-        gateway_rss_kb: .Some(6_400u64)
-        peak_rss_kb: .Some(6_800u64)
-        total_server_rss_kb: 48_200u64
-        debug_enabled: false
-        revision: 1u64
-        last_reload_error: .None
-        listening: true
-        bound_port: 7420u16
-        started_at_ms: 0u64
+    let inv = ServerInventory.new()
+    let schema_json = r#"{"type":"object","properties":{"query":{"type":"string"}}}"#
+    for i in 0..64u64 {
+        let sc = match try mcp.Schema.parse(schema_json) {
+            .Ok(s) => s
+            .Err(_) => mcp.Schema.empty_object()
+        }
+        let name = if i % 2u64 == 0u64 { "list_issues_$i" } else { "update_project_$i" }
+        inv.tools.push(mcp.Tool.new(name, "Linear tool number $i", move sc))
     }
-    let s = UiState.new(move snap, [])
-    let w = ui.Scene.open<UiMsg>(512, 1120.0, 720.0)
-    let sh = ui.FakeShell {}
+    let invs: Map<str, ServerInventory> = Map.new()
+    invs.insert("linear", inv)
+    let routes = match try build_route_table(cfg, invs) {
+        .Ok(built) => built.routes
+        .Err(_) => RouteTable {}
+    }
     let acc: u64 = 0u64
     while b.step() {
-        // An unchanged scene otherwise measures the idle frame after the first iteration.
-        w.invalidate()
-        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
-        acc = acc.wrapping_add(w.slab.v.decl.len())
+        let res = execute_dynamic_search_tools(routes, r#"{"query":"issues","limit":10}"#)
+        acc = acc.wrapping_add(res.content.len())
     }
     acc
 }

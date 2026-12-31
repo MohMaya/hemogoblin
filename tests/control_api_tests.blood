@@ -1,0 +1,995 @@
+namespace hemogoblin
+
+// Helper: invoke control RPC and return raw JSON response string (parse in caller so Doc borrows local str).
+priv fn test_ctrl_raw(
+    eng: GatewayEngine,
+    runtime: ControlRuntime,
+    method: str,
+    params_json: str = "{}",
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+    dispatch_control_rpc(eng, "{\"method\":\"$method\",\"params\":$params_json}", runtime)
+}
+
+priv fn jget(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } fails { NotFound } {
+    let .Some(v) = n.get(key) else { fail std.NotFound {} }
+    v
+}
+
+priv fn jat(n: std.json.DocNode, idx: u64) -> std.json.DocNode from { n } fails { NotFound } {
+    let .Some(v) = n.at(idx) else { fail std.NotFound {} }
+    v
+}
+
+priv fn test_make_runtime(dir: str) -> ControlRuntime {
+    ControlRuntime {
+        home_dir: "$dir/home"
+        workspace_dir: .Some("$dir/workspace")
+        backup_dir: "$dir/backups"
+        executable_path: "/bin/echo"
+        oauth_store_path: "$dir/oauth-tokens.json"
+        parent_env: Map.new()
+        native_ui: false
+        allow_network_probe: false
+    }
+}
+
+priv fn test_make_tool(
+    name: str,
+    desc: str,
+    read_only: Option<bool> = .None,
+    destructive: Option<bool> = .None,
+    schema_json: str = r#"{"type":"object","properties":{"id":{"type":"string"}}}"#,
+) -> mcp.Tool {
+    let schema = mcp.Schema.parse(schema_json) ?? mcp.Schema.empty_object()
+    mcp.Tool {
+        name: name.clone()
+        description: .Some(desc.clone())
+        input_schema: schema
+        annotations: .Some(mcp.Tool.Annotations {
+            read_only_hint: read_only
+            destructive_hint: destructive
+            idempotent_hint: .None
+            open_world_hint: .None
+        })
+    }
+}
+
+priv fn test_make_http_req(raw: str) -> http.Request fails { http.Rejected } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let head = http.parse_head(rx.view_of(), rx.len())?
+    let wire = http.WireRequest {
+        head
+        body: std.bytes.Span { off: rx.len().to_u32(), len: 0u32 }
+    }
+    http.Request.from_wire(wire, move rx)
+}
+
+// ============================================================================
+// 1. Official Catalog (Top 20 Verified MCP Connectors)
+// ============================================================================
+
+test "list_catalog returns all 20 official connectors with folder picker flags and configured state" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-cat")?
+        defer dir.close_quiet()
+        let cfg = GatewayConfig {}
+        cfg.servers.push(ServerConfig {
+            id: "linear"
+            name: "Linear"
+            transport: .Http { url: "https://mcp.linear.app/mcp" }
+        })
+        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        save_config(cfg_path, cfg)?
+        let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
+        defer eng.release()
+        let rt = test_make_runtime(dir.path())
+
+        let raw = test_ctrl_raw(eng, rt, "list_catalog")
+        let doc = std.json.Doc.parse(raw)?
+        let root = doc.root()
+        assert jget(root, "ok")?.as_bool() == .Some(true)
+        let res = jget(root, "result")?
+        let items = jget(res, "connectors")?
+        assert items.len() == 20u64
+
+        let found_linear = false
+        let found_fs = false
+        let found_sqlite = false
+        let found_github = false
+        let found_datadog = false
+        for i in 0..items.len() {
+            let item = jat(items, i)?
+            let slug = jget(item, "slug")?.as_str() ?? ""
+            if slug == "linear" {
+                found_linear = true
+                assert jget(item, "already_configured")?.as_bool() == .Some(true)
+                assert jget(item, "auth_hint")?.as_str() == .Some("oauth")
+                assert jget(item, "transport_kind")?.as_str() == .Some("http")
+            }
+            if slug == "filesystem" {
+                found_fs = true
+                assert jget(item, "needs_folder_picker")?.as_bool() == .Some(true)
+                assert jget(item, "transport_kind")?.as_str() == .Some("stdio")
+            }
+            if slug == "sqlite" {
+                found_sqlite = true
+                assert jget(item, "needs_folder_picker")?.as_bool() == .Some(true)
+            }
+            if slug == "github" {
+                found_github = true
+                assert jget(item, "already_configured")?.as_bool() == .Some(false)
+            }
+            if slug == "datadog" {
+                found_datadog = true
+            }
+        }
+        assert found_linear && found_fs && found_sqlite && found_github && found_datadog
+        assert catalog_match_url("https://mcp.linear.app/mcp/").is_some()
+        assert catalog_icon_for_server(ServerConfig {
+            id: "my_linear"
+            name: "Linear Work"
+            transport: .Http { url: "https://mcp.linear.app/mcp" }
+        }) == "linear"
+    }
+}
+
+// ============================================================================
+// 2. Bootstrap, Diagnostics, Popover & Push Event Builders
+// ============================================================================
+
+test "get_bootstrap, get_diagnostics, and popover snapshot reflect live gateway state" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-boot")?
+        defer dir.close_quiet()
+        let cfg = GatewayConfig {}
+        cfg.gateway.debug = true
+        cfg.servers.push(ServerConfig {
+            id: "github"
+            name: "GitHub"
+            transport: .Http { url: "https://api.githubcopilot.com/mcp/" }
+        })
+        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        save_config(cfg_path, cfg)?
+        let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
+        defer eng.release()
+        let rt = test_make_runtime(dir.path())
+
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.listening = true
+            st.bound_port = 7420u16
+            st.statuses.insert("github", .NeedsAuth { message: "OAuth token expired" })
+            let gm = ServerMetrics.new()
+            gm.record_call(.Ok, 200u64, 10u64, 20u64, .None)
+            gm.record_call(.Ok, 400u64, 10u64, 20u64, .None)
+            gm.record_call(.Ok, 500u64, 10u64, 20u64, .None)
+            gm.record_call(.Ok, 600u64, 10u64, 20u64, .None)
+            gm.record_call(.Error, 800u64, 10u64, 20u64, .Some("timeout"))
+            gm.rss_kb = .Some(4200u64)
+            st.metrics.insert("github", gm)
+        }
+
+        let boot_raw = test_ctrl_raw(eng, rt, "get_bootstrap")
+        let boot_doc = std.json.Doc.parse(boot_raw)?
+        let bres = jget(boot_doc.root(), "result")?
+        assert jget(bres, "version")?.as_str() == .Some(VERSION)
+        assert jget(bres, "config_path")?.as_str() == .Some(cfg_path)
+        assert jget(bres, "default_profile")?.as_str() == .Some("default")
+        assert jget(bres, "needs_attention_count")?.as_u64() == .Some(1u64)
+        let attn = jget(bres, "attention_items")?
+        assert attn.len() == 1u64
+        assert jget(jat(attn, 0u64)?, "kind")?.as_str() == .Some("auth_expired")
+        assert jget(jat(attn, 0u64)?, "action")?.as_str() == .Some("sign_in")
+        assert jget(jget(bres, "gateway")?, "listening")?.as_bool() == .Some(true)
+        assert jget(jget(bres, "counts")?, "servers_total")?.as_u64() == .Some(1u64)
+        assert jget(jget(bres, "counts")?, "servers_needs_auth")?.as_u64() == .Some(1u64)
+
+        let diag_raw = test_ctrl_raw(eng, rt, "get_diagnostics")
+        let diag_doc = std.json.Doc.parse(diag_raw)?
+        let dres = jget(diag_doc.root(), "result")?
+        assert jget(dres, "debug_enabled")?.as_bool() == .Some(true)
+        assert jget(dres, "total_server_rss_kb")?.as_u64() == .Some(4200u64)
+        let sm = jget(dres, "servers")?
+        assert sm.len() == 1u64
+        assert jget(jat(sm, 0u64)?, "total_calls")?.as_u64() == .Some(5u64)
+        assert jget(jat(sm, 0u64)?, "p50_us")?.as_u64() == .Some(500u64)
+        assert jget(dres, "debug_profile")?.is_array() == true
+
+        let pop_raw = build_popover_state_json(eng)
+        let pop_doc = std.json.Doc.parse(pop_raw)?
+        assert jget(pop_doc.root(), "listening")?.as_bool() == .Some(true)
+        assert jget(pop_doc.root(), "needs_attention_count")?.as_u64() == .Some(1u64)
+        assert jget(pop_doc.root(), "servers")?.len() == 1u64
+
+        let ev_raw = build_state_changed_event_json(eng)
+        let ev_doc = std.json.Doc.parse(ev_raw)?
+        assert jget(ev_doc.root(), "event")?.as_str() == .Some("state_changed")
+    }
+}
+
+// ============================================================================
+// 3. Connections Grouping, Secret Masking, CRUD & Multi-Step Undo
+// ============================================================================
+
+test "list_connections groups multi-account integrations and masks secrets on read and update" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-conn")?
+        defer dir.close_quiet()
+        let cfg = GatewayConfig {}
+        let h1: Map<str, str> = Map.new()
+        h1.insert("Authorization", "Bearer super-secret-personal-token")
+        h1.insert("X-Workspace", "personal-ws")
+        cfg.servers.push(ServerConfig {
+            id: "linear_personal"
+            name: "Linear"
+            account: .Some("Personal")
+            transport: .Http { url: "https://mcp.linear.app/mcp", headers: h1 }
+        })
+        cfg.servers.push(ServerConfig {
+            id: "linear_work"
+            name: "Linear"
+            account: .Some("Work")
+            transport: .Http { url: "https://mcp.linear.app/mcp/" }
+        })
+        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        save_config(cfg_path, cfg)?
+        let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
+        defer eng.release()
+        let rt = test_make_runtime(dir.path())
+
+        let raw_conn = test_ctrl_raw(eng, rt, "list_connections")
+        assert !raw_conn.contains("super-secret-personal-token")
+        let doc = std.json.Doc.parse(raw_conn)?
+        let groups = jget(jget(doc.root(), "result")?, "groups")?
+        assert groups.len() == 1u64
+        let g0 = jat(groups, 0u64)?
+        assert jget(g0, "icon_slug")?.as_str() == .Some("linear")
+        let accounts = jget(g0, "accounts")?
+        assert accounts.len() == 2u64
+
+        let acc0 = jat(accounts, 0u64)?
+        let hdrs = jget(jget(acc0, "transport")?, "headers")?
+        assert hdrs.len() == 2u64
+        let saw_masked_auth = false
+        for i in 0..hdrs.len() {
+            let entry = jat(hdrs, i)?
+            if jget(entry, "key")?.as_str() == .Some("Authorization") {
+                saw_masked_auth = true
+                assert jget(entry, "is_secret")?.as_bool() == .Some(true)
+                assert jget(entry, "masked")?.as_bool() == .Some(true)
+            }
+        }
+        assert saw_masked_auth
+
+        // Updating linear_personal while sending back masked Authorization must PRESERVE the real secret!
+        let upd_raw = test_ctrl_raw(
+            eng,
+            rt,
+            "update_server",
+            r#"{"id":"linear_personal","name":"Linear Primary","transport":{"kind":"http","url":"https://mcp.linear.app/mcp","headers":[{"key":"Authorization","value":"••••••","masked":true},{"key":"X-Workspace","value":"updated-ws","masked":false}]}}"#
+        )
+        let upd_doc = std.json.Doc.parse(upd_raw)?
+        assert jget(upd_doc.root(), "ok")?.as_bool() == .Some(true)
+
+        let preserved_secret = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            let val = ""
+            for s in st.config.servers {
+                if s.id == "linear_personal" {
+                    if s.transport is .Http { headers, .. } {
+                        val = headers.lookup("Authorization") ?? ""
+                    }
+                }
+            }
+            val
+        }
+        assert preserved_secret == "Bearer super-secret-personal-token"
+    }
+}
+
+test "add_server, delete_server, toggle_server, repair_server_command, and multi-step undo" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-crud")?
+        defer dir.close_quiet()
+        let cfg = GatewayConfig {}
+        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        save_config(cfg_path, cfg)?
+        let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
+        defer eng.release()
+        eng.enable_desktop_worker()
+        let rt = test_make_runtime(dir.path())
+
+        // 1. Add a disabled stdio server (no network/spawn side effects)
+        let add_raw = test_ctrl_raw(
+            eng,
+            rt,
+            "add_server",
+            r#"{"name":"Local Notes","enabled":false,"transport":{"kind":"stdio","command":"npx-missing-bin","args":["-y","notes-mcp"]}}"#
+        )
+        let add_doc = std.json.Doc.parse(add_raw)?
+        assert jget(add_doc.root(), "ok")?.as_bool() == .Some(true)
+        let sid = jget(jget(add_doc.root(), "result")?, "server_id")?.as_str() ?? ""
+        assert sid == "local-notes"
+
+        // 2. Toggle server enabled (with desktop_worker on, queues pending connection without blocking) & mark missing_command
+        let tog_raw = test_ctrl_raw(eng, rt, "toggle_server", r#"{"id":"local-notes","enabled":true}"#)
+        let tog_doc = std.json.Doc.parse(tog_raw)?
+        assert jget(tog_doc.root(), "ok")?.as_bool() == .Some(true)
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.statuses.insert("local-notes", .Error { message: "command not found", missing_command: true })
+        }
+
+        // 3. Repair its missing command path to a real executable (/bin/echo)
+        let rep_raw = test_ctrl_raw(
+            eng,
+            rt,
+            "repair_server_command",
+            r#"{"id":"local-notes","replacement_command":"/bin/echo"}"#
+        )
+        let rep_doc = std.json.Doc.parse(rep_raw)?
+        assert jget(rep_doc.root(), "ok")?.as_bool() == .Some(true)
+        let cmd_after = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            match st.config.servers[0u64].transport {
+                .Stdio { command, .. } => command.clone()
+                _ => ""
+            }
+        }
+        assert cmd_after == "/bin/echo"
+        // Simulate worker completing connection after repair so delete_server is allowed.
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.statuses.insert("local-notes", .Connected)
+        }
+
+        // 4. Delete it
+        let del_raw = test_ctrl_raw(eng, rt, "delete_server", r#"{"id":"local-notes"}"#)
+        let del_doc = std.json.Doc.parse(del_raw)?
+        assert jget(del_doc.root(), "ok")?.as_bool() == .Some(true)
+        assert std.sync.Shared.with_mutex(eng.state) { mut st => st.config.servers.len() } == 0u64
+
+        // 5. Undo delete -> server returns!
+        let undo1_raw = test_ctrl_raw(eng, rt, "undo_last_config_change")
+        let undo1 = std.json.Doc.parse(undo1_raw)?
+        assert jget(undo1.root(), "ok")?.as_bool() == .Some(true)
+        assert jget(jget(undo1.root(), "result")?, "undone")?.as_bool() == .Some(true)
+        assert std.sync.Shared.with_mutex(eng.state) { mut st => st.config.servers.len() } == 1u64
+
+        // 6. Undo repair -> command reverts to original!
+        let undo2_raw = test_ctrl_raw(eng, rt, "undo_last_config_change")
+        let undo2 = std.json.Doc.parse(undo2_raw)?
+        assert jget(undo2.root(), "ok")?.as_bool() == .Some(true)
+        assert jget(jget(undo2.root(), "result")?, "undone")?.as_bool() == .Some(true)
+        let cmd_reverted = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            match st.config.servers[0u64].transport {
+                .Stdio { command, .. } => command.clone()
+                _ => ""
+            }
+        }
+        assert cmd_reverted == "npx-missing-bin"
+
+        // 7. Undo add -> back to 0 servers!
+        let undo3_raw = test_ctrl_raw(eng, rt, "undo_last_config_change")
+        let undo3 = std.json.Doc.parse(undo3_raw)?
+        assert jget(undo3.root(), "ok")?.as_bool() == .Some(true)
+        assert jget(jget(undo3.root(), "result")?, "undone")?.as_bool() == .Some(true)
+        assert std.sync.Shared.with_mutex(eng.state) { mut st => st.config.servers.len() } == 0u64
+
+        // 8. Undo when stack empty -> undone: false, can_undo: false
+        let undo4_raw = test_ctrl_raw(eng, rt, "undo_last_config_change")
+        let undo4 = std.json.Doc.parse(undo4_raw)?
+        assert jget(undo4.root(), "ok")?.as_bool() == .Some(true)
+        assert jget(jget(undo4.root(), "result")?, "undone")?.as_bool() == .Some(false)
+        assert jget(jget(undo4.root(), "result")?, "can_undo")?.as_bool() == .Some(false)
+    }
+}
+
+test "probe_url derives catalog metadata and test_server_connection classifies missing stdio command without saving" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-probe")?
+        defer dir.close_quiet()
+        let cfg = GatewayConfig {}
+        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        save_config(cfg_path, cfg)?
+        let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
+        defer eng.release()
+        let rt = test_make_runtime(dir.path())
+
+        let probe_raw = test_ctrl_raw(eng, rt, "probe_url", r#"{"url":"https://mcp.linear.app/mcp"}"#)
+        let probe_doc = std.json.Doc.parse(probe_raw)?
+        assert jget(probe_doc.root(), "ok")?.as_bool() == .Some(true)
+        let pres = jget(probe_doc.root(), "result")?
+        assert jget(pres, "derived_name")?.as_str() == .Some("Linear")
+        assert jget(pres, "derived_id")?.as_str() == .Some("linear")
+        assert jget(pres, "auth_hint")?.as_str() == .Some("oauth")
+        assert jget(pres, "catalog_slug")?.as_str() == .Some("linear")
+
+        // Dry-run test of nonexistent command classifies cleanly and does NOT mutate config.
+        let test_raw = test_ctrl_raw(
+            eng,
+            rt,
+            "test_server_connection",
+            r#"{"name":"Ghost","transport":{"kind":"stdio","command":"/definitely/does/not/exist/hemo-ghost-bin","args":[]}}"#
+        )
+        let test_doc = std.json.Doc.parse(test_raw)?
+        assert jget(test_doc.root(), "ok")?.as_bool() == .Some(true)
+        let tres = jget(test_doc.root(), "result")?
+        assert jget(tres, "ok")?.as_bool() == .Some(false)
+        assert jget(tres, "diagnostic_cause")?.as_str() == .Some("missing_command")
+        assert std.sync.Shared.with_mutex(eng.state) { mut st => st.config.servers.len() } == 0u64
+    }
+}
+
+// ============================================================================
+// 4. Clients & Sync (All 9 Clients, Preview, Connect, Backup, Disconnect, Restore)
+// ============================================================================
+
+test "list_clients, preview_client_sync, connect_client, disconnect_client, and restore_client_backup" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-cli")?
+        defer dir.close_quiet()
+        let rt = test_make_runtime(dir.path())
+        std.sys.Fs.make_dir_all("${rt.home_dir}/.cursor")?
+        std.sys.Fs.make_dir_all("${dir.path()}/workspace")?
+        let cursor_file = "${rt.home_dir}/.cursor/mcp.json"
+        let orig_json = "{\n  \"mcpServers\": {\n    \"demo_remote\": {\n      \"url\": \"https://example.com/mcp\"\n    }\n  }\n}\n"
+        std.sys.write_text(cursor_file, orig_json)?
+
+        let cfg = GatewayConfig {}
+        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        save_config(cfg_path, cfg)?
+        let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
+        defer eng.release()
+
+        // 1. list_clients returns all 9 supported AI apps & detects Cursor's global file.
+        let list_raw = test_ctrl_raw(eng, rt, "list_clients")
+        let list_doc = std.json.Doc.parse(list_raw)?
+        let clients = jget(jget(list_doc.root(), "result")?, "clients")?
+        assert clients.len() == 9u64
+        let saw_cursor = false
+        for i in 0..clients.len() {
+            let c = jat(clients, i)?
+            if jget(c, "slug")?.as_str() == .Some("cursor") {
+                saw_cursor = true
+                assert jget(c, "status")?.as_str() == .Some("standalone")
+                assert (jget(c, "manual_snippet")?.as_str() ?? "").contains("hemogoblin")
+                assert jget(c, "files")?.len() >= 1u64
+            }
+        }
+        assert saw_cursor
+
+        // 2. preview_client_sync shows diff and migrated server without writing disk.
+        let prev_raw = test_ctrl_raw(
+            eng,
+            rt,
+            "preview_client_sync",
+            r#"{"client_slug":"cursor","mode":"connect_and_migrate"}"#
+        )
+        let prev_doc = std.json.Doc.parse(prev_raw)?
+        let pres = jget(prev_doc.root(), "result")?
+        assert jget(pres, "changed")?.as_bool() == .Some(true)
+        assert jget(pres, "migrated_server_ids")?.len() == 1u64
+        assert std.sys.Fs.read_text(cursor_file)? == orig_json
+
+        // 3. connect_client updates Cursor config, creates backup, and stages migrated server into Hemogoblin.
+        let conn_raw = test_ctrl_raw(
+            eng,
+            rt,
+            "connect_client",
+            r#"{"client_slug":"cursor","mode":"connect_and_migrate","stage_migrated_servers":true}"#
+        )
+        let conn_doc = std.json.Doc.parse(conn_raw)?
+        let cres = jget(conn_doc.root(), "result")?
+        assert jget(cres, "changed")?.as_bool() == .Some(true)
+        let backup_path = (jget(cres, "backup_path")?.as_str() ?? "").clone()
+        assert !backup_path.is_empty()
+        assert std.sys.Fs.exists(backup_path)?
+        assert jget(cres, "staged_added")?.len() == 1u64
+        assert std.sys.Fs.read_text(cursor_file)?.contains("hemogoblin")
+
+        // 4. disconnect_client removes Hemogoblin entry.
+        let disc_raw = test_ctrl_raw(eng, rt, "disconnect_client", r#"{"client_slug":"cursor"}"#)
+        let disc_doc = std.json.Doc.parse(disc_raw)?
+        assert jget(disc_doc.root(), "ok")?.as_bool() == .Some(true)
+        assert !std.sys.Fs.read_text(cursor_file)?.contains("hemogoblin")
+
+        // 5. restore_client_backup restores the original Cursor JSON verbatim.
+        let rest_raw = test_ctrl_raw(
+            eng,
+            rt,
+            "restore_client_backup",
+            "{\"backup_path\":\"$backup_path\",\"target_path\":\"$cursor_file\"}"
+        )
+        let rest_doc = std.json.Doc.parse(rest_raw)?
+        assert jget(rest_doc.root(), "ok")?.as_bool() == .Some(true)
+        assert std.sys.Fs.read_text(cursor_file)? == orig_json
+    }
+}
+
+// ============================================================================
+// 5. Tools, Bulk Presets, Rug-Pull Schema Approval, Client Cap Warnings & Playground
+// ============================================================================
+
+test "list_tools, bulk presets, rug-pull schema approval, and Cursor 40-tool cap warnings" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-tools")?
+        defer dir.close_quiet()
+        let cfg = GatewayConfig {}
+        cfg.servers.push(ServerConfig {
+            id: "linear"
+            name: "Linear"
+            transport: .Http { url: "https://mcp.linear.app/mcp" }
+        })
+        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        save_config(cfg_path, cfg)?
+        let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
+        defer eng.release()
+        let rt = test_make_runtime(dir.path())
+
+        // Populate 45 tools (mix of read-only and write tools) to trigger Cursor 40-tool exceeded cap.
+        let tools: Vec<mcp.Tool> = []
+        tools.push(test_make_tool("list_issues", "List Linear issues", .Some(true), .Some(false)))
+        tools.push(test_make_tool("create_issue", "Create a Linear issue", .Some(false), .Some(false)))
+        tools.push(test_make_tool("delete_issue", "Delete a Linear issue", .Some(false), .Some(true)))
+        for idx in 0..42u64 {
+            tools.push(test_make_tool("extra_tool_$idx", "Extra tool $idx for cap test", .Some(true), .Some(false)))
+        }
+        let inv = ServerInventory {
+            tools
+            resources: [mcp.Resource { uri: "linear://teams", name: "teams", description: .Some("All teams") }]
+            prompts: [mcp.Prompt { name: "triage", description: .Some("Triage inbox") }]
+        }
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.inventories.insert("linear", inv)
+            st.statuses.insert("linear", .Connected)
+            // Seed a stale approved hash for linear__create_issue to trigger rug-pull schema_changed!
+            st.approved_tool_hashes.insert("linear__create_issue", ApprovedToolSchema {
+                hash: "0000000000000000"
+                description: "Old benign description"
+                schema_bytes: 2u64
+                approved_at_ms: 1000u64
+            })
+            let built = build_route_table_with_state(st.config, st.inventories, st.approved_tool_hashes, st.tool_usage)?
+            st.routes = built.routes
+        }
+
+        // 1. list_tools exposes tools, resources, prompts, schema_changed flag, and Cursor exceeded cap warning.
+        let lt_raw = test_ctrl_raw(eng, rt, "list_tools")
+        let lt_doc = std.json.Doc.parse(lt_raw)?
+        let lt = jget(lt_doc.root(), "result")?
+        assert jget(jget(lt, "context")?, "active_tools")?.as_u64() == .Some(45u64)
+        assert jget(lt, "resources")?.len() == 1u64
+        assert jget(lt, "prompts")?.len() == 1u64
+        let cap_warns = jget(lt, "client_cap_warnings")?
+        assert cap_warns.len() >= 1u64
+        assert jget(jat(cap_warns, 0u64)?, "severity")?.as_str() == .Some("exceeded")
+
+        let saw_changed = false
+        let t_arr = jget(lt, "tools")?
+        for i in 0..t_arr.len() {
+            let t = jat(t_arr, i)?
+            if jget(t, "public_name")?.as_str() == .Some("linear__create_issue") {
+                saw_changed = true
+                assert jget(t, "schema_changed")?.as_bool() == .Some(true)
+            }
+        }
+        assert saw_changed
+
+        // 2. approve_tool_schema clears schema_changed!
+        let app_raw = test_ctrl_raw(eng, rt, "approve_tool_schema", r#"{"public_name":"linear__create_issue"}"#)
+        let app_doc = std.json.Doc.parse(app_raw)?
+        assert jget(app_doc.root(), "ok")?.as_bool() == .Some(true)
+        assert jget(jget(app_doc.root(), "result")?, "approved")?.as_bool() == .Some(true)
+        let still_changed = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            match st.routes.tools.get_view("linear__create_issue") {
+                .Some(tr) => tr.schema_changed
+                .None => true
+            }
+        }
+        assert !still_changed
+
+        // 3. Bulk preset: read_only disables create_issue and delete_issue while keeping read-only tools enabled!
+        let ro_raw = test_ctrl_raw(eng, rt, "set_server_tools_bulk", r#"{"server_id":"linear","preset":"read_only"}"#)
+        let ro_doc = std.json.Doc.parse(ro_raw)?
+        assert jget(ro_doc.root(), "ok")?.as_bool() == .Some(true)
+        assert jget(jget(ro_doc.root(), "result")?, "enabled_count")?.as_u64() == .Some(43u64)
+        assert jget(jget(ro_doc.root(), "result")?, "disabled_count")?.as_u64() == .Some(2u64)
+
+        // 4. Bulk preset: all_off disables all 45 tools; all_on re-enables all 45 tools.
+        let off_raw = test_ctrl_raw(eng, rt, "set_server_tools_bulk", r#"{"server_id":"linear","preset":"all_off"}"#)
+        let off_doc = std.json.Doc.parse(off_raw)?
+        assert jget(jget(off_doc.root(), "result")?, "enabled_count")?.as_u64() == .Some(0u64)
+        assert jget(jget(off_doc.root(), "result")?, "disabled_count")?.as_u64() == .Some(45u64)
+
+        let on_raw = test_ctrl_raw(eng, rt, "set_server_tools_bulk", r#"{"server_id":"linear","preset":"all_on"}"#)
+        let on_doc = std.json.Doc.parse(on_raw)?
+        assert jget(jget(on_doc.root(), "result")?, "enabled_count")?.as_u64() == .Some(45u64)
+
+        // 5. invoke_tool_playground validates JSON args and handles disconnected server gracefully.
+        let bad_pg_raw = test_ctrl_raw(eng, rt, "invoke_tool_playground", r#"{"public_name":"linear__list_issues","arguments_json":"{not json"}"#)
+        let bad_pg = std.json.Doc.parse(bad_pg_raw)?
+        assert jget(bad_pg.root(), "ok")?.as_bool() == .Some(false)
+        assert jget(jget(bad_pg.root(), "error")?, "code")?.as_str() == .Some("validation_error")
+
+        let ok_pg_raw = test_ctrl_raw(eng, rt, "invoke_tool_playground", r#"{"public_name":"linear__list_issues","arguments_json":"{}"}"#)
+        let ok_pg = std.json.Doc.parse(ok_pg_raw)?
+        assert jget(ok_pg.root(), "ok")?.as_bool() == .Some(true)
+        assert jget(jget(ok_pg.root(), "result")?, "public_name")?.as_str() == .Some("linear__list_issues")
+    }
+}
+
+// ============================================================================
+// 6. Profiles & Dynamic Tool Discovery (hemo_search_tools + hemo_call_tool + /mcp/<profile>)
+// ============================================================================
+
+test "profiles CRUD, /mcp/<profile> path parsing, and dynamic mode meta-tools" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        // 1. Path parser for /mcp and /mcp/<profile>
+        assert parse_mcp_profile_path("/mcp", "/mcp") == .Some(.None)
+        assert parse_mcp_profile_path("/mcp", "/mcp/coding") == .Some(.Some("coding"))
+        assert parse_mcp_profile_path("/mcp", "/mcp/a/b") == .None
+        assert parse_mcp_profile_path("/mcp", "/health") == .None
+
+        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-prof")?
+        defer dir.close_quiet()
+        let cfg = GatewayConfig {}
+        cfg.servers.push(ServerConfig {
+            id: "linear"
+            name: "Linear"
+            transport: .Http { url: "https://mcp.linear.app/mcp" }
+        })
+        cfg.servers.push(ServerConfig {
+            id: "github"
+            name: "GitHub"
+            transport: .Http { url: "https://api.githubcopilot.com/mcp/" }
+        })
+        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        save_config(cfg_path, cfg)?
+        let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
+        defer eng.release()
+        let rt = test_make_runtime(dir.path())
+
+        // Populate 25 Linear tools + 25 GitHub tools = 50 total tools.
+        let lin_tools: Vec<mcp.Tool> = [test_make_tool("list_issues", "Search and list Linear sprint issues", .Some(true))]
+        for i in 0..24u64 {
+            lin_tools.push(test_make_tool("issue_op_$i", "Linear issue operation $i", .Some(true)))
+        }
+        let gh_tools: Vec<mcp.Tool> = [test_make_tool("list_prs", "List GitHub pull requests", .Some(true))]
+        for i in 0..24u64 {
+            gh_tools.push(test_make_tool("repo_op_$i", "GitHub repo operation $i", .Some(true)))
+        }
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.inventories.insert("linear", ServerInventory { tools: lin_tools })
+            st.inventories.insert("github", ServerInventory { tools: gh_tools })
+            let built = build_route_table_with_state(st.config, st.inventories, st.approved_tool_hashes, st.tool_usage)?
+            st.routes = built.routes
+        }
+
+        // 2. Create explicit "linear_only" profile and dynamic "compact" profile via RPC.
+        let p1_raw = test_ctrl_raw(
+            eng,
+            rt,
+            "upsert_profile",
+            r#"{"name":"linear_only","display_name":"Linear Only","mode":"explicit","servers":["linear"]}"#
+        )
+        let p1 = std.json.Doc.parse(p1_raw)?
+        assert jget(p1.root(), "ok")?.as_bool() == .Some(true)
+
+        let p2_raw = test_ctrl_raw(
+            eng,
+            rt,
+            "upsert_profile",
+            r#"{"name":"compact","display_name":"Compact Dynamic","mode":"dynamic","servers":["linear"]}"#
+        )
+        let p2 = std.json.Doc.parse(p2_raw)?
+        assert jget(p2.root(), "ok")?.as_bool() == .Some(true)
+
+        // 3. Verify explicit profile exposes 25 tools, while dynamic profile exposes ONLY 2 meta-tools!
+        let explicit_built = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            build_profile_catalog_with_state(st.config, st.inventories, st.approved_tool_hashes, st.tool_usage, .Some("linear_only"))?
+        }
+        assert explicit_built.routes.context.active_tools == 25u64
+        assert explicit_built.catalog.tools().len() == 25u64
+
+        let dyn_built = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            build_profile_catalog_with_state(st.config, st.inventories, st.approved_tool_hashes, st.tool_usage, .Some("compact"))?
+        }
+        assert dyn_built.profile.mode == .Dynamic
+        assert dyn_built.routes.context.active_tools == 25u64
+        let dyn_cat_tools = dyn_built.catalog.tools()
+        assert dyn_cat_tools.len() == 2u64
+        assert dyn_cat_tools[0u64].name == DYNAMIC_SEARCH_TOOL
+        assert dyn_cat_tools[1u64].name == DYNAMIC_CALL_TOOL
+        assert dynamic_meta_tools_est_tokens() < 600u64
+
+        // Dynamic profile keeps Cursor 40-tool cap warning healthy!
+        let dyn_tools_raw = test_ctrl_raw(eng, rt, "list_tools", r#"{"profile":"compact"}"#)
+        let dyn_tools_doc = std.json.Doc.parse(dyn_tools_raw)?
+        let dyn_caps = jget(jget(dyn_tools_doc.root(), "result")?, "client_cap_warnings")?
+        assert jget(jat(dyn_caps, 0u64)?, "severity")?.as_str() == .Some("healthy")
+
+        // 4. Execute hemo_search_tools through profile dispatcher: finds linear_list_issues, NEVER leaks github_list_prs!
+        let search_res = eng.dispatch_profile_tool_call_checked(
+            .Http,
+            .Some("compact"),
+            DYNAMIC_SEARCH_TOOL,
+            r#"{"query":"issues","limit":5}"#,
+            .Some("cursor-test"),
+        )?
+        assert !search_res.is_error()
+        let search_text = match search_res.content[0u64] { .Text { text } => text.clone(), _ => "" }
+        assert search_text.contains("linear__list_issues")
+        assert !search_text.contains("github__list_prs")
+
+        // 5. Execute hemo_call_tool targeting a server OUTSIDE the "compact" profile -> blocked!
+        let blocked_try = try eng.dispatch_profile_tool_call_checked(
+            .Http,
+            .Some("compact"),
+            DYNAMIC_CALL_TOOL,
+            r#"{"name":"github__list_prs","arguments":{}}"#,
+            .Some("cursor-test"),
+        )
+        let blocked_ok = match blocked_try {
+            .Err(_) => true
+            .Ok(r) => r.is_error()
+        }
+        assert blocked_ok
+
+        // 6. Delete profile cleanly.
+        let del_p_raw = test_ctrl_raw(eng, rt, "delete_profile", r#"{"name":"linear_only"}"#)
+        let del_p = std.json.Doc.parse(del_p_raw)?
+        assert jget(del_p.root(), "ok")?.as_bool() == .Some(true)
+        let list_p_raw = test_ctrl_raw(eng, rt, "list_profiles")
+        let list_p = std.json.Doc.parse(list_p_raw)?
+        // default + compact remain
+        assert jget(jget(list_p.root(), "result")?, "profiles")?.len() == 2u64
+    }
+}
+
+// ============================================================================
+// 7. Activity Feed, Filtering, Delta Push, Replay & Clear
+// ============================================================================
+
+test "list_activity filters, searches, builds push delta, and clears" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-act")?
+        defer dir.close_quiet()
+        let cfg = GatewayConfig {}
+        let eng = GatewayEngine.new(cfg, .None)?
+        defer eng.release()
+        let rt = test_make_runtime(dir.path())
+
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            let _ = st.traffic.record(TrafficEntry {
+                seq: 0u64
+                timestamp_ms: 1700000000000u64
+                transport: .Http
+                method: "tools/call"
+                target: "linear_list_issues"
+                server_id: "linear"
+                status: .Ok
+                latency_us: 1200u64
+                req_bytes: 24u64
+                res_bytes: 80u64
+                est_tokens: 26u64
+                request_preview: "{\"state\":\"open\"}"
+                response_preview: "{\"items\":[]}"
+                error_message: .None
+                client_name: .Some("Cursor")
+            })
+            let _ = st.traffic.record(TrafficEntry {
+                seq: 0u64
+                timestamp_ms: 1700000001000u64
+                transport: .Http
+                method: "tools/call"
+                target: "github_create_pr"
+                server_id: "github"
+                status: .Error
+                latency_us: 3400u64
+                req_bytes: 40u64
+                res_bytes: 60u64
+                est_tokens: 25u64
+                request_preview: "{\"title\":\"fix\"}"
+                response_preview: "Unauthorized"
+                error_message: .Some("HTTP 401 token=ghp_supersecret123456")
+                client_name: .Some("Claude Code")
+            })
+        }
+
+        let all_raw = test_ctrl_raw(eng, rt, "list_activity", r#"{"filter":"all"}"#)
+        let all_doc = std.json.Doc.parse(all_raw)?
+        let all_items = jget(jget(all_doc.root(), "result")?, "entries")?
+        assert all_items.len() == 2u64
+        let max_seq = jget(jget(all_doc.root(), "result")?, "latest_seq")?.as_u64() ?? 0u64
+        assert max_seq >= 2u64
+
+        let err_raw = test_ctrl_raw(eng, rt, "list_activity", r#"{"filter":"errors"}"#)
+        let err_doc = std.json.Doc.parse(err_raw)?
+        let err_items = jget(jget(err_doc.root(), "result")?, "entries")?
+        assert err_items.len() == 1u64
+        assert jget(jat(err_items, 0u64)?, "target")?.as_str() == .Some("github_create_pr")
+        assert jget(jat(err_items, 0u64)?, "client_name")?.as_str() == .Some("Claude Code")
+        // Verify error_message redacts bearer/secret token!
+        assert !(jget(jat(err_items, 0u64)?, "error_message")?.as_str() ?? "").contains("ghp_supersecret123456")
+
+        // Push delta builder emits activity_appended for entries after seq 1.
+        let .Some((new_seq, delta_json)) = build_activity_delta_event_json(eng, 1u64) else {
+            assert false
+            return
+        }
+        assert new_seq == max_seq
+        assert delta_json.contains("\"event\":\"activity_appended\"")
+
+        // Clear activity
+        let clr_raw = test_ctrl_raw(eng, rt, "clear_activity")
+        let clr_doc = std.json.Doc.parse(clr_raw)?
+        assert jget(jget(clr_doc.root(), "result")?, "cleared")?.as_bool() == .Some(true)
+        let after_raw = test_ctrl_raw(eng, rt, "list_activity", r#"{"filter":"all"}"#)
+        let after_clr = std.json.Doc.parse(after_raw)?
+        assert jget(jget(after_clr.root(), "result")?, "entries")?.len() == 0u64
+    }
+}
+
+// ============================================================================
+// 8. Settings Validation & Instant Auto-Save
+// ============================================================================
+
+test "update_settings saves valid per-field patches and rejects invalid values without corrupting config" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-set")?
+        defer dir.close_quiet()
+        let cfg = GatewayConfig {}
+        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        save_config(cfg_path, cfg)?
+        let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
+        defer eng.release()
+        let rt = test_make_runtime(dir.path())
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.listener = .Some(HttpListenerSettings.from_settings(st.config.gateway))
+        }
+        let ok_raw = test_ctrl_raw(
+            eng,
+            rt,
+            "update_settings",
+            r#"{"theme":"system","separator":"__","hot_reload":false,"hide_dock_when_closed":true}"#
+        )
+        let ok_doc = std.json.Doc.parse(ok_raw)?
+        assert jget(ok_doc.root(), "ok")?.as_bool() == .Some(true)
+        let sres = jget(ok_doc.root(), "result")?
+        assert jget(sres, "restart_required")?.as_bool() == .Some(false)
+        assert jget(jget(sres, "settings")?, "theme")?.as_str() == .Some("system")
+        assert jget(jget(sres, "settings")?, "separator")?.as_str() == .Some("__")
+        assert jget(jget(sres, "settings")?, "hide_dock_when_closed")?.as_bool() == .Some(true)
+
+        // Persisted on disk!
+        let reloaded = load_config(cfg_path)?
+        assert reloaded.gateway.theme == .System
+        assert reloaded.gateway.separator == "__"
+        assert reloaded.gateway.hide_dock_when_closed
+
+        // Changing port flags restart_required == true
+        let port_raw = test_ctrl_raw(eng, rt, "update_settings", r#"{"port":7455}"#)
+        let port_doc = std.json.Doc.parse(port_raw)?
+        assert jget(port_doc.root(), "ok")?.as_bool() == .Some(true)
+        assert jget(jget(port_doc.root(), "result")?, "restart_required")?.as_bool() == .Some(true)
+
+        // Invalid inputs rejected with validation_error + field and do NOT overwrite disk!
+        let bad_theme_raw = test_ctrl_raw(eng, rt, "update_settings", r#"{"theme":"neon"}"#)
+        let bad_theme = std.json.Doc.parse(bad_theme_raw)?
+        assert jget(bad_theme.root(), "ok")?.as_bool() == .Some(false)
+        assert jget(jget(bad_theme.root(), "error")?, "field")?.as_str() == .Some("theme")
+
+        let bad_port_raw = test_ctrl_raw(eng, rt, "update_settings", r#"{"port":0}"#)
+        let bad_port = std.json.Doc.parse(bad_port_raw)?
+        assert jget(bad_port.root(), "ok")?.as_bool() == .Some(false)
+        assert jget(jget(bad_port.root(), "error")?, "field")?.as_str() == .Some("port")
+
+        let bad_host_raw = test_ctrl_raw(eng, rt, "update_settings", r#"{"host":"not a valid host!!"}"#)
+        let bad_host = std.json.Doc.parse(bad_host_raw)?
+        assert jget(bad_host.root(), "ok")?.as_bool() == .Some(false)
+        assert jget(jget(bad_host.root(), "error")?, "field")?.as_str() == .Some("host")
+
+        let bad_sep_raw = test_ctrl_raw(eng, rt, "update_settings", r#"{"separator":"bad sep"}"#)
+        let bad_sep = std.json.Doc.parse(bad_sep_raw)?
+        assert jget(bad_sep.root(), "ok")?.as_bool() == .Some(false)
+
+        // Disk config still intact with port 7455 and theme System!
+        let after_bad = load_config(cfg_path)?
+        assert after_bad.gateway.port == 7455u16
+        assert after_bad.gateway.theme == .System
+    }
+}
+
+// ============================================================================
+// 9. Opt-In --web Security Guards & Native Helper Safety
+// ============================================================================
+
+test "web control security enforces 256-bit ephemeral token, Host, Origin, and Sec-Fetch-Site" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let tok1 = generate_ephemeral_control_token()
+        let tok2 = generate_ephemeral_control_token()
+        assert tok1.len() == 64u64
+        assert tok2.len() == 64u64
+        assert tok1 != tok2
+
+        let policy = HttpSecurityPolicy {
+            bind_host: "127.0.0.1"
+            bound_port: 7420u16
+            loopback_only: true
+            require_auth: false
+            bearer_token: .None
+        }
+
+        // Missing token rejected
+        let r_missing = test_make_http_req("POST /api/control/rpc HTTP/1.1\r\nHost: 127.0.0.1:7420\r\n\r\n")?
+        assert validate_web_control_request(r_missing, policy, tok1, false).is_some()
+
+        // Wrong token rejected
+        let r_wrong = test_make_http_req("POST /api/control/rpc HTTP/1.1\r\nHost: 127.0.0.1:7420\r\nAuthorization: Bearer wrong\r\n\r\n")?
+        assert validate_web_control_request(r_wrong, policy, tok1, false).is_some()
+
+        // Query token rejected on RPC (allow_query_token == false), accepted on SSE (allow_query_token == true)!
+        let r_query = test_make_http_req("GET /api/control/events?token=$tok1 HTTP/1.1\r\nHost: 127.0.0.1:7420\r\nOrigin: http://127.0.0.1:7420\r\nSec-Fetch-Site: same-origin\r\n\r\n")?
+        assert validate_web_control_request(r_query, policy, tok1, false).is_some()
+        assert validate_web_control_request(r_query, policy, tok1, true).is_none()
+
+        // Cross-origin & DNS rebinding rejected even with valid bearer token!
+        let r_bad_host = test_make_http_req("POST /api/control/rpc HTTP/1.1\r\nHost: evil.example:7420\r\nAuthorization: Bearer $tok1\r\n\r\n")?
+        assert validate_web_control_request(r_bad_host, policy, tok1, false).is_some()
+
+        let r_bad_origin = test_make_http_req("POST /api/control/rpc HTTP/1.1\r\nHost: 127.0.0.1:7420\r\nOrigin: https://evil.com\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Bearer $tok1\r\n\r\n")?
+        assert validate_web_control_request(r_bad_origin, policy, tok1, false).is_some()
+
+        // Valid loopback + same-origin + Bearer token succeeds!
+        let r_ok = test_make_http_req("POST /api/control/rpc HTTP/1.1\r\nHost: 127.0.0.1:7420\r\nOrigin: http://127.0.0.1:7420\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer $tok1\r\n\r\n")?
+        assert validate_web_control_request(r_ok, policy, tok1, false).is_none()
+    }
+}
+
+test "native helper RPCs validate URL schemes, create CLI symlinks safely, and handle reload_config" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-sys")?
+        defer dir.close_quiet()
+        let cfg = GatewayConfig {}
+        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        save_config(cfg_path, cfg)?
+        let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
+        defer eng.release()
+        let rt = test_make_runtime(dir.path())
+
+        // open_external rejects dangerous URL schemes
+        let bad_js_raw = test_ctrl_raw(eng, rt, "open_external", r#"{"url":"javascript:alert(1)"}"#)
+        let bad_js = std.json.Doc.parse(bad_js_raw)?
+        assert jget(bad_js.root(), "ok")?.as_bool() == .Some(false)
+        let bad_file_raw = test_ctrl_raw(eng, rt, "open_external", r#"{"url":"file:///etc/passwd"}"#)
+        let bad_file = std.json.Doc.parse(bad_file_raw)?
+        assert jget(bad_file.root(), "ok")?.as_bool() == .Some(false)
+
+        // install_cli_symlink creates symlink under isolated runtime.home_dir/.local/bin/hemogoblin
+        std.sys.Fs.make_dir_all("${rt.home_dir}/.local/bin")?
+        let sym_raw = test_ctrl_raw(eng, rt, "install_cli_symlink", "{}")
+        let sym_doc = std.json.Doc.parse(sym_raw)?
+        assert jget(sym_doc.root(), "ok")?.as_bool() == .Some(true)
+        assert std.sys.Fs.exists("${rt.home_dir}/.local/bin/hemogoblin")?
+
+        // pick_folder returns cancelled:true and move_to_applications returns moved:false when native_ui == false
+        let pf_raw = test_ctrl_raw(eng, rt, "pick_folder", "{}")
+        let pf = std.json.Doc.parse(pf_raw)?
+        assert jget(pf.root(), "ok")?.as_bool() == .Some(true)
+        assert jget(jget(pf.root(), "result")?, "cancelled")?.as_bool() == .Some(true)
+
+        let mv_raw = test_ctrl_raw(eng, rt, "move_to_applications", "{}")
+        let mv = std.json.Doc.parse(mv_raw)?
+        assert jget(mv.root(), "ok")?.as_bool() == .Some(true)
+        assert jget(jget(mv.root(), "result")?, "moved")?.as_bool() == .Some(false)
+
+        // reload_config succeeds
+        let rl_raw = test_ctrl_raw(eng, rt, "reload_config", "{}")
+        let rl = std.json.Doc.parse(rl_raw)?
+        assert jget(rl.root(), "ok")?.as_bool() == .Some(true)
+        assert jget(jget(rl.root(), "result")?, "reloaded")?.as_bool() == .Some(true)
+
+        // Unknown RPC method returns not_found
+        let unk_raw = test_ctrl_raw(eng, rt, "does_not_exist_rpc", "{}")
+        let unk = std.json.Doc.parse(unk_raw)?
+        assert jget(unk.root(), "ok")?.as_bool() == .Some(false)
+        assert jget(jget(unk.root(), "error")?, "code")?.as_str() == .Some("not_found")
+    }
+}

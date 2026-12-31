@@ -184,6 +184,15 @@ priv fn GatewayEngine.replace_config(
     }
 }
 
+/// Applies a validated new `GatewayConfig` using an explicit env snapshot, persisting to disk.
+pub fn GatewayEngine.apply_config_persisted_with_env(
+    eng: GatewayEngine,
+    move new_cfg: GatewayConfig,
+    parent_env: Map<str, str>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    eng.replace_config(move new_cfg, parent_env, true)?
+}
+
 /// Applies a validated new `GatewayConfig` using `diff_configs`:
 /// unchanged servers keep running without restart; metadata-only changes rebuild the catalog in place.
 pub fn GatewayEngine.apply_config(
@@ -277,6 +286,10 @@ priv fn GatewayState.commit_metadata(mut st: GatewayState, move cfg: GatewayConf
     publish_catalog(mut st, move built)
 }
 
+priv fn mut_commit_metadata(mut st: GatewayState, move cfg: GatewayConfig) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    st.commit_metadata(move cfg)?
+}
+
 /// Keep the review tied to the exact command, arguments and environment
 /// the user saw. Check the replacement before changing anything on disk.
 pub struct CommandRepair {
@@ -285,11 +298,11 @@ pub struct CommandRepair {
     pub replacement: str
 }
 
-pub fn GatewayEngine.repair_command(
+pub fn GatewayEngine.repair_command_with_env(
     eng: GatewayEngine,
     repair: CommandRepair,
-) needs { std.sys.Fs, std.sys.Env, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
-    let parent = snapshot_env()
+    parent: Map<str, str>,
+) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
     let .Stdio { args, cwd, env, .. } = repair.original else {
         fail ConfigError { message: "Select a local command first." }
     }
@@ -330,12 +343,20 @@ pub fn GatewayEngine.repair_command(
     }
 }
 
-/// Apply the selected server state once, even when duplicate clicks are queued.
-pub fn GatewayEngine.set_server_enabled(
+pub fn GatewayEngine.repair_command(
+    eng: GatewayEngine,
+    repair: CommandRepair,
+) needs { std.sys.Fs, std.sys.Env, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    eng.repair_command_with_env(repair, snapshot_env())?
+}
+
+/// Apply the selected server state once using an explicit env snapshot (thread-safe).
+pub fn GatewayEngine.set_server_enabled_with_env(
     eng: GatewayEngine,
     server_id: str,
     enabled: bool,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    parent_env: Map<str, str>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
     let scheduled = false
     let found = false
     std.sync.Shared.with_mutex(eng.state) { mut st =>
@@ -353,8 +374,6 @@ pub fn GatewayEngine.set_server_enabled(
         }
         if found {
             if !enabled {
-                // Save config BEFORE mutating in-memory state, then remove inventory BEFORE rebuilding routes
-                // so disabled servers leave zero phantom tools or saved_tokens in RouteTable.
                 st.save_candidate(candidate)?
                 st.config = candidate
                 st.http_retries.remove(server_id)
@@ -379,10 +398,19 @@ pub fn GatewayEngine.set_server_enabled(
     eng.notify_change()
     if scheduled { return }
     if enabled {
-        eng.connect_server(server_id)
+        eng.connect_server_with_env(server_id, parent_env)
     } else {
         eng.stop_stdio_server(server_id)
     }
+}
+
+/// Apply the selected server state once, even when duplicate clicks are queued.
+pub fn GatewayEngine.set_server_enabled(
+    eng: GatewayEngine,
+    server_id: str,
+    enabled: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    eng.set_server_enabled_with_env(server_id, enabled, snapshot_env())?
 }
 
 /// Bulk enables or disables all non-locked tools for a single server and persists cleanly.
@@ -467,24 +495,34 @@ pub fn GatewayEngine.set_tool_enabled(
     eng.notify_change()
 }
 
-/// Adds a new server config, persists, and connects it.
-pub fn GatewayEngine.add_server(
+/// Adds a new server config using an explicit env snapshot, persists, and connects it.
+pub fn GatewayEngine.add_server_with_env(
     eng: GatewayEngine,
     move srv: ServerConfig,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    parent_env: Map<str, str>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
     let candidate = std.sync.Shared.with_mutex(eng.state) { mut st =>
         let c = st.config.clone_val()
         c.servers.push(move srv)
         c
     }
-    eng.apply_config(move candidate)?
+    eng.apply_config_persisted_with_env(move candidate, parent_env)?
 }
 
-/// Deletes a server config, stops its process, persists, and rebuilds the catalog.
-pub fn GatewayEngine.delete_server(
+/// Adds a new server config, persists, and connects it.
+pub fn GatewayEngine.add_server(
+    eng: GatewayEngine,
+    move srv: ServerConfig,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    eng.add_server_with_env(move srv, snapshot_env())?
+}
+
+/// Deletes a server config using an explicit env snapshot, stops its process, persists, and rebuilds the catalog.
+pub fn GatewayEngine.delete_server_with_env(
     eng: GatewayEngine,
     server_id: str,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    parent_env: Map<str, str>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
     let candidate = std.sync.Shared.with_mutex(eng.state) { mut st =>
         if st.desktop_worker && st.statuses.get_view(server_id) is .Some(.Starting) {
             fail ConfigError { message: "Wait for this server to finish connecting." }
@@ -499,7 +537,15 @@ pub fn GatewayEngine.delete_server(
         c.servers = next
         c
     }
-    eng.apply_config(move candidate)?
+    eng.apply_config_persisted_with_env(move candidate, parent_env)?
+}
+
+/// Deletes a server config, stops its process, persists, and rebuilds the catalog.
+pub fn GatewayEngine.delete_server(
+    eng: GatewayEngine,
+    server_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    eng.delete_server_with_env(server_id, snapshot_env())?
 }
 
 /// Clears the live traffic inspector ring buffer.
@@ -612,7 +658,252 @@ pub fn GatewayEngine.update_settings(
         candidate.gateway.separator = separator.clone()
         candidate.gateway.hot_reload = hot_reload
         candidate.gateway.theme = theme
+        validate_config(candidate)?
         st.commit_metadata(move candidate)?
     }
     eng.notify_change()
+}
+
+pub const MAX_UNDO_STACK: u64 = 25u64
+
+/// Records a reversible pre-edit configuration snapshot on the bounded in-memory undo stack.
+pub fn GatewayEngine.push_undo_snapshot(eng: GatewayEngine, label: str, prev_cfg: GatewayConfig) {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if st.undo_stack.len() >= MAX_UNDO_STACK {
+            let trimmed: Vec<ConfigUndoEntry> = []
+            for i in 1..st.undo_stack.len() {
+                trimmed.push(ConfigUndoEntry {
+                    label: st.undo_stack[i].label.clone()
+                    config: st.undo_stack[i].config.clone_val()
+                })
+            }
+            st.undo_stack = move trimmed
+        }
+        st.undo_stack.push(ConfigUndoEntry {
+            label: label.clone()
+            config: prev_cfg.clone_val()
+        })
+        st.revision += 1
+        st.event_revision += 1
+    }
+}
+
+/// Returns `(can_undo, top_undo_label)` from the in-memory undo stack.
+pub fn GatewayEngine.undo_info(eng: GatewayEngine) -> (bool, Option<str>) {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if st.undo_stack.is_empty() {
+            (false, .None)
+        } else {
+            let top = st.undo_stack[st.undo_stack.len() - 1u64].label.clone()
+            (true, .Some(top))
+        }
+    }
+}
+
+/// Pops the most recent reversible config change from the undo stack using an explicit env snapshot.
+pub fn GatewayEngine.undo_last_config_change_with_env(
+    eng: GatewayEngine,
+    parent_env: Map<str, str>,
+) -> (bool, Option<str>, bool, Option<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    let popped: Option<ConfigUndoEntry> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if st.undo_stack.is_empty() {
+            .None
+        } else {
+            let last_idx = st.undo_stack.len() - 1u64
+            let entry = ConfigUndoEntry {
+                label: st.undo_stack[last_idx].label.clone()
+                config: st.undo_stack[last_idx].config.clone_val()
+            }
+            let _ = try st.undo_stack.pop()
+            .Some(entry)
+        }
+    }
+    let .Some(entry) = popped else {
+        return (false, .None, false, .None)
+    }
+    let label = entry.label.clone()
+    let restore_cfg = entry.config.clone_val()
+    match try eng.apply_config_persisted_with_env(move restore_cfg, parent_env) {
+        .Ok(()) => {
+            let (can_more, next_lbl) = eng.undo_info()
+            (true, .Some(label), can_more, next_lbl)
+        }
+        .Err(e) => {
+            eng.push_undo_snapshot(label, entry.config)
+            fail e
+        }
+    }
+}
+
+/// Pops the most recent reversible config change from the undo stack and restores it on disk + live gateway.
+pub fn GatewayEngine.undo_last_config_change(
+    eng: GatewayEngine,
+) -> (bool, Option<str>, bool, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    eng.undo_last_config_change_with_env(snapshot_env())?
+}
+
+priv fn mut_tool_is_read_only(tool: mcp.Tool) -> bool {
+    if tool.annotations is .Some(ann) {
+        if ann.destructive_hint == .Some(true) {
+            return false
+        }
+        if ann.read_only_hint is .Some(ro) {
+            return ro
+        }
+    }
+    let low = std.text.ascii_lower_str(tool.name)
+    if low.starts_with("delete_") || low.starts_with("remove_") || low.starts_with("drop_")
+        || low.starts_with("create_") || low.starts_with("update_") || low.starts_with("write_")
+        || low.starts_with("put_") || low.starts_with("post_") || low.starts_with("patch_")
+        || low.starts_with("set_") || low.starts_with("add_") || low.starts_with("edit_")
+        || low.starts_with("run_") || low.starts_with("exec_") || low.starts_with("send_")
+    {
+        return false
+    }
+    low.starts_with("get_") || low.starts_with("list_") || low.starts_with("read_")
+        || low.starts_with("search_") || low.starts_with("find_") || low.starts_with("describe_")
+        || low.starts_with("fetch_") || low.starts_with("query_") || low.starts_with("inspect_")
+        || low.starts_with("view_") || low.starts_with("show_") || low.starts_with("count_")
+        || low.starts_with("check_") || low == "status" || low == "health"
+}
+
+/// Applies a bulk preset (`"all_on"`, `"read_only"`, `"all_off"`) to one server's tools,
+/// recording an undo entry and returning `(enabled_count, disabled_count, undo_label)`.
+pub fn GatewayEngine.set_server_tools_bulk_preset(
+    eng: GatewayEngine,
+    server_id: str,
+    preset: str,
+    profile: Option<str> = .None,
+) -> (u64, u64, str) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    let mode_norm = std.text.ascii_lower_str(preset.trim())
+    if mode_norm != "all_on" && mode_norm != "read_only" && mode_norm != "all_off" {
+        fail ConfigError { message: "Unknown bulk preset '$preset' (expected 'all_on', 'read_only', or 'all_off')." }
+    }
+    let _ = profile
+    let (prev_cfg, enabled_cnt, disabled_cnt, srv_name): (GatewayConfig, u64, u64, str) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let prev = st.config.clone_val()
+        let candidate = st.config.clone_val()
+        let found = false
+        let name_lbl = server_id.clone()
+        let en_c: u64 = 0u64
+        let dis_c: u64 = 0u64
+        for s in mut candidate.servers {
+            if s.id != server_id { continue }
+            found = true
+            name_lbl = s.name.clone()
+            let kept_wildcards: Vec<str> = []
+            let old_dis = std.mem.replace(mut s.filters.disabled_tools, [])
+            for pat in old_dis {
+                if pat.contains("*") || pat.contains("?") {
+                    kept_wildcards.push(pat.clone())
+                }
+            }
+            s.filters.disabled_tools = move kept_wildcards
+            if st.inventories.get_view(server_id) is .Some(inv) {
+                for tool in inv.tools {
+                    let (_, locked) = tool_visibility(s.filters, tool.name)
+                    if locked {
+                        dis_c += 1u64
+                        continue
+                    }
+                    let want_on = match mode_norm {
+                        "all_on" => true
+                        "all_off" => false
+                        "read_only" => mut_tool_is_read_only(tool)
+                        _ => true
+                    }
+                    if want_on {
+                        en_c += 1u64
+                    } else {
+                        if !tool.name.contains("*") && !tool.name.contains("?") && !s.filters.disabled_tools.contains(tool.name) {
+                            s.filters.disabled_tools.push(tool.name.clone())
+                        }
+                        dis_c += 1u64
+                    }
+                }
+            }
+            break
+        }
+        if !found {
+            fail ConfigError { message: "Server '$server_id' not found." }
+        }
+        st.commit_metadata(move candidate)?
+        (prev, en_c, dis_c, name_lbl)
+    }
+    let preset_lbl = match mode_norm {
+        "all_on" => "Enable all tools on $srv_name"
+        "read_only" => "Set $srv_name to read-only tools"
+        _ => "Disable all tools on $srv_name"
+    }
+    eng.push_undo_snapshot(preset_lbl.clone(), prev_cfg)
+    eng.notify_change()
+    (enabled_cnt, disabled_cnt, preset_lbl)
+}
+
+/// Optional per-field settings update patch validated atomically before persisting to disk.
+pub struct SettingsPatch {
+    pub theme: Option<ThemeMode> = .None
+    pub separator: Option<str> = .None
+    pub hot_reload: Option<bool> = .None
+    pub host: Option<str> = .None
+    pub port: Option<u16> = .None
+    pub debug: Option<bool> = .None
+    pub hide_dock_when_closed: Option<bool> = .None
+    pub default_profile: Option<Option<str>> = .None
+    pub auth_token_required: Option<bool> = .None
+}
+
+/// Applies a validated partial `SettingsPatch`, persists cleanly, syncs debug flags, and notifies listeners.
+pub fn GatewayEngine.apply_settings_patch(
+    eng: GatewayEngine,
+    patch: SettingsPatch,
+) -> (GatewayConfig, bool) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
+    let dbg_next: Option<bool> = .None
+    let res = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let candidate = st.config.clone_val()
+        if patch.theme is .Some(t) { candidate.gateway.theme = t }
+        if patch.separator is .Some(s) { candidate.gateway.separator = s.clone() }
+        if patch.hot_reload is .Some(hr) { candidate.gateway.hot_reload = hr }
+        if patch.host is .Some(h) { candidate.gateway.host = h.trim().clone() }
+        if patch.port is .Some(p) { candidate.gateway.port = p }
+        if patch.debug is .Some(d) {
+            candidate.gateway.debug = d
+            dbg_next = .Some(d)
+        }
+        if patch.hide_dock_when_closed is .Some(hd) {
+            candidate.gateway.hide_dock_when_closed = hd
+        }
+        if patch.auth_token_required is .Some(ar) {
+            candidate.gateway.auth_token_required = ar
+        }
+        if patch.default_profile is .Some(dp_opt) {
+            match dp_opt {
+                .Some(dp) if !dp.trim().is_empty() && dp.trim() != "default" => {
+                    candidate.default_profile = .Some(dp.trim().clone())
+                }
+                _ => {
+                    candidate.default_profile = .None
+                }
+            }
+        }
+        validate_config(candidate)?
+        let dbg_cfg_on = candidate.gateway.debug
+        let dbg_log = candidate.gateway.debug_log.clone()
+        let dbg_cap = candidate.gateway.debug_capacity
+        st.commit_metadata(candidate.clone_val())?
+        st.debug.configure(dbg_cfg_on, dbg_log, dbg_cap)
+        let restart_req = match st.listener {
+            .Some(active) => active.host != st.config.gateway.host
+                || active.port != st.config.gateway.port
+                || active.endpoint != st.config.gateway.endpoint
+                || active.max_message_bytes != st.config.gateway.max_message_bytes
+            .None => false
+        }
+        (st.config.clone_val(), restart_req)
+    }
+    if dbg_next is .Some(d) {
+        eng.sync_debug_flag(d)
+    }
+    eng.notify_change()
+    res
 }

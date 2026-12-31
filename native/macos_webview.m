@@ -1,6 +1,7 @@
 #import "macos_webview.h"
 
 #import <AppKit/AppKit.h>
+#import <ServiceManagement/ServiceManagement.h>
 #import <WebKit/WebKit.h>
 #include <errno.h>
 #include <mach/mach_time.h>
@@ -37,9 +38,97 @@ static _Atomic uint64_t g_events_emitted = 0;
 static _Atomic uint64_t g_events_js_errors = 0;
 static _Atomic int32_t g_window_open = 0;
 static _Atomic int32_t g_quit_requested = 0;
+static _Atomic int32_t g_login_launch = 0;
+static _Atomic int32_t g_hide_dock_when_closed = 0;
+
+// Appearance mode: 0 = system, 1 = dark, 2 = light.
+static _Atomic int32_t g_appearance_mode = 1;
 
 // ============================================================================
-// Embedded asset store (protected by mutex; read by WKURLSchemeHandler)
+// Monochrome vector horned-droplet menu-bar template icon (docs/assets/logo.svg)
+// ============================================================================
+
+static NSImage *hemo_create_menubar_template_icon(BOOL alertDot) {
+    NSImage *image = [NSImage imageWithSize:NSMakeSize(18.0, 18.0) flipped:YES drawingHandler:^BOOL(NSRect dstRect) {
+        (void)dstRect;
+        NSGraphicsContext *gc = [NSGraphicsContext currentContext];
+        if (!gc) return NO;
+        CGContextRef ctx = gc.CGContext;
+        CGContextSaveGState(ctx);
+        CGContextSetAllowsAntialiasing(ctx, true);
+        CGContextSetShouldAntialias(ctx, true);
+
+        CGFloat scale = 16.0 / 64.0;
+        CGContextTranslateCTM(ctx, 1.0, 1.0);
+        CGContextScaleCTM(ctx, scale, scale);
+
+        [[NSColor blackColor] setStroke];
+        [[NSColor blackColor] setFill];
+
+        // 1. Left & right goblin horns (matching docs/assets/logo.svg)
+        CGContextSetLineWidth(ctx, 4.2);
+        CGContextSetLineJoin(ctx, kCGLineJoinMiter);
+        CGContextSetMiterLimit(ctx, 5.0);
+        CGContextSetLineCap(ctx, kCGLineCapRound);
+
+        CGContextBeginPath(ctx);
+        CGContextMoveToPoint(ctx, 23.8, 20.6);
+        CGContextAddLineToPoint(ctx, 18.0, 16.5);
+        CGContextAddLineToPoint(ctx, 15.5, 8.2);
+        CGContextAddLineToPoint(ctx, 12.6, 16.4);
+        CGContextAddLineToPoint(ctx, 14.8, 23.5);
+        CGContextAddLineToPoint(ctx, 19.0, 28.8);
+
+        CGContextMoveToPoint(ctx, 40.2, 20.6);
+        CGContextAddLineToPoint(ctx, 46.0, 16.5);
+        CGContextAddLineToPoint(ctx, 48.5, 8.2);
+        CGContextAddLineToPoint(ctx, 51.4, 16.4);
+        CGContextAddLineToPoint(ctx, 49.2, 23.5);
+        CGContextAddLineToPoint(ctx, 45.0, 28.8);
+        CGContextStrokePath(ctx);
+
+        // 2. Outer blood-drop outline
+        CGMutablePathRef outerDrop = CGPathCreateMutable();
+        CGPathMoveToPoint(outerDrop, NULL, 32.0, 6.8);
+        CGPathAddLineToPoint(outerDrop, NULL, 47.07, 32.30);
+        CGPathAddCurveToPoint(outerDrop, NULL, 48.65, 34.97, 49.5, 38.01, 49.5, 41.2);
+        CGPathAddCurveToPoint(outerDrop, NULL, 49.5, 50.865, 41.665, 58.7, 32.0, 58.7);
+        CGPathAddCurveToPoint(outerDrop, NULL, 22.335, 58.7, 14.5, 50.865, 14.5, 41.2);
+        CGPathAddCurveToPoint(outerDrop, NULL, 14.5, 38.01, 15.35, 34.97, 16.93, 32.30);
+        CGPathCloseSubpath(outerDrop);
+        CGContextAddPath(ctx, outerDrop);
+        CGContextSetLineWidth(ctx, 4.4);
+        CGContextStrokePath(ctx);
+        CGPathRelease(outerDrop);
+
+        // 3. Inner droplet body for crisp 18pt silhouette
+        CGMutablePathRef innerDrop = CGPathCreateMutable();
+        CGPathMoveToPoint(innerDrop, NULL, 32.0, 20.0);
+        CGPathAddLineToPoint(innerDrop, NULL, 40.5, 35.5);
+        CGPathAddCurveToPoint(innerDrop, NULL, 41.6, 37.5, 42.2, 39.4, 42.2, 41.4);
+        CGPathAddCurveToPoint(innerDrop, NULL, 42.2, 47.1, 37.6, 51.6, 32.0, 51.6);
+        CGPathAddCurveToPoint(innerDrop, NULL, 26.4, 51.6, 21.8, 47.1, 21.8, 41.4);
+        CGPathAddCurveToPoint(innerDrop, NULL, 21.8, 39.4, 22.4, 37.5, 23.5, 35.5);
+        CGPathCloseSubpath(innerDrop);
+        CGContextAddPath(ctx, innerDrop);
+        CGContextFillPath(ctx);
+        CGPathRelease(innerDrop);
+
+        if (alertDot) {
+            CGContextAddEllipseInRect(ctx, CGRectMake(47.0, 44.0, 14.0, 14.0));
+            CGContextFillPath(ctx);
+        }
+
+        CGContextRestoreGState(ctx);
+        return YES;
+    }];
+    image.template = YES;
+    image.accessibilityDescription = alertDot ? @"Hemogoblin needs attention" : @"Hemogoblin";
+    return image;
+}
+
+// ============================================================================
+// Embedded + Bundle/Dev Disk Asset Store (WKURLSchemeHandler)
 // ============================================================================
 
 typedef struct HemoAssetEntry {
@@ -53,12 +142,12 @@ typedef struct HemoAssetEntry {
 static pthread_mutex_t g_asset_mutex = PTHREAD_MUTEX_INITIALIZER;
 static HemoAssetEntry *g_assets_head = NULL;
 static char *g_dev_url_override = NULL;
+static char *g_asset_root_override = NULL;
 
 static char *hemo_normalize_asset_path(const uint8_t *path, size_t len) {
     if (path == NULL || len == 0) {
         return strdup("/index.html");
     }
-    // Strip query/fragment if present.
     size_t clean_len = len;
     for (size_t i = 0; i < len; i++) {
         if (path[i] == '?' || path[i] == '#') {
@@ -80,12 +169,75 @@ static char *hemo_normalize_asset_path(const uint8_t *path, size_t len) {
     if (need_slash) out[pos++] = '/';
     memcpy(out + pos, path, clean_len);
     out[total] = '\0';
-    // Reject path traversal segments.
-    if (strstr(out, "..") != NULL) {
+    if (strstr(out, "..") != NULL || strchr(out, '\\') != NULL) {
         free(out);
         return NULL;
     }
     return out;
+}
+
+static NSString *hemo_mime_for_path(NSString *path) {
+    NSString *ext = path.pathExtension.lowercaseString;
+    if ([ext isEqualToString:@"html"] || [ext isEqualToString:@"htm"]) return @"text/html; charset=utf-8";
+    if ([ext isEqualToString:@"js"] || [ext isEqualToString:@"mjs"])   return @"application/javascript; charset=utf-8";
+    if ([ext isEqualToString:@"css"])                                  return @"text/css; charset=utf-8";
+    if ([ext isEqualToString:@"svg"])                                  return @"image/svg+xml";
+    if ([ext isEqualToString:@"json"] || [ext isEqualToString:@"map"]) return @"application/json; charset=utf-8";
+    if ([ext isEqualToString:@"png"])                                  return @"image/png";
+    if ([ext isEqualToString:@"jpg"] || [ext isEqualToString:@"jpeg"]) return @"image/jpeg";
+    if ([ext isEqualToString:@"webp"])                                 return @"image/webp";
+    if ([ext isEqualToString:@"ico"])                                  return @"image/x-icon";
+    if ([ext isEqualToString:@"woff2"])                                return @"font/woff2";
+    if ([ext isEqualToString:@"woff"])                                 return @"font/woff";
+    if ([ext isEqualToString:@"ttf"])                                  return @"font/ttf";
+    if ([ext isEqualToString:@"txt"])                                  return @"text/plain; charset=utf-8";
+    return @"application/octet-stream";
+}
+
+static NSString *hemo_resolve_asset_root(void) {
+    NSString *overrideRoot = nil;
+    pthread_mutex_lock(&g_asset_mutex);
+    if (g_asset_root_override != NULL) {
+        overrideRoot = [NSString stringWithUTF8String:g_asset_root_override];
+    }
+    pthread_mutex_unlock(&g_asset_mutex);
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (overrideRoot.length > 0) {
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:overrideRoot isDirectory:&isDir] && isDir) {
+            return overrideRoot.stringByStandardizingPath;
+        }
+    }
+
+    // 1. Inside macOS .app bundle: Contents/Resources/web
+    NSString *resPath = NSBundle.mainBundle.resourcePath;
+    if (resPath.length > 0) {
+        NSString *bundleWeb = [resPath stringByAppendingPathComponent:@"web"];
+        if ([fm fileExistsAtPath:[bundleWeb stringByAppendingPathComponent:@"index.html"]]) {
+            return bundleWeb.stringByStandardizingPath;
+        }
+    }
+
+    // 2. Sibling ../Resources/web next to executable (e.g. direct Mach-O launch from Contents/MacOS)
+    NSString *exePath = NSBundle.mainBundle.executablePath;
+    if (exePath.length > 0) {
+        NSString *siblingWeb = [[[exePath stringByDeletingLastPathComponent]
+            stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"Resources/web"];
+        if ([fm fileExistsAtPath:[siblingWeb stringByAppendingPathComponent:@"index.html"]]) {
+            return siblingWeb.stringByStandardizingPath;
+        }
+    }
+
+    // 3. Development checkout fallback: ./web/dist
+    NSString *cwd = fm.currentDirectoryPath;
+    if (cwd.length > 0) {
+        NSString *devWeb = [cwd stringByAppendingPathComponent:@"web/dist"];
+        if ([fm fileExistsAtPath:[devWeb stringByAppendingPathComponent:@"index.html"]]) {
+            return devWeb.stringByStandardizingPath;
+        }
+    }
+    return nil;
 }
 
 static bool hemo_is_valid_loopback_dev_url(NSString *urlStr) {
@@ -122,6 +274,27 @@ static NSString *hemo_resolve_dev_url(void) {
         return nil;
     }
     return candidate;
+}
+
+int32_t hemo_webview_set_asset_root(const uint8_t *dir, size_t dir_len) {
+    @autoreleasepool {
+        if (dir == NULL || dir_len == 0) {
+            pthread_mutex_lock(&g_asset_mutex);
+            free(g_asset_root_override);
+            g_asset_root_override = NULL;
+            pthread_mutex_unlock(&g_asset_mutex);
+            return 0;
+        }
+        NSString *s = [[NSString alloc] initWithBytes:dir length:dir_len encoding:NSUTF8StringEncoding];
+        if (!s || s.length == 0) return -1;
+        char *copy = strdup(s.UTF8String);
+        if (!copy) return -1;
+        pthread_mutex_lock(&g_asset_mutex);
+        free(g_asset_root_override);
+        g_asset_root_override = copy;
+        pthread_mutex_unlock(&g_asset_mutex);
+        return 0;
+    }
 }
 
 int32_t hemo_webview_register_asset(
@@ -224,7 +397,7 @@ int32_t hemo_webview_set_dev_url(const uint8_t *url, size_t url_len) {
 }
 
 // ============================================================================
-// Thread-safe C RPC queue (WKScriptMessageHandlerWithReply -> worker thread)
+// Thread-safe C RPC queue (WKScriptMessageHandlerWithReply & Popover -> worker)
 // ============================================================================
 
 #define HEMO_RPC_QUEUE_MAX 4096
@@ -279,6 +452,13 @@ static uint64_t hemo_rpc_enqueue(const uint8_t *bytes, size_t len) {
     pthread_mutex_unlock(&g_rpc_mutex);
     atomic_fetch_add(&g_rpcs_received, 1);
     return req_id;
+}
+
+static void hemo_rpc_enqueue_json_object(NSDictionary *obj) {
+    NSError *err = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:0 error:&err];
+    if (!data || err != nil) return;
+    (void)hemo_rpc_enqueue((const uint8_t *)data.bytes, data.length);
 }
 
 static void hemo_rpc_signal_shutdown(void) {
@@ -367,6 +547,19 @@ int32_t hemo_webview_recv_rpc(
     return HEMO_RPC_OK;
 }
 
+int32_t hemo_webview_recv_rpc_u64(
+    uint64_t *out_req_id,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint64_t *out_len,
+    int32_t timeout_ms
+) {
+    size_t sz = 0;
+    int32_t rc = hemo_webview_recv_rpc(out_req_id, out_buf, out_cap, &sz, timeout_ms);
+    if (out_len) *out_len = (uint64_t)sz;
+    return rc;
+}
+
 // ============================================================================
 // Tracked subclasses (verify 100% deterministic -dealloc, zero retain cycles)
 // ============================================================================
@@ -416,7 +609,7 @@ int32_t hemo_webview_recv_rpc(
 @end
 
 // ============================================================================
-// WKURLSchemeHandler serving hemo://app/<path> from in-memory asset store
+// WKURLSchemeHandler serving hemo://app/<path> from memory OR bundle/dev disk
 // ============================================================================
 
 @interface HemoSchemeHandler : NSObject <WKURLSchemeHandler>
@@ -449,6 +642,8 @@ int32_t hemo_webview_recv_rpc(
 
     NSData *bodyData = nil;
     NSString *mimeStr = nil;
+
+    // 1. Check in-memory registered assets first.
     pthread_mutex_lock(&g_asset_mutex);
     HemoAssetEntry *cur = g_assets_head;
     while (cur != NULL) {
@@ -462,7 +657,34 @@ int32_t hemo_webview_recv_rpc(
         cur = cur->next;
     }
     pthread_mutex_unlock(&g_asset_mutex);
+
+    NSString *normStr = [NSString stringWithUTF8String:norm];
     free(norm);
+
+    // 2. Fall back to Contents/Resources/web/ or ./web/dist/ with strict root containment.
+    if (!bodyData && normStr.length > 0) {
+        NSString *root = hemo_resolve_asset_root();
+        if (root.length > 0) {
+            NSString *rel = [normStr hasPrefix:@"/"] ? [normStr substringFromIndex:1] : normStr;
+            if (rel.length == 0) rel = @"index.html";
+            NSString *cand = [[root stringByAppendingPathComponent:rel] stringByStandardizingPath];
+            NSString *rootPrefix = [root hasSuffix:@"/"] ? root : [root stringByAppendingString:@"/"];
+            NSFileManager *fm = [NSFileManager defaultManager];
+            BOOL isDir = NO;
+            if (([cand isEqualToString:root] || [cand hasPrefix:rootPrefix]) &&
+                [fm fileExistsAtPath:cand isDirectory:&isDir] && !isDir) {
+                bodyData = [NSData dataWithContentsOfFile:cand];
+                mimeStr = hemo_mime_for_path(cand);
+            } else if (rel.pathExtension.length == 0) {
+                // SPA fallback for extensionless client-side routes.
+                NSString *idx = [root stringByAppendingPathComponent:@"index.html"];
+                if ([fm fileExistsAtPath:idx isDirectory:&isDir] && !isDir) {
+                    bodyData = [NSData dataWithContentsOfFile:idx];
+                    mimeStr = @"text/html; charset=utf-8";
+                }
+            }
+        }
+    }
 
     if (!bodyData) {
         NSData *notFound = [@"Not Found" dataUsingEncoding:NSUTF8StringEncoding];
@@ -504,7 +726,575 @@ int32_t hemo_webview_recv_rpc(
 @end
 
 // ============================================================================
-// Main controller owning window, WKWebView, pending replies, and menus
+// Forward declarations for Main Controller + Native Menu-Bar NSPopover
+// ============================================================================
+
+@class HemoWebViewController;
+@class HemoStatusPopoverController;
+
+static HemoWebViewController *g_controller = nil;
+
+static BOOL hemo_is_installed_in_applications(void) {
+    NSBundle *bundle = NSBundle.mainBundle;
+    if (![bundle.bundleIdentifier isEqualToString:@"io.hemogoblin.app"]) return NO;
+    NSString *parent = bundle.bundlePath.stringByResolvingSymlinksInPath.stringByDeletingLastPathComponent;
+    NSString *userApps = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"];
+    return [parent isEqualToString:@"/Applications"] ||
+           [parent hasPrefix:@"/Applications/"] ||
+           [parent isEqualToString:userApps] ||
+           [parent hasPrefix:[userApps stringByAppendingString:@"/"]];
+}
+
+// ============================================================================
+// Fast Native Menu-Bar NSPopover (~15 MiB while WKWebView is closed)
+// ============================================================================
+
+@interface HemoPopoverContentController : NSViewController
+@property(nonatomic, weak) HemoStatusPopoverController *owner;
+@property(nonatomic, strong) NSDictionary *stateDict;
+@property(nonatomic, strong) NSStackView *rootStack;
+@property(nonatomic, strong) NSView *statusDot;
+@property(nonatomic, strong) NSTextField *statusLabel;
+@property(nonatomic, strong) NSPopUpButton *profilePopup;
+@property(nonatomic, strong) NSStackView *attentionStack;
+@property(nonatomic, strong) NSStackView *serversStack;
+@property(nonatomic, strong) NSTextField *errorSummaryLabel;
+@property(nonatomic, strong) NSButton *urlCopyButton;
+@property(nonatomic, strong) NSSwitch *loginSwitch;
+@property(nonatomic, strong) NSTextField *loginLabel;
+@property(nonatomic, copy) NSString *mcpUrl;
+@property(nonatomic, strong) NSMutableArray<NSString *> *profileNames;
+@property(nonatomic, strong) NSMutableArray<NSString *> *serverIds;
+@property(nonatomic, strong) NSMutableArray<NSDictionary *> *attentionItems;
+- (void)applyState:(NSDictionary *)dict;
+@end
+
+@interface HemoStatusPopoverController : NSObject <NSPopoverDelegate>
+@property(nonatomic, strong) NSStatusItem *statusItem;
+@property(nonatomic, strong) NSImage *normalIcon;
+@property(nonatomic, strong) NSImage *alertIcon;
+@property(nonatomic, strong) NSPopover *popover;
+@property(nonatomic, strong) HemoPopoverContentController *contentVC;
+@property(nonatomic, strong) NSDictionary *latestState;
+- (void)install;
+- (void)updateFromJsonString:(NSString *)jsonStr;
+- (void)closePopover;
+@end
+
+@implementation HemoPopoverContentController
+
+- (void)loadView {
+    NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 320, 360)];
+    bg.material = NSVisualEffectMaterialPopover;
+    bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    bg.state = NSVisualEffectStateActive;
+    self.view = bg;
+
+    self.profileNames = [NSMutableArray new];
+    self.serverIds = [NSMutableArray new];
+    self.attentionItems = [NSMutableArray new];
+
+    NSStackView *stack = [NSStackView stackViewWithViews:@[]];
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeLeading;
+    stack.spacing = 10.0;
+    stack.edgeInsets = NSEdgeInsetsMake(12.0, 14.0, 12.0, 14.0);
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [bg addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:bg.topAnchor],
+        [stack.bottomAnchor constraintEqualToAnchor:bg.bottomAnchor],
+        [stack.leadingAnchor constraintEqualToAnchor:bg.leadingAnchor],
+        [stack.trailingAnchor constraintEqualToAnchor:bg.trailingAnchor],
+        [stack.widthAnchor constraintEqualToConstant:320.0],
+    ]];
+    self.rootStack = stack;
+
+    // 1. Header row: status dot + title + profile popup
+    NSStackView *header = [NSStackView stackViewWithViews:@[]];
+    header.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    header.alignment = NSLayoutAttributeCenterY;
+    header.spacing = 8.0;
+    header.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSView *dot = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 8, 8)];
+    dot.wantsLayer = YES;
+    dot.layer.cornerRadius = 4.0;
+    dot.layer.backgroundColor = [NSColor systemGreenColor].CGColor;
+    dot.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [dot.widthAnchor constraintEqualToConstant:8.0],
+        [dot.heightAnchor constraintEqualToConstant:8.0],
+    ]];
+    self.statusDot = dot;
+
+    NSTextField *lbl = [NSTextField labelWithString:@"Starting gateway…"];
+    lbl.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
+    lbl.lineBreakMode = NSLineBreakByTruncatingTail;
+    [lbl setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    self.statusLabel = lbl;
+
+    NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    popup.controlSize = NSControlSizeSmall;
+    popup.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
+    popup.target = self;
+    popup.action = @selector(onProfileChanged:);
+    [popup addItemWithTitle:@"Default"];
+    self.profilePopup = popup;
+
+    [header addArrangedSubview:dot];
+    [header addArrangedSubview:lbl];
+    [header addArrangedSubview:popup];
+    [stack addArrangedSubview:header];
+    [header.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-28.0].active = YES;
+
+    // 2. Needs Attention section (hidden when empty)
+    NSStackView *attStack = [NSStackView stackViewWithViews:@[]];
+    attStack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    attStack.alignment = NSLayoutAttributeLeading;
+    attStack.spacing = 6.0;
+    attStack.hidden = YES;
+    self.attentionStack = attStack;
+    [stack addArrangedSubview:attStack];
+    [attStack.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-28.0].active = YES;
+
+    // 3. Divider
+    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSZeroRect];
+    sep1.boxType = NSBoxSeparator;
+    [stack addArrangedSubview:sep1];
+    [sep1.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-28.0].active = YES;
+
+    // 4. Quick server / account switches
+    NSStackView *srvStack = [NSStackView stackViewWithViews:@[]];
+    srvStack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    srvStack.alignment = NSLayoutAttributeLeading;
+    srvStack.spacing = 6.0;
+    self.serversStack = srvStack;
+    [stack addArrangedSubview:srvStack];
+    [srvStack.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-28.0].active = YES;
+
+    // 5. Recent error summary (hidden when nil)
+    NSTextField *errLbl = [NSTextField wrappingLabelWithString:@""];
+    errLbl.font = [NSFont systemFontOfSize:11.0];
+    errLbl.textColor = [NSColor systemRedColor];
+    errLbl.maximumNumberOfLines = 2;
+    errLbl.hidden = YES;
+    self.errorSummaryLabel = errLbl;
+    [stack addArrangedSubview:errLbl];
+    [errLbl.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-28.0].active = YES;
+
+    // 6. Divider
+    NSBox *sep2 = [[NSBox alloc] initWithFrame:NSZeroRect];
+    sep2.boxType = NSBoxSeparator;
+    [stack addArrangedSubview:sep2];
+    [sep2.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-28.0].active = YES;
+
+    // 7. Quick action row: Copy MCP URL + Open Hemogoblin
+    NSStackView *actionsRow = [NSStackView stackViewWithViews:@[]];
+    actionsRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    actionsRow.distribution = NSStackViewDistributionFillEqually;
+    actionsRow.spacing = 8.0;
+
+    NSButton *copyBtn = [NSButton buttonWithTitle:@"Copy MCP URL" target:self action:@selector(onCopyUrl:)];
+    copyBtn.bezelStyle = NSBezelStyleRounded;
+    copyBtn.controlSize = NSControlSizeRegular;
+    self.urlCopyButton = copyBtn;
+
+    NSButton *openBtn = [NSButton buttonWithTitle:@"Open Hemogoblin" target:self action:@selector(onOpenWindow:)];
+    openBtn.bezelStyle = NSBezelStyleRounded;
+    openBtn.keyEquivalent = @"\r";
+    openBtn.controlSize = NSControlSizeRegular;
+
+    [actionsRow addArrangedSubview:copyBtn];
+    [actionsRow addArrangedSubview:openBtn];
+    [stack addArrangedSubview:actionsRow];
+    [actionsRow.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-28.0].active = YES;
+
+    // 8. Footer row: Open at Login switch + Quit
+    NSStackView *footer = [NSStackView stackViewWithViews:@[]];
+    footer.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    footer.alignment = NSLayoutAttributeCenterY;
+    footer.spacing = 8.0;
+
+    NSSwitch *loginSw = [[NSSwitch alloc] initWithFrame:NSZeroRect];
+    loginSw.controlSize = NSControlSizeMini;
+    loginSw.target = self;
+    loginSw.action = @selector(onToggleLogin:);
+    self.loginSwitch = loginSw;
+
+    NSTextField *loginLbl = [NSTextField labelWithString:@"Open at Login"];
+    loginLbl.font = [NSFont systemFontOfSize:12.0];
+    [loginLbl setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    self.loginLabel = loginLbl;
+
+    NSButton *quitBtn = [NSButton buttonWithTitle:@"Quit ⌘Q" target:self action:@selector(onQuit:)];
+    quitBtn.bezelStyle = NSBezelStyleInline;
+    quitBtn.bordered = NO;
+    quitBtn.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
+    quitBtn.contentTintColor = [NSColor secondaryLabelColor];
+
+    [footer addArrangedSubview:loginSw];
+    [footer addArrangedSubview:loginLbl];
+    [footer addArrangedSubview:quitBtn];
+    [stack addArrangedSubview:footer];
+    [footer.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-28.0].active = YES;
+
+    if (self.stateDict) {
+        [self applyState:self.stateDict];
+    }
+}
+
+- (void)applyState:(NSDictionary *)dict {
+    self.stateDict = dict;
+    if (!self.isViewLoaded) return;
+
+    BOOL listening = [dict[@"listening"] boolValue];
+    NSInteger activeTools = [dict[@"active_tools"] integerValue];
+    NSInteger attentionCount = [dict[@"needs_attention_count"] integerValue];
+    NSString *url = [dict[@"mcp_url"] isKindOfClass:[NSString class]] ? dict[@"mcp_url"] : @"";
+    self.mcpUrl = url;
+    self.urlCopyButton.enabled = (url.length > 0);
+
+    if (!listening) {
+        self.statusDot.layer.backgroundColor = [NSColor systemRedColor].CGColor;
+        self.statusLabel.stringValue = @"Gateway offline";
+    } else if (attentionCount > 0) {
+        self.statusDot.layer.backgroundColor = [NSColor systemOrangeColor].CGColor;
+        self.statusLabel.stringValue = [NSString stringWithFormat:@"Online · %ld %@ · %ld alert%@",
+            (long)activeTools, activeTools == 1 ? @"tool" : @"tools",
+            (long)attentionCount, attentionCount == 1 ? @"" : @"s"];
+    } else {
+        self.statusDot.layer.backgroundColor = [NSColor systemGreenColor].CGColor;
+        self.statusLabel.stringValue = [NSString stringWithFormat:@"Online · %ld %@",
+            (long)activeTools, activeTools == 1 ? @"tool" : @"tools"];
+    }
+
+    // Profiles popup
+    [self.profilePopup removeAllItems];
+    [self.profileNames removeAllObjects];
+    NSArray *profiles = [dict[@"profiles"] isKindOfClass:[NSArray class]] ? dict[@"profiles"] : @[];
+    NSString *activeProf = [dict[@"default_profile"] isKindOfClass:[NSString class]] ? dict[@"default_profile"] : @"default";
+    NSInteger selectedIdx = 0;
+    if (profiles.count == 0) {
+        [self.profilePopup addItemWithTitle:@"Default"];
+        [self.profileNames addObject:@"default"];
+    } else {
+        for (NSUInteger i = 0; i < profiles.count; i++) {
+            NSDictionary *p = profiles[i];
+            if (![p isKindOfClass:[NSDictionary class]]) continue;
+            NSString *pname = [p[@"name"] isKindOfClass:[NSString class]] ? p[@"name"] : @"default";
+            NSString *disp = [p[@"display_name"] isKindOfClass:[NSString class]] && [p[@"display_name"] length] > 0
+                ? p[@"display_name"] : pname;
+            [self.profilePopup addItemWithTitle:disp];
+            [self.profileNames addObject:pname];
+            if ([pname isEqualToString:activeProf]) {
+                selectedIdx = (NSInteger)(self.profileNames.count - 1);
+            }
+        }
+    }
+    if (selectedIdx >= 0 && selectedIdx < (NSInteger)self.profilePopup.numberOfItems) {
+        [self.profilePopup selectItemAtIndex:selectedIdx];
+    }
+
+    // Needs Attention banners (up to 3)
+    for (NSView *v in [self.attentionStack.arrangedSubviews copy]) {
+        [self.attentionStack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    [self.attentionItems removeAllObjects];
+    NSArray *att = [dict[@"attention"] isKindOfClass:[NSArray class]] ? dict[@"attention"] : @[];
+    NSUInteger shownAtt = 0;
+    for (NSDictionary *item in att) {
+        if (![item isKindOfClass:[NSDictionary class]] || shownAtt >= 3) break;
+        [self.attentionItems addObject:item];
+        NSString *title = [item[@"title"] isKindOfClass:[NSString class]] ? item[@"title"] : @"Action needed";
+        NSString *action = [item[@"action"] isKindOfClass:[NSString class]] ? item[@"action"] : @"restart";
+        NSString *btnTitle = [action isEqualToString:@"sign_in"] ? @"Sign in"
+            : [action isEqualToString:@"fix_path"] ? @"Fix"
+            : [action isEqualToString:@"review_schema"] ? @"Review"
+            : @"Restart";
+
+        NSStackView *row = [NSStackView stackViewWithViews:@[]];
+        row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        row.alignment = NSLayoutAttributeCenterY;
+        row.spacing = 6.0;
+
+        NSTextField *tLbl = [NSTextField labelWithString:title];
+        tLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+        tLbl.textColor = [NSColor systemOrangeColor];
+        tLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+        [tLbl setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+        NSButton *actBtn = [NSButton buttonWithTitle:btnTitle target:self action:@selector(onAttentionAction:)];
+        actBtn.bezelStyle = NSBezelStyleRounded;
+        actBtn.controlSize = NSControlSizeSmall;
+        actBtn.tag = (NSInteger)shownAtt;
+
+        [row addArrangedSubview:tLbl];
+        [row addArrangedSubview:actBtn];
+        [self.attentionStack addArrangedSubview:row];
+        [row.widthAnchor constraintEqualToAnchor:self.attentionStack.widthAnchor].active = YES;
+        shownAtt++;
+    }
+    self.attentionStack.hidden = (shownAtt == 0);
+
+    // Quick server switches (up to 8)
+    for (NSView *v in [self.serversStack.arrangedSubviews copy]) {
+        [self.serversStack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    [self.serverIds removeAllObjects];
+    NSArray *servers = [dict[@"servers"] isKindOfClass:[NSArray class]] ? dict[@"servers"] : @[];
+    if (servers.count == 0) {
+        NSTextField *empty = [NSTextField labelWithString:@"No connections configured yet."];
+        empty.font = [NSFont systemFontOfSize:11.5];
+        empty.textColor = [NSColor secondaryLabelColor];
+        [self.serversStack addArrangedSubview:empty];
+    } else {
+        NSUInteger maxRows = servers.count > 8 ? 8 : servers.count;
+        for (NSUInteger i = 0; i < maxRows; i++) {
+            NSDictionary *srv = servers[i];
+            if (![srv isKindOfClass:[NSDictionary class]]) continue;
+            NSString *sid = [srv[@"id"] isKindOfClass:[NSString class]] ? srv[@"id"] : @"";
+            NSString *sname = [srv[@"name"] isKindOfClass:[NSString class]] ? srv[@"name"] : sid;
+            NSString *acct = [srv[@"account"] isKindOfClass:[NSString class]] ? srv[@"account"] : nil;
+            NSString *st = [srv[@"status"] isKindOfClass:[NSString class]] ? srv[@"status"] : @"stopped";
+            BOOL enabled = [srv[@"enabled"] boolValue];
+            [self.serverIds addObject:sid];
+
+            NSStackView *row = [NSStackView stackViewWithViews:@[]];
+            row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+            row.alignment = NSLayoutAttributeCenterY;
+            row.spacing = 8.0;
+
+            NSView *sdot = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 7, 7)];
+            sdot.wantsLayer = YES;
+            sdot.layer.cornerRadius = 3.5;
+            sdot.translatesAutoresizingMaskIntoConstraints = NO;
+            [NSLayoutConstraint activateConstraints:@[
+                [sdot.widthAnchor constraintEqualToConstant:7.0],
+                [sdot.heightAnchor constraintEqualToConstant:7.0],
+            ]];
+            if ([st isEqualToString:@"connected"]) {
+                sdot.layer.backgroundColor = [NSColor systemGreenColor].CGColor;
+            } else if ([st isEqualToString:@"error"] || [st isEqualToString:@"needs_auth"]) {
+                sdot.layer.backgroundColor = [NSColor systemOrangeColor].CGColor;
+            } else if ([st isEqualToString:@"starting"] || [st isEqualToString:@"authorizing"]) {
+                sdot.layer.backgroundColor = [NSColor systemBlueColor].CGColor;
+            } else {
+                sdot.layer.backgroundColor = [NSColor tertiaryLabelColor].CGColor;
+            }
+
+            NSString *display = (acct.length > 0)
+                ? [NSString stringWithFormat:@"%@ · %@", sname, acct]
+                : sname;
+            NSTextField *nameLbl = [NSTextField labelWithString:display];
+            nameLbl.font = [NSFont systemFontOfSize:12.0];
+            nameLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+            [nameLbl setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+            NSSwitch *sw = [[NSSwitch alloc] initWithFrame:NSZeroRect];
+            sw.controlSize = NSControlSizeMini;
+            sw.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+            sw.tag = (NSInteger)(self.serverIds.count - 1);
+            sw.target = self;
+            sw.action = @selector(onToggleServer:);
+
+            [row addArrangedSubview:sdot];
+            [row addArrangedSubview:nameLbl];
+            [row addArrangedSubview:sw];
+            [self.serversStack addArrangedSubview:row];
+            [row.widthAnchor constraintEqualToAnchor:self.serversStack.widthAnchor].active = YES;
+        }
+    }
+
+    // Recent error summary
+    NSString *recentErr = [dict[@"recent_error"] isKindOfClass:[NSString class]] ? dict[@"recent_error"] : nil;
+    if (recentErr.length > 0) {
+        self.errorSummaryLabel.stringValue = recentErr;
+        self.errorSummaryLabel.hidden = NO;
+    } else {
+        self.errorSummaryLabel.hidden = YES;
+    }
+
+    // Open at Login status synced with SMAppService
+    int32_t loginSt = hemo_macos_open_at_login_status();
+    if (loginSt < 0) {
+        self.loginSwitch.enabled = NO;
+        self.loginSwitch.state = NSControlStateValueOff;
+        self.loginLabel.stringValue = @"Move to Applications for Login";
+        self.loginLabel.textColor = [NSColor secondaryLabelColor];
+    } else {
+        self.loginSwitch.enabled = YES;
+        self.loginSwitch.state = (loginSt == 1) ? NSControlStateValueOn : NSControlStateValueOff;
+        self.loginLabel.stringValue = (loginSt == 2) ? @"Allow Open at Login…" : @"Open at Login";
+        self.loginLabel.textColor = [NSColor labelColor];
+    }
+}
+
+- (void)onProfileChanged:(NSPopUpButton *)sender {
+    NSInteger idx = sender.indexOfSelectedItem;
+    if (idx < 0 || idx >= (NSInteger)self.profileNames.count) return;
+    NSString *pname = self.profileNames[(NSUInteger)idx];
+    hemo_rpc_enqueue_json_object(@{
+        @"method": @"update_settings",
+        @"params": @{@"default_profile": pname},
+    });
+}
+
+- (void)onToggleServer:(NSSwitch *)sender {
+    NSInteger idx = sender.tag;
+    if (idx < 0 || idx >= (NSInteger)self.serverIds.count) return;
+    NSString *sid = self.serverIds[(NSUInteger)idx];
+    BOOL enabled = (sender.state == NSControlStateValueOn);
+    hemo_rpc_enqueue_json_object(@{
+        @"method": @"toggle_server",
+        @"params": @{@"id": sid, @"enabled": @(enabled)},
+    });
+}
+
+- (void)onAttentionAction:(NSButton *)sender {
+    NSInteger idx = sender.tag;
+    if (idx < 0 || idx >= (NSInteger)self.attentionItems.count) return;
+    NSDictionary *item = self.attentionItems[(NSUInteger)idx];
+    NSString *action = [item[@"action"] isKindOfClass:[NSString class]] ? item[@"action"] : @"";
+    NSString *sid = [item[@"server_id"] isKindOfClass:[NSString class]] ? item[@"server_id"] : @"";
+    [self.owner closePopover];
+    if ([action isEqualToString:@"sign_in"] && sid.length > 0) {
+        hemo_rpc_enqueue_json_object(@{
+            @"method": @"start_oauth",
+            @"params": @{@"server_id": sid, @"open_browser": @YES},
+        });
+    } else if ([action isEqualToString:@"restart"] && sid.length > 0) {
+        hemo_rpc_enqueue_json_object(@{
+            @"method": @"restart_server",
+            @"params": @{@"id": sid},
+        });
+    } else {
+        hemo_webview_open();
+        NSString *tab = [action isEqualToString:@"review_schema"] ? @"tools" : @"connections";
+        NSString *navJson = [NSString stringWithFormat:@"{\"event\":\"navigate\",\"payload\":{\"tab\":\"%@\",\"action\":null}}", tab];
+        NSData *d = [navJson dataUsingEncoding:NSUTF8StringEncoding];
+        if (d) hemo_webview_emit_event((const uint8_t *)d.bytes, d.length);
+    }
+}
+
+- (void)onCopyUrl:(id)sender {
+    (void)sender;
+    if (self.mcpUrl.length == 0) return;
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    [pb clearContents];
+    [pb setString:self.mcpUrl forType:NSPasteboardTypeString];
+    self.urlCopyButton.title = @"Copied ✓";
+    __weak HemoPopoverContentController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        if (weakSelf) weakSelf.urlCopyButton.title = @"Copy MCP URL";
+    });
+}
+
+- (void)onOpenWindow:(id)sender {
+    (void)sender;
+    [self.owner closePopover];
+    hemo_webview_open();
+}
+
+- (void)onToggleLogin:(NSSwitch *)sender {
+    BOOL enable = (sender.state == NSControlStateValueOn);
+    (void)hemo_macos_set_open_at_login(enable ? 1 : 0);
+    if (self.stateDict) [self applyState:self.stateDict];
+    // Notify WebView Settings to stay in sync.
+    hemo_rpc_enqueue_json_object(@{
+        @"method": @"update_settings",
+        @"params": @{@"open_at_login": @(enable)},
+    });
+}
+
+- (void)onQuit:(id)sender {
+    (void)sender;
+    [self.owner closePopover];
+    hemo_webview_stop();
+}
+
+@end
+
+@implementation HemoStatusPopoverController
+
+- (void)install {
+    if (self.statusItem) return;
+    self.statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+    self.normalIcon = hemo_create_menubar_template_icon(NO);
+    self.alertIcon = hemo_create_menubar_template_icon(YES) ?: self.normalIcon;
+    self.statusItem.button.image = self.normalIcon;
+    [self.statusItem.button setAccessibilityLabel:@"Hemogoblin"];
+    self.statusItem.button.target = self;
+    self.statusItem.button.action = @selector(togglePopover:);
+    [self.statusItem.button sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp];
+
+    self.contentVC = [[HemoPopoverContentController alloc] init];
+    self.contentVC.owner = self;
+
+    self.popover = [[NSPopover alloc] init];
+    self.popover.behavior = NSPopoverBehaviorTransient;
+    self.popover.animates = YES;
+    self.popover.contentViewController = self.contentVC;
+    self.popover.delegate = self;
+}
+
+- (void)togglePopover:(id)sender {
+    (void)sender;
+    if (self.popover.isShown) {
+        [self.popover performClose:nil];
+        return;
+    }
+    NSStatusBarButton *btn = self.statusItem.button;
+    if (!btn) return;
+    if (self.latestState) {
+        [self.contentVC applyState:self.latestState];
+    }
+    [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
+    [self.popover.contentViewController.view.window makeKeyWindow];
+}
+
+- (void)closePopover {
+    if (self.popover.isShown) {
+        [self.popover performClose:nil];
+    }
+}
+
+- (void)updateFromJsonString:(NSString *)jsonStr {
+    NSData *data = [jsonStr dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return;
+    NSError *err = nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+    if (![parsed isKindOfClass:[NSDictionary class]] || err != nil) return;
+    NSDictionary *dict = (NSDictionary *)parsed;
+    self.latestState = dict;
+
+    BOOL listening = [dict[@"listening"] boolValue];
+    NSInteger attention = [dict[@"needs_attention_count"] integerValue];
+    NSInteger activeTools = [dict[@"active_tools"] integerValue];
+    self.statusItem.button.image = (!listening || attention > 0) ? self.alertIcon : self.normalIcon;
+    NSString *tip = !listening
+        ? @"Hemogoblin · Offline"
+        : (attention > 0
+            ? [NSString stringWithFormat:@"Hemogoblin · Online · %ld %@ · %ld alert%@",
+                (long)activeTools, activeTools == 1 ? @"tool" : @"tools",
+                (long)attention, attention == 1 ? @"" : @"s"]
+            : [NSString stringWithFormat:@"Hemogoblin · Online · %ld %@",
+                (long)activeTools, activeTools == 1 ? @"tool" : @"tools"]);
+    self.statusItem.button.toolTip = tip;
+    [self.statusItem.button setAccessibilityValue:tip];
+
+    if (self.contentVC.isViewLoaded) {
+        [self.contentVC applyState:dict];
+    }
+}
+
+@end
+
+// ============================================================================
+// Main controller owning window, WKWebView, pending replies, menus & popover
 // ============================================================================
 
 typedef void (^HemoReplyBlock)(id _Nullable result, NSString * _Nullable errorMessage);
@@ -515,6 +1305,7 @@ typedef void (^HemoReplyBlock)(id _Nullable result, NSString * _Nullable errorMe
 @property(nonatomic, strong, nullable) HemoTrackedWindow *window;
 @property(nonatomic, strong, nullable) NSVisualEffectView *visualEffectView;
 @property(nonatomic, strong, nullable) HemoTrackedWebView *webView;
+@property(nonatomic, strong, nullable) HemoStatusPopoverController *statusPopover;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, HemoReplyBlock> *pendingReplies;
 @property(nonatomic, strong) NSMutableArray<NSString *> *earlyEvents;
 @property(nonatomic, copy, nullable) NSString *allowedDevOrigin;
@@ -534,18 +1325,19 @@ typedef void (^HemoReplyBlock)(id _Nullable result, NSString * _Nullable errorMe
 @property(nonatomic) BOOL menusInstalled;
 
 - (void)installMainMenu;
+- (void)applyCurrentAppearance;
+- (void)applyDockPolicy;
 - (void)openWithConfig:(HemoWebViewConfig)cfg;
 - (void)closeWindowAndTeardown;
 - (void)deliverReply:(uint64_t)reqId ok:(BOOL)ok payloadData:(nullable NSData *)data;
 - (void)emitEventString:(NSString *)rawPayload;
 - (void)evalRawJavaScript:(NSString *)script;
+- (void)openSettings:(nullable id)sender;
 - (void)quitApp:(nullable id)sender;
 @end
 
-static HemoWebViewController *g_controller = nil;
-
 static NSColor *hemo_color_from_rgba(uint32_t rgba) {
-    if (rgba == 0) rgba = 0x141416FFu;
+    if (rgba == 0) rgba = 0x0C0D0FFFu;
     CGFloat r = (CGFloat)((rgba >> 24) & 0xFFu) / 255.0;
     CGFloat g = (CGFloat)((rgba >> 16) & 0xFFu) / 255.0;
     CGFloat b = (CGFloat)((rgba >> 8) & 0xFFu) / 255.0;
@@ -572,7 +1364,6 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     NSString *arr = [[NSString alloc] initWithData:encoded encoding:NSUTF8StringEncoding];
     if (!arr || arr.length < 2) return @"\"\"";
     NSString *inner = [arr substringWithRange:NSMakeRange(1, arr.length - 2)];
-    // Escape U+2028 / U+2029 for maximum JS parser compatibility.
     inner = [inner stringByReplacingOccurrencesOfString:@"\u2028" withString:@"\\u2028"];
     inner = [inner stringByReplacingOccurrencesOfString:@"\u2029" withString:@"\\u2029"];
     return inner;
@@ -593,9 +1384,24 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     if (self.menusInstalled) return;
     NSMenu *mainMenu = [[NSMenu alloc] initWithTitle:@""];
 
-    // 1. Application menu (Cmd+Q)
+    // 1. Application menu (About, Settings Cmd+,, Hide, Quit Cmd+Q)
     NSMenuItem *appMenuItem = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
     NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Hemogoblin"];
+
+    NSMenuItem *aboutItem = [[NSMenuItem alloc] initWithTitle:@"About Hemogoblin"
+                                                       action:@selector(orderFrontStandardAboutPanel:)
+                                                keyEquivalent:@""];
+    [appMenu addItem:aboutItem];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *settingsItem = [[NSMenuItem alloc] initWithTitle:@"Settings…"
+                                                          action:@selector(openSettings:)
+                                                   keyEquivalent:@","];
+    settingsItem.target = self;
+    settingsItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    [appMenu addItem:settingsItem];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+
     NSMenuItem *hideItem = [[NSMenuItem alloc] initWithTitle:@"Hide Hemogoblin"
                                                       action:@selector(hide:)
                                                keyEquivalent:@"h"];
@@ -607,6 +1413,10 @@ static NSString *hemo_json_string_literal(NSString *raw) {
                                                  keyEquivalent:@"h"];
     hideOthers.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
     [appMenu addItem:hideOthers];
+
+    [appMenu addItem:[[NSMenuItem alloc] initWithTitle:@"Show All"
+                                                action:@selector(unhideAllApplications:)
+                                         keyEquivalent:@""]];
     [appMenu addItem:[NSMenuItem separatorItem]];
 
     NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit Hemogoblin"
@@ -618,7 +1428,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     appMenuItem.submenu = appMenu;
     [mainMenu addItem:appMenuItem];
 
-    // 2. File menu (Cmd+W -> FirstResponder performClose:)
+    // 2. File menu (Close Window Cmd+W)
     NSMenuItem *fileMenuItem = [[NSMenuItem alloc] initWithTitle:@"File" action:nil keyEquivalent:@""];
     NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
     NSMenuItem *closeItem = [[NSMenuItem alloc] initWithTitle:@"Close Window"
@@ -629,7 +1439,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     fileMenuItem.submenu = fileMenu;
     [mainMenu addItem:fileMenuItem];
 
-    // 3. Edit menu (all target nil -> FirstResponder chain -> WKWebView)
+    // 3. Edit menu (nil target -> First Responder chain -> WKWebView/NSWindow)
     NSMenuItem *editMenuItem = [[NSMenuItem alloc] initWithTitle:@"Edit" action:nil keyEquivalent:@""];
     NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
 
@@ -696,6 +1506,10 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     [winMenu addItem:[[NSMenuItem alloc] initWithTitle:@"Zoom"
                                                 action:@selector(performZoom:)
                                          keyEquivalent:@""]];
+    [winMenu addItem:[NSMenuItem separatorItem]];
+    [winMenu addItem:[[NSMenuItem alloc] initWithTitle:@"Bring All to Front"
+                                                action:@selector(arrangeInFront:)
+                                         keyEquivalent:@""]];
     winMenuItem.submenu = winMenu;
     [mainMenu addItem:winMenuItem];
 
@@ -704,8 +1518,100 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     self.menusInstalled = YES;
 }
 
+- (void)applyCurrentAppearance {
+    int32_t mode = atomic_load(&g_appearance_mode);
+    NSAppearance *app = nil;
+    NSColor *bg = nil;
+    if (mode == 1) {
+        app = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        bg = hemo_color_from_rgba(0x0C0D0FFFu);
+    } else if (mode == 2) {
+        app = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        bg = hemo_color_from_rgba(0xFFFFFFFEu);
+    } else {
+        app = nil; // Follow macOS System appearance
+        NSAppearanceName best = [NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[
+            NSAppearanceNameDarkAqua, NSAppearanceNameAqua
+        ]];
+        bg = [best isEqualToString:NSAppearanceNameAqua]
+            ? hemo_color_from_rgba(0xFFFFFFFEu)
+            : hemo_color_from_rgba(0x0C0D0FFFu);
+    }
+    NSApp.appearance = app;
+    if (self.window) {
+        self.window.appearance = app;
+        self.window.backgroundColor = bg;
+    }
+    if (self.webView) {
+        self.webView.underPageBackgroundColor = bg;
+    }
+}
+
+- (void)applyDockPolicy {
+    BOOL isOpen = (atomic_load(&g_window_open) != 0);
+    BOOL hideDock = (atomic_load(&g_hide_dock_when_closed) != 0);
+    NSApplicationActivationPolicy want = (!isOpen && hideDock)
+        ? NSApplicationActivationPolicyAccessory
+        : NSApplicationActivationPolicyRegular;
+    if (NSApp.activationPolicy != want) {
+        [NSApp setActivationPolicy:want];
+    }
+}
+
+- (void)openSettings:(nullable id)sender {
+    (void)sender;
+    if (!self.window) {
+        HemoWebViewConfig cfg = hemo_webview_default_config();
+        [self openWithConfig:cfg];
+    } else {
+        [self.window makeKeyAndOrderFront:nil];
+        [NSApp activate];
+    }
+    [self emitEventString:@"{\"event\":\"navigate\",\"payload\":{\"tab\":\"settings\",\"action\":null}}"];
+}
+
+- (void)handleReopenEvent:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
+    (void)event;
+    (void)reply;
+    if (!self.window) {
+        HemoWebViewConfig cfg = hemo_webview_default_config();
+        [self openWithConfig:cfg];
+    } else {
+        if (self.window.miniaturized) [self.window deminiaturize:nil];
+        [self.window makeKeyAndOrderFront:nil];
+        [NSApp activate];
+    }
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    (void)sender;
+    if (!flag || !self.window) {
+        HemoWebViewConfig cfg = hemo_webview_default_config();
+        [self openWithConfig:cfg];
+    } else {
+        [self.window makeKeyAndOrderFront:nil];
+        [NSApp activate];
+    }
+    return YES;
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    (void)notification;
+    NSAppleEventDescriptor *ev = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
+    if (ev != nil &&
+        ev.eventID == kAEOpenApplication &&
+        [ev paramDescriptorForKeyword:keyAEPropData].enumCodeValue == keyAELaunchedAsLogInItem) {
+        atomic_store(&g_login_launch, 1);
+    }
+}
+
 - (void)openWithConfig:(HemoWebViewConfig)cfg {
     [self installMainMenu];
+
+    // Ensure Dock icon is visible when main window is open.
+    if (NSApp.activationPolicy != NSApplicationActivationPolicyRegular) {
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    }
 
     if (self.window != nil) {
         if (self.window.miniaturized) [self.window deminiaturize:nil];
@@ -752,7 +1658,18 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     window.backgroundColor = bgColor;
     window.delegate = self;
 
-    if (!cfg.follow_system_appearance) {
+    // Remember user's last window geometry across closes and launches.
+    BOOL restoredFrame = [window setFrameUsingName:@"HemogoblinMainWindow"];
+    [window setFrameAutosaveName:@"HemogoblinMainWindow"];
+
+    int32_t appMode = atomic_load(&g_appearance_mode);
+    if (appMode == 1) {
+        window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    } else if (appMode == 2) {
+        window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        bgColor = hemo_color_from_rgba(0xFFFFFFFEu);
+        window.backgroundColor = bgColor;
+    } else if (!cfg.follow_system_appearance) {
         window.appearance = [NSAppearance appearanceNamed:
             cfg.dark_appearance ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
     }
@@ -830,7 +1747,9 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     self.webView = webView;
     atomic_store(&g_window_open, 1);
 
-    [window center];
+    if (!restoredFrame) {
+        [window center];
+    }
     [window makeKeyAndOrderFront:nil];
     [window makeFirstResponder:webView];
     if (cfg.activate_on_open) {
@@ -847,7 +1766,6 @@ static NSString *hemo_json_string_literal(NSString *raw) {
         [webView loadRequest:[NSURLRequest requestWithURL:appURL]];
     }
 
-    // Safety fallback reveal if navigation stalls (e.g. unreachable dev server).
     __weak HemoWebViewController *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)),
                    dispatch_get_main_queue(), ^{
@@ -899,6 +1817,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
 - (void)closeWindowAndTeardown {
     if (self.isClosing || (!self.window && !self.webView)) {
         atomic_store(&g_window_open, 0);
+        [self applyDockPolicy];
         return;
     }
     self.isClosing = YES;
@@ -925,6 +1844,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
         }
     }
     self.isClosing = NO;
+    [self applyDockPolicy];
 }
 
 // ============================================================================
@@ -957,9 +1877,9 @@ static NSString *hemo_json_string_literal(NSString *raw) {
             win.delegate = nil;
             [win makeFirstResponder:nil];
             win.contentView = [[NSView alloc] initWithFrame:NSZeroRect];
-            // Let AppKit finish its own close/performClose unwind before releasing win.
             dispatch_async(dispatch_get_main_queue(), ^{
                 (void)win;
+                [g_controller applyDockPolicy];
             });
         }
     }
@@ -1094,7 +2014,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
 - (void)deliverReply:(uint64_t)reqId ok:(BOOL)ok payloadData:(nullable NSData *)data {
     NSNumber *key = @(reqId);
     HemoReplyBlock block = self.pendingReplies[key];
-    if (!block) return; // Already aborted on window close.
+    if (!block) return; // Internal popover RPC or already aborted on window close.
     [self.pendingReplies removeObjectForKey:key];
     atomic_fetch_add(&g_rpcs_replied, 1);
 
@@ -1159,6 +2079,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
 - (void)quitApp:(nullable id)sender {
     (void)sender;
     atomic_store(&g_quit_requested, 1);
+    [self.statusPopover closePopover];
     [self closeWindowAndTeardown];
     hemo_rpc_signal_shutdown();
     [NSApp stop:nil];
@@ -1195,15 +2116,16 @@ static void hemo_on_main_sync(dispatch_block_t block) {
 }
 
 HemoWebViewConfig hemo_webview_default_config(void) {
+    int32_t mode = atomic_load(&g_appearance_mode);
     HemoWebViewConfig cfg = {
         .title = "Hemogoblin",
-        .width = 1080.0,
-        .height = 720.0,
-        .min_width = 720.0,
-        .min_height = 480.0,
-        .bg_rgba = 0x141416FFu,
-        .dark_appearance = true,
-        .follow_system_appearance = false,
+        .width = 1120.0,
+        .height = 740.0,
+        .min_width = 760.0,
+        .min_height = 500.0,
+        .bg_rgba = (mode == 2) ? 0xFFFFFFFEu : 0x0C0D0FFFu,
+        .dark_appearance = (mode != 2),
+        .follow_system_appearance = (mode == 0),
         .use_vibrancy = true,
         .use_draws_background_kvc = true,
         .load_blank_on_close = true,
@@ -1227,11 +2149,87 @@ int32_t hemo_webview_init(void) {
             }
             NSApp.delegate = g_controller;
             [g_controller installMainMenu];
+            [NSAppleEventManager.sharedAppleEventManager
+                setEventHandler:g_controller
+                    andSelector:@selector(handleReopenEvent:reply:)
+                  forEventClass:kCoreEventClass
+                     andEventID:kAEReopenApplication];
             hemo_rpc_reset_queue();
             atomic_store(&g_quit_requested, 0);
         });
         return 0;
     }
+}
+
+int32_t hemo_webview_set_appearance(const uint8_t *mode, size_t mode_len) {
+    if (mode == NULL || mode_len == 0) return -1;
+    @autoreleasepool {
+        NSString *s = [[[NSString alloc] initWithBytes:mode length:mode_len encoding:NSUTF8StringEncoding]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].lowercaseString;
+        int32_t next = 1;
+        if ([s isEqualToString:@"system"]) {
+            next = 0;
+        } else if ([s isEqualToString:@"light"]) {
+            next = 2;
+        } else if ([s isEqualToString:@"dark"]) {
+            next = 1;
+        } else {
+            return -1;
+        }
+        atomic_store(&g_appearance_mode, next);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                [g_controller applyCurrentAppearance];
+            }
+        });
+        return 0;
+    }
+}
+
+int32_t hemo_webview_set_hide_dock_when_closed(int32_t enabled) {
+    atomic_store(&g_hide_dock_when_closed, enabled != 0 ? 1 : 0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            [g_controller applyDockPolicy];
+        }
+    });
+    return 0;
+}
+
+int32_t hemo_webview_install_status_popover(void) {
+    @autoreleasepool {
+        hemo_on_main_sync(^{
+            if (!g_controller) {
+                [NSApplication sharedApplication];
+                g_controller = [[HemoWebViewController alloc] init];
+                NSApp.delegate = g_controller;
+                [g_controller installMainMenu];
+            }
+            if (!g_controller.statusPopover) {
+                g_controller.statusPopover = [[HemoStatusPopoverController alloc] init];
+            }
+            [g_controller.statusPopover install];
+        });
+        return 0;
+    }
+}
+
+int32_t hemo_webview_update_popover(const uint8_t *json, size_t len) {
+    if (json == NULL || len == 0) return -1;
+    @autoreleasepool {
+        NSString *str = [[NSString alloc] initWithBytes:json length:len encoding:NSUTF8StringEncoding];
+        if (!str) return -1;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                [g_controller.statusPopover updateFromJsonString:str];
+            }
+        });
+        return 0;
+    }
+}
+
+int32_t hemo_webview_was_login_launch(void) {
+    return atomic_load(&g_login_launch);
 }
 
 int32_t hemo_webview_open_with_config(const HemoWebViewConfig *cfg) {
@@ -1416,8 +2414,6 @@ int32_t hemo_webview_verify_menus(uint32_t *out_menu_mask, uint32_t *out_target_
                 if (checks[i].checkFirstResponder) {
                     id target = [NSApp targetForAction:checks[i].sel to:nil from:nil];
                     if (target == nil && g_controller.window != nil) {
-                        // When launched headlessly behind another active app, NSApp.keyWindow may be nil;
-                        // check the window's own firstResponder chain too so we can distinguish app focus vs menu wiring.
                         NSResponder *r = g_controller.window.firstResponder ?: (NSResponder *)g_controller.window;
                         while (r != nil) {
                             if ([r respondsToSelector:checks[i].sel]) {
@@ -1500,9 +2496,6 @@ int32_t hemo_webview_send_key_equivalent(const char *chars, uint32_t modifiers) 
                     return;
                 }
             } else {
-                // In headless/background test runs, NSApp.keyWindow is nil, so mainMenu's
-                // FirstResponder (nil target) dispatch would drop the action. Resolve the
-                // matching menu item and dispatch its exact selector to win.firstResponder.
                 NSMenuItem *mi = hemo_find_menu_item_for_key(NSApp.mainMenu, charsNoMods, flags);
                 if (mi && mi.action != NULL) {
                     id target = mi.target;
@@ -1530,4 +2523,158 @@ int32_t hemo_webview_send_key_equivalent(const char *chars, uint32_t modifiers) 
         }
     });
     return result;
+}
+
+// ============================================================================
+// Native macOS Desktop Helpers (NSOpenPanel, Finder, Applications, SMAppService)
+// ============================================================================
+
+int64_t hemo_macos_pick_folder(
+    const uint8_t *title,
+    size_t title_len,
+    const uint8_t *default_path,
+    size_t default_len,
+    uint8_t *out_buf,
+    size_t out_cap
+) {
+    if (!out_buf || out_cap == 0) return -2;
+    @autoreleasepool {
+        NSString *titleStr = (title && title_len > 0)
+            ? [[NSString alloc] initWithBytes:title length:title_len encoding:NSUTF8StringEncoding]
+            : @"Choose folder";
+        NSString *defStr = (default_path && default_len > 0)
+            ? [[NSString alloc] initWithBytes:default_path length:default_len encoding:NSUTF8StringEncoding]
+            : nil;
+        __block int64_t written = -1;
+        hemo_on_main_sync(^{
+            @autoreleasepool {
+                NSOpenPanel *panel = [NSOpenPanel openPanel];
+                panel.title = titleStr ?: @"Choose folder";
+                panel.prompt = @"Select";
+                panel.canChooseFiles = NO;
+                panel.canChooseDirectories = YES;
+                panel.allowsMultipleSelection = NO;
+                panel.canCreateDirectories = YES;
+                if (defStr.length > 0) {
+                    panel.directoryURL = [NSURL fileURLWithPath:defStr];
+                }
+                NSModalResponse resp = [panel runModal];
+                if (resp != NSModalResponseOK || panel.URL == nil) {
+                    written = -1;
+                    return;
+                }
+                NSData *utf8 = [panel.URL.path dataUsingEncoding:NSUTF8StringEncoding];
+                if (!utf8 || utf8.length > out_cap) {
+                    written = -2;
+                    return;
+                }
+                if (utf8.length > 0) {
+                    memcpy(out_buf, utf8.bytes, utf8.length);
+                }
+                written = (int64_t)utf8.length;
+            }
+        });
+        return written;
+    }
+}
+
+int32_t hemo_macos_reveal_in_finder(const uint8_t *path, size_t path_len) {
+    if (!path || path_len == 0) return -1;
+    @autoreleasepool {
+        NSString *p = [[NSString alloc] initWithBytes:path length:path_len encoding:NSUTF8StringEncoding];
+        if (!p || p.length == 0) return -1;
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *target = p;
+        if (![fm fileExistsAtPath:target]) {
+            target = [target stringByDeletingLastPathComponent];
+        }
+        if (![fm fileExistsAtPath:target]) return -1;
+        NSURL *url = [NSURL fileURLWithPath:target];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
+        });
+        return 0;
+    }
+}
+
+int32_t hemo_macos_is_in_applications(void) {
+    @autoreleasepool {
+        return hemo_is_installed_in_applications() ? 1 : 0;
+    }
+}
+
+int64_t hemo_macos_move_to_applications(uint8_t *out_buf, size_t out_cap) {
+    @autoreleasepool {
+        if (hemo_is_installed_in_applications()) {
+            return 0;
+        }
+        NSBundle *bundle = NSBundle.mainBundle;
+        NSString *srcPath = bundle.bundlePath;
+        if (!srcPath || ![srcPath.lowercaseString hasSuffix:@".app"]) {
+            return -1;
+        }
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *appName = srcPath.lastPathComponent;
+        NSString *destDir = [fm isWritableFileAtPath:@"/Applications"]
+            ? @"/Applications"
+            : [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"];
+        NSError *err = nil;
+        if (![fm createDirectoryAtPath:destDir withIntermediateDirectories:YES attributes:nil error:&err]) {
+            return -1;
+        }
+        NSString *destPath = [destDir stringByAppendingPathComponent:appName];
+        if ([fm fileExistsAtPath:destPath]) {
+            if (![fm removeItemAtPath:destPath error:&err]) {
+                return -1;
+            }
+        }
+        if (![fm copyItemAtPath:srcPath toPath:destPath error:&err]) {
+            return -1;
+        }
+        NSData *utf8 = [destPath dataUsingEncoding:NSUTF8StringEncoding];
+        if (!utf8 || !out_buf || utf8.length > out_cap) {
+            return -1;
+        }
+        if (utf8.length > 0) {
+            memcpy(out_buf, utf8.bytes, utf8.length);
+        }
+        return (int64_t)utf8.length;
+    }
+}
+
+int32_t hemo_macos_open_at_login_status(void) {
+    @autoreleasepool {
+        if (!hemo_is_installed_in_applications()) {
+            return -1;
+        }
+        SMAppServiceStatus st = SMAppService.mainAppService.status;
+        if (st == SMAppServiceStatusEnabled) return 1;
+        if (st == SMAppServiceStatusRequiresApproval) return 2;
+        return 0;
+    }
+}
+
+int32_t hemo_macos_set_open_at_login(int32_t enabled) {
+    @autoreleasepool {
+        if (!hemo_is_installed_in_applications()) {
+            return -1;
+        }
+        SMAppService *svc = SMAppService.mainAppService;
+        NSError *err = nil;
+        BOOL ok = enabled != 0
+            ? [svc registerAndReturnError:&err]
+            : [svc unregisterAndReturnError:&err];
+        if (!ok) {
+            if (svc.status == SMAppServiceStatusRequiresApproval) {
+                [SMAppService openSystemSettingsLoginItems];
+                return 2;
+            }
+            return -1;
+        }
+        if (enabled != 0 && svc.status == SMAppServiceStatusRequiresApproval) {
+            [SMAppService openSystemSettingsLoginItems];
+            return 2;
+        }
+        return 0;
+    }
 }

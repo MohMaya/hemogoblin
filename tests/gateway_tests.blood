@@ -488,21 +488,19 @@ test "A conflicting edit rolls back the tool switch and leaves both accounts unt
                 prompt_text: "help"
             })?
         }
-        let s = UiState.new(eng.snapshot_for_http(), [])
-        let revision = s.snapshot.catalog_revision
-        let off = s.snapshot.routes.tool_list[1].change(false)
-        let cmds = ui.Cmds.new<UiMsg>()
-        ui_update(mut s, .SetToolEnabled { change: off }, mut cmds)
-        assert s.snapshot.routes.context.active_tools == 1
+        let snap_before = eng.snapshot_for_http()
+        let revision = snap_before.catalog_revision
+        let off = snap_before.routes.tool_list[1].change(false)
         let external = load_config(path)?
         external.servers[0].name = "Edited elsewhere"
         save_config(path, external)?
-        flush_ui_actions(mut s, eng)
-        assert s.toast is .Some(note) && note.is_error && note.message.contains("Reload")
-        assert s.snapshot.catalog_revision == revision
-        assert s.snapshot.routes.context.active_tools == 2
-        assert s.snapshot.routes.tool_list[1].enabled
-        assert s.snapshot.routes.context.per_server[1].active_tool_count == 1
+        let res = try eng.set_tool_enabled(off)
+        assert res is .Err(note) && note.message.contains("Reload")
+        let snap_after = eng.snapshot_for_http()
+        assert snap_after.catalog_revision == revision
+        assert snap_after.routes.context.active_tools == 2
+        assert snap_after.routes.tool_list[1].enabled
+        assert snap_after.routes.context.per_server[1].active_tool_count == 1
         let saved = load_config(path)?
         assert saved.servers[0].name == "Edited elsewhere"
         assert saved.servers[1].filters.disabled_tools.is_empty()
@@ -545,27 +543,18 @@ for line in sys.stdin:
         defer eng.release()
         eng.connect_server("work")
         std.sync.Shared.with_mutex(eng.state) { mut st => st.desktop_worker = true }
-        let s = UiState.new(eng.snapshot_for_http(), [])
-        assert s.snapshot.statuses.get_view("work") is .Some(.Error { missing_command: true, .. })
-        let cmds = ui.Cmds.new<UiMsg>()
-        ui_update(mut s, .SelectServer { id: "work" }, mut cmds)
-        let w = ui.Scene.open<UiMsg>(512, 1120.0, 720.0)
-        let sh = ui.FakeShell {}
-        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
-        let form = ui.key("root").child("shell").child("content").child("srv_split").child("srv_detail").child("err_banner").child("repair")
-        assert w.slab.v.decl.find(form.child("command")).is_some()
-        ui_update(mut s, .EditCommand { id: "work", text: "also-missing-fixture" }, mut cmds)
-        ui_update(mut s, .SaveCommand { id: "work" }, mut cmds)
-        flush_ui_actions(mut s, eng)
-        assert s.command_error.is_some()
+        let snap0 = eng.snapshot_for_http()
+        assert snap0.statuses.get_view("work") is .Some(.Error { missing_command: true, .. })
+        let orig_transport = snap0.config.servers[0].transport.clone_val()
+        let bad_repair = CommandRepair { id: "work", original: orig_transport.clone_val(), replacement: "also-missing-fixture" }
+        assert (try eng.repair_command(bad_repair)).is_err()
         assert load_config(path)?.servers[0].transport is .Stdio { command, .. } && command == "missing-command-fixture"
         let stale = CommandRepair { id: "work", original: .Stdio { command: "missing-command-fixture" }, replacement: "python3" }
         assert (try eng.repair_command(stale)).is_err()
-        ui_update(mut s, .EditCommand { id: "work", text: "python3" }, mut cmds)
-        ui_update(mut s, .SaveCommand { id: "work" }, mut cmds)
-        flush_ui_actions(mut s, eng)
-        assert s.command_error.is_none() && s.command_repair.is_none()
-        assert s.snapshot.statuses.lookup("work") == .Some(.Starting)
+        let good_repair = CommandRepair { id: "work", original: orig_transport, replacement: "python3" }
+        eng.repair_command(good_repair)?
+        let snap1 = eng.snapshot_for_http()
+        assert snap1.statuses.lookup("work") == .Some(.Starting)
         let saved = load_config(path)?
         assert saved.servers[0].account == .Some("Team")
         assert saved.servers[0].transport is .Stdio { command, .. } && command == "python3"

@@ -25,7 +25,7 @@ priv fn pump_stdio_input(sink: std.sync.Sink<mcp.stdio.Input>, stop: std.sync.Sh
     }
 }
 
-pub fn serve_watched_stdio(eng: GatewayEngine, path: str) -> u8
+pub fn serve_watched_stdio(eng: GatewayEngine, path: str, profile: Option<str> = .None) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     let inbox = mcp.stdio.Inbox.new() catch {
         e => {
@@ -63,7 +63,7 @@ pub fn serve_watched_stdio(eng: GatewayEngine, path: str) -> u8
     }
     match move watch {
         .Ok(thread) => {
-            let rc = serve_gateway_stdio(eng, .Some(move inbox))
+            let rc = serve_gateway_stdio(eng, .Some(move inbox), profile)
             eng.request_stop()
             std.sys.Thread.join(move thread)
             rc
@@ -84,6 +84,7 @@ pub fn serve_watched_stdio(eng: GatewayEngine, path: str) -> u8
 pub fn serve_gateway_stdio(
     eng: GatewayEngine,
     move inbox: Option<mcp.stdio.Inbox> = .None,
+    profile: Option<str> = .None,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, ProcessMetricsSys } {
     defer { if move inbox is .Some(queue) { queue.release() } }
     let init_res = std.sync.Shared.with_mutex(eng.state) { mut st =>
@@ -93,7 +94,12 @@ pub fn serve_gateway_stdio(
         sess_cfg.resource_changes = .Notify
         sess_cfg.prompt_changes = .Notify
         try {
-            let cat = take_catalog(mut st)?
+            let cat = if profile.is_some() {
+                let b = build_profile_catalog_with_state(st.config, st.inventories, st.approved_tool_hashes, st.tool_usage, profile)?
+                b.catalog
+            } else {
+                take_catalog(mut st)?
+            }
             let sess = mcp.Session.new(move sess_cfg, move cat)?
             (sess, st.catalog_revision)
         }
@@ -111,7 +117,15 @@ pub fn serve_gateway_stdio(
         // Sync only after a catalog change.
         let (cur_rev, new_cat): (u64, Option<mcp.Catalog>) = std.sync.Shared.with_mutex(eng.state) { mut st =>
             if st.catalog_revision != synced_rev {
-                match try take_catalog(mut st) {
+                let cat_res: Result<mcp.Catalog, mcp.Error> = if profile.is_some() {
+                    match try build_profile_catalog_with_state(st.config, st.inventories, st.approved_tool_hashes, st.tool_usage, profile) {
+                        .Ok(b) => .Ok(b.catalog)
+                        .Err(e) => .Err(e)
+                    }
+                } else {
+                    try take_catalog(mut st)
+                }
+                match move cat_res {
                     .Ok(cat) => (st.catalog_revision, Option.Some(move cat))
                     .Err(_) => (synced_rev, Option.None)
                 }
@@ -146,7 +160,10 @@ pub fn serve_gateway_stdio(
             .CallTool { call } => {
                 let dbg_on = eng.is_debug_enabled()
                 let sp = DebugSpan.begin(dbg_on)
-                let res = eng.dispatch_tool_call(.Stdio, call.name, call.arguments_raw)
+                let res = match try eng.dispatch_profile_tool_call_checked(.Stdio, profile, call.name, call.arguments_raw) {
+                    .Ok(r) => r
+                    .Err(ue) => mcp.Tool.Result.error(ue.message)
+                }
                 let failed = res.is_error()
                 let _ = session.reply_tool(call.id, move res)
                 if dbg_on {

@@ -20,6 +20,7 @@ pub struct ConfigError {
 /// Visual theme preference for the native desktop UI.
 @derive(Copy, Eq, Show)
 pub enum ThemeMode {
+    System
     Dark
     Light
 }
@@ -963,14 +964,18 @@ pub fn expand_env_map(m: Map<str, str>) -> Map<str, str> needs { std.sys.Env } {
 
 priv fn cfg_theme_to_str(t: ThemeMode) -> str {
     match t {
+        .System => "system"
         .Dark => "dark"
         .Light => "light"
     }
 }
 
 priv fn cfg_parse_theme(s: str) -> ThemeMode {
-    let lower = std.text.ascii_lower_str(s.trim())
-    if lower == "light" { .Light } else { .Dark }
+    match std.text.ascii_lower_str(s.trim()) {
+        "system" => .System
+        "light" => .Light
+        _ => .Dark
+    }
 }
 
 priv fn cfg_profile_mode_to_str(m: ProfileMode) -> str {
