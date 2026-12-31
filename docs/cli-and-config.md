@@ -1,0 +1,172 @@
+# CLI, Endpoints & Configuration
+
+## Quickstart
+
+```bash
+# 1. Launch the native macOS desktop UI + shared daemon (default)
+hemogoblin
+# (Pass --web on macOS or run `hemogoblin` on Linux for the tokenized browser UI)
+
+# 2. Discover installed AI clients and preview a comment-preserving migration diff
+hemogoblin clients list
+hemogoblin clients connect cursor           # dry-run diff preview
+hemogoblin clients connect cursor --write   # writes 0600 .bak backup, migrates servers, connects Cursor
+hemogoblin clients backups                  # list timestamped backups
+hemogoblin clients restore <backup-path>    # 1-click restore
+
+# 3. Check live daemon health, run diagnostics, inspect logs, or restart cleanly
+hemogoblin status
+hemogoblin doctor
+hemogoblin logs --lines 50
+hemogoblin restart
+
+# 4. Run headless or bridge a stdio client to a specific profile
+hemogoblin serve --config hemogoblin.toml --port 7420
+hemogoblin stdio --profile compact
+
+# 5. Manage OAuth 2.1 sessions from the terminal
+hemogoblin auth status
+hemogoblin auth login linear_work --no-browser
+hemogoblin auth refresh linear_work
+hemogoblin auth logout linear_work
+
+# 6. Install ~/.local/bin/hemogoblin symlink pointing to the current binary
+hemogoblin install-cli
+```
+
+## Commands & Flags
+
+```text
+COMMANDS:
+  ui           Launch the native macOS WKWebView UI + daemon (default; uses --web on Linux)
+  serve        Run the headless Streamable HTTP MCP gateway + 0600 Unix IPC daemon
+  stdio        Bridge stdin/stdout MCP JSON-RPC to the running daemon (auto-starts daemon)
+  status       Show live daemon status, PID, RSS, endpoint, and server health
+  doctor       Diagnose config, 0600 permissions, OAuth store, PATH, CLI symlink, and AI clients
+  logs         Show recent structured daemon/debug log lines (--lines N, default 50)
+  restart      Restart the running daemon cleanly for this config directory
+  clients      Inspect, connect/migrate, disconnect, list backups, or restore AI client configs (9 clients)
+  import       Import MCP servers from OpenCode, Claude, Cursor, VS Code, Codex, Windsurf, Zed, Antigravity
+  auth         Manage OAuth 2.1 authentication (status | login <id> | logout <id> | refresh <id>)
+  inspect      Show configured servers and RSS offline (add --connect to probe live upstreams)
+  init         Write a starter hemogoblin.toml configuration file
+  install-cli  Install ~/.local/bin/hemogoblin symlink pointing to this executable
+
+OPTIONS (accepted before or after subcommand; --flag=value supported):
+  --config PATH     Config file path (.toml or .json)
+  --host HOST       Override bind host (127.0.0.1, ::1, or 0.0.0.0 with bearer token)
+  --port PORT       Override bind port (default: 7420)
+  --profile NAME    Select a named client profile for `stdio` or `clients connect`
+  --web             Opt-in browser Control UI (prints tokenized http://127.0.0.1:<port>/?token=... URL)
+  --require-auth    Require Authorization: Bearer <token> even on loopback HTTP
+  --standalone      Run `stdio` as an isolated in-process gateway instead of bridging to the daemon
+  --json            Emit machine-readable JSON output
+  --debug           Enable detailed structured logging & profiling (or HEMOGOBLIN_DEBUG=1)
+  --debug-log PATH  Append NDJSON debug events to PATH (or HEMOGOBLIN_DEBUG_LOG=PATH)
+  --no-browser      With `auth login`, print a private link to open in your preferred browser profile
+  --connect         With `inspect`, start enabled servers and report tools, tokens, and errors
+  --from SOURCE     Import source: auto | opencode | claude | cursor | vscode | codex | windsurf | zed | antigravity
+  --file PATH       Specific client config JSON/TOML file to import or patch
+  --out PATH        Output path for `init`, `import`, or `install-cli`
+  --write           Apply changes in `import` or `clients connect`/`disconnect`
+  --overwrite       Overwrite existing file/server IDs in `init` or `import`
+  --lines N         Number of log lines to display in `logs` (default: 50)
+  --force           Replace an existing regular file in `install-cli`
+  -v, --version     Print version and exit
+  -h, --help        Print help text and exit
+```
+
+## HTTP Endpoints
+
+| Endpoint | Method | Purpose |
+| --- | --- | --- |
+| `/mcp` | `POST` | Streamable HTTP MCP endpoint for the default profile |
+| `/mcp/<profile>` | `POST` | Streamable HTTP MCP endpoint scoped to a named `[profiles.<profile>]` |
+| `/health` | `GET` | Lightweight health probe (status, port, RSS, debug flag, server/tool counts, revision) |
+| `/api/status` | `GET` | Full gateway status, self/peak/server RSS, context token savings, and traffic count |
+| `/api/debug/profile` | `GET` | Per-op latency (`avg`/`p50`/`p95`/`max`), heap allocs, buffer copies, RSS, and server stats *(requires `--debug`)* |
+| `/api/debug/events` | `GET` | Bounded newest-first redacted structured debug trace events *(requires `--debug`)* |
+| `/api/debug/reset` | `POST` | Clears buffered debug events and aggregated profiling histograms *(requires `--debug`)* |
+| `/api/control/rpc` | `POST` | Control-plane JSON RPC *(opt-in `--web` mode only; requires per-launch 256-bit bearer token)* |
+| `/api/control/events` | `GET` | Live control-plane SSE stream *(opt-in `--web` mode only; requires per-launch 256-bit bearer token)* |
+
+## Manual Client Setup
+
+In most cases use **Clients → Connect & migrate** in the desktop app or `hemogoblin clients connect <slug> --write` (supported slugs: `opencode`, `claude-desktop`, `claude-code`, `cursor`, `vscode`, `codex`, `windsurf`, `zed`, `antigravity`).
+
+For manual edits, point HTTP clients at `http://127.0.0.1:7420/mcp` (append `/<profile>` for a named profile) and `stdio` clients at `hemogoblin stdio` (add `"--profile", "<name>"` to bind a profile):
+
+```json
+// HTTP clients (OpenCode, Cursor, VS Code, Windsurf, Zed, Claude Code, Antigravity)
+{
+  "mcpServers": {
+    "hemogoblin": {
+      "url": "http://127.0.0.1:7420/mcp"
+    }
+  }
+}
+```
+
+```json
+// stdio clients (Claude Desktop — bridges into the running daemon over daemon.sock)
+{
+  "mcpServers": {
+    "hemogoblin": {
+      "command": "/Users/you/.local/bin/hemogoblin",
+      "args": ["stdio"]
+    }
+  }
+}
+```
+
+## Configuration (`hemogoblin.toml`)
+
+Hemogoblin reads `.toml` or `.json` files, checking `./hemogoblin.toml` first, then `~/Library/Application Support/Hemogoblin/hemogoblin.toml` on macOS or `~/.config/hemogoblin/hemogoblin.toml` on Linux. See [`examples/hemogoblin.example.toml`](../examples/hemogoblin.example.toml) for a full annotated sample. `${VAR}` placeholders expand from the process environment; unset variables remain literal.
+
+```toml
+schema_version = 1
+default_profile = "default"
+
+[gateway]
+host = "127.0.0.1"
+port = 7420
+endpoint = "/mcp"
+separator = "__"
+theme = "system"             # "system" | "dark" | "light"
+hot_reload = true
+auth_token_required = false  # true enforces Bearer auth even on 127.0.0.1
+hide_dock_when_closed = false
+
+[servers.filesystem]
+name = "Filesystem"
+enabled = true
+prefix = "fs"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+
+[servers.filesystem.filters]
+allow_tools = ["read_*", "list_*", "search_*"]
+deny_tools = ["delete_*", "write_*"]
+
+[servers.linear_work]
+name = "Linear"
+account = "Work"
+prefix = "linear_work"
+transport = "http"
+url = "https://mcp.linear.app/mcp"
+# oauth_client_metadata_url = "https://example.com/oauth-client.json"
+# oauth_redirect_port = 43123
+
+[profiles.coding]
+display_name = "Coding"
+mode = "explicit"
+servers = ["filesystem", "linear_work"]
+deny_tools = ["*_delete_*"]
+
+[profiles.compact]
+display_name = "Compact (Dynamic)"
+mode = "dynamic"             # exposes only hemo_search_tools + hemo_call_tool (~357 tok)
+```
+
+**Filter precedence:** `disabled_tools` and `deny_*` patterns always override `allow_*` patterns (`*` and `?` globs).
