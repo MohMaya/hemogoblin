@@ -3,7 +3,7 @@
 // Compile:
 //   clang -O2 -std=c23 -fobjc-arc -Wall -Wextra -Werror \
 //     native/macos_webview.m scripts/spike_webview.m \
-//     -framework AppKit -framework WebKit -o target/spike-webview
+//     -framework AppKit -framework WebKit -framework ServiceManagement -o target/spike-webview
 //
 // Modes:
 //   ./target/spike-webview                         # Interactive window (hemo://app/ or HEMOGOBLIN_DEV_UI)

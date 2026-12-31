@@ -693,6 +693,14 @@ pub fn GatewayEngine.dispatch_tool_call_checked(
         return mcp.Tool.Result.error(msg)
     }
 
+    if route.schema_changed {
+        let msg = "Tool '$public_name' is paused because its schema or description changed since last approval. Review and approve the change in Hemogoblin to resume."
+        let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+        record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), arguments_raw, msg, .Some(msg.clone()), .None, client_name)
+        if dbg_on { eng.record_debug("dispatch", "dispatch.tools_call", public_name, "error", dbg_sp.finish(), "schema_changed:blocked") }
+        return mcp.Tool.Result.error(msg)
+    }
+
     // Track per-tool usage for usage-aware pruning.
     let now_wall_ns = std.time.wall_ns()
     let now_ms: u64 = if now_wall_ns > 0 { (now_wall_ns / 1_000_000).to_u64() } else { 0u64 }

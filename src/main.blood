@@ -1839,7 +1839,8 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
             return 2u8
         }
         let bpath = parsed.positionals[2].clone()
-        match try restore_client_sync(bpath, .None) {
+        let bdir = default_client_backup_dir(home)
+        match try restore_client_sync(bpath, .None, .Some(bdir), .Some(home), .Some(".")) {
             .Ok(res) => {
                 std.sys.Stdio.eprintln("restored ${res.target_path} (${res.restored_bytes} bytes)")
                 return 0u8

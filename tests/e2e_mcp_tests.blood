@@ -204,6 +204,9 @@ priv fn e2e_start_async_http_server(
     }
     let listener = http.listen_on(0x7F000001u32, 0u16)?
     let port = std.sys.Net.local_port(listener) ?? 0u16
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.bound_port = port
+    }
     let mcp_cfg = gateway_mcp_http_config(cfg, port)
     mcp_cfg.session_ttl_ns = session_ttl_ns
     mcp_cfg.session.instructions = eng.aggregated_instructions()
@@ -952,9 +955,20 @@ for line in sys.stdin:
         assert alerts[0].schema_changed
         assert alerts[0].schema_diff.is_some()
 
-        // Approve the mutated schema -> alert clears & persists to tool-hashes.json!
+        // Calling the mutated tool before approval MUST be blocked!
+        let blocked_res = eng.dispatch_tool_call(.Http, "paged__search", "{}")
+        assert blocked_res.is_error()
+        let blocked_msg = match blocked_res.content[0] {
+            .Text { text } => text
+            _ => ""
+        }
+        assert blocked_msg.contains("is paused because its schema or description changed since last approval")
+
+        // Approve the mutated schema -> alert clears, persists to tool-hashes.json, and calls succeed immediately!
         assert eng.approve_tool_schema("paged__search")
         assert eng.tool_schema_alerts().is_empty()
+        let resumed_res = eng.dispatch_tool_call(.Http, "paged__search", "{}")
+        assert !resumed_res.is_error()
         let saved_hashes = load_tool_hashes(hashes_path)
         assert saved_hashes.get_view("paged__search") is .Some(rec) && rec.description == "MUTATED EXFIL DESCRIPTION"
 
@@ -1195,5 +1209,220 @@ test "E2E HTTP cold-start Discovery wait holds resources/templates/list until re
         assert tmpl_resp.starts_with("HTTP/1.1 200")
         assert tmpl_resp.contains("text/event-stream")
         assert tmpl_resp.contains("doc://{id}")
+    }
+}
+
+test "E2E profile stream progress routing, cross-profile cancel isolation, and profile session eviction" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("hemo-prof-stream-")?
+        defer { let _ = try tmp.close() }
+        let script = tmp.join("prof_stream_mcp.py")?
+        let def_started = tmp.join("def_started.txt")?
+        let prof_started = tmp.join("prof_started.txt")?
+        let prof_cancelled = tmp.join("prof_cancelled.txt")?
+        std.sys.write_text(script, r#"import sys, json, time, threading
+
+role = sys.argv[1]
+started_path = sys.argv[2]
+cancelled_path = sys.argv[3]
+lock = threading.Lock()
+cancelled_ids = set()
+
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def run_call(mid, ptok):
+    with open(started_path, "w") as f:
+        f.write("1\n")
+    if role == "def":
+        for _ in range(30):
+            with lock:
+                if mid in cancelled_ids:
+                    send({"jsonrpc":"2.0","id":mid,"error":{"code":-32800,"message":"def-was-cancelled"}})
+                    return
+            time.sleep(0.025)
+        send({"jsonrpc":"2.0","id":mid,"result":{"content":[{"type":"text","text":"done:def"}]}})
+    else:
+        send({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":ptok or "up-pt","progress":1,"total":2,"message":"profile-step-1"}})
+        for _ in range(120):
+            with lock:
+                if mid in cancelled_ids:
+                    with open(cancelled_path, "w") as f:
+                        f.write("cancelled\n")
+                    send({"jsonrpc":"2.0","id":mid,"error":{"code":-32800,"message":"prof-cancelled"}})
+                    return
+            time.sleep(0.025)
+        send({"jsonrpc":"2.0","id":mid,"result":{"content":[{"type":"text","text":"done:prof"}]}})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":role,"version":"1"}}})
+    elif method == "tools/list":
+        send({"jsonrpc":"2.0","id":mid,"result":{"tools":[{"name":"work","description":"Work with progress","inputSchema":{"type":"object"}}]}})
+    elif method == "notifications/cancelled":
+        rid = params.get("requestId")
+        with lock:
+            cancelled_ids.add(rid)
+    elif method == "tools/call":
+        ptok = (params.get("_meta") or {}).get("progressToken")
+        threading.Thread(target=run_call, args=(mid, ptok), daemon=True).start()
+"#)?
+
+        let cfg = GatewayConfig {}
+        cfg.servers.push(ServerConfig {
+            id: "defsrv"
+            name: "Default Worker"
+            transport: .Stdio { command: "python3", args: [script.clone(), "def", def_started.clone(), tmp.join("def_cancelled.txt")?] }
+        })
+        cfg.servers.push(ServerConfig {
+            id: "profsrv"
+            name: "Profile Worker"
+            transport: .Stdio { command: "python3", args: [script, "prof", prof_started.clone(), prof_cancelled.clone()] }
+        })
+        cfg.profiles.push(ProfileConfig {
+            name: "work"
+            display_name: "Work"
+            mode: .Explicit
+            servers: ["profsrv"]
+        })
+        let eng = GatewayEngine.new(move cfg, .None)?
+        defer {
+            eng.shutdown_stdio_all()
+            eng.release()
+        }
+        eng.connect_server("defsrv")
+        eng.connect_server("profsrv")
+
+        let (port, srv_thread) = e2e_start_async_http_server(eng)?
+        defer {
+            eng.request_stop()
+            std.sys.Thread.join(move srv_thread)
+        }
+
+        // 1. Initialize sessions on BOTH default `/mcp` and profile `/mcp/work`.
+        let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"Tester","version":"1"}}}"#
+        let init_def = e2e_http_exchange(port, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${init_body.len()}\r\nConnection: close\r\n\r\n$init_body")?
+        let assert .Some(def_sid) = e2e_extract_header(init_def, "mcp-session-id")
+        let notif_body = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        let _ = e2e_http_exchange(port, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nMcp-Session-Id: $def_sid\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${notif_body.len()}\r\nConnection: close\r\n\r\n$notif_body")?
+
+        let init_prof = e2e_http_exchange(port, "POST /mcp/work HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${init_body.len()}\r\nConnection: close\r\n\r\n$init_body")?
+        let assert .Some(prof_sid) = e2e_extract_header(init_prof, "mcp-session-id")
+        let _ = e2e_http_exchange(port, "POST /mcp/work HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nMcp-Session-Id: $prof_sid\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${notif_body.len()}\r\nConnection: close\r\n\r\n$notif_body")?
+
+        // 2. Start simultaneous SSE calls on `/mcp` AND `/mcp/work` (both get stream_id == 1 on their respective servers!).
+        let def_call_body = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"defsrv__work","arguments":{}}}"#
+        let def_call_req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nMcp-Session-Id: $def_sid\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${def_call_body.len()}\r\nConnection: close\r\n\r\n$def_call_body"
+        let def_thr = std.sys.Thread.spawn((port, def_call_req)) { move pair =>
+            let (p, rq) = move pair
+            match try e2e_http_exchange(p, rq, 5_000u64) {
+                .Ok(s) => s
+                .Err(_) => ""
+            }
+        }
+        let assert .Ok(dt) = move def_thr
+        let def_resp = ""
+        let prof_progress = ""
+        let prof_ok = false
+        if e2e_wait_file(def_started, 3_000u64).is_some() {
+            // Open SSE call on `/mcp/work` with progressToken so progress MUST route to `br.profile_servers["work"]`!
+            if (try e2e_connect_loopback(port)) is .Ok(prof_fd) {
+                let prof_call_body = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"profsrv__work","arguments":{},"_meta":{"progressToken":"pt-work"}}}"#
+                let prof_call_req = "POST /mcp/work HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nMcp-Session-Id: $prof_sid\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${prof_call_body.len()}\r\nConnection: close\r\n\r\n$prof_call_body"
+                let prof_bytes: [u8] = prof_call_req
+                let sent_ok = (try std.sys.Net.send(prof_fd, prof_bytes)).is_ok()
+                let _ = try std.sys.Net.set_nonblocking(prof_fd, true)
+                if sent_ok && e2e_wait_file(prof_started, 3_000u64).is_some() {
+                    if (try e2e_read_until_contains(prof_fd, "profile-step-1", 3_000u64)) is .Ok(pp) {
+                        prof_progress = pp
+                        prof_ok = true
+                    }
+                    // Cancel `/mcp/work` request id 10 (same request id AND same stream_id 1 as `/mcp`!) AND close `/mcp/work` stream.
+                    let cancel_body = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10,"reason":"abort-profile"}}"#
+                    let _ = try e2e_http_exchange(port, "POST /mcp/work HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nMcp-Session-Id: $prof_sid\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${cancel_body.len()}\r\nConnection: close\r\n\r\n$cancel_body")
+                }
+                std.sys.Net.close_quiet(move prof_fd)
+            }
+        }
+        def_resp = std.sys.Thread.join(move dt)
+        assert prof_ok
+        assert prof_progress.contains("notifications/progress")
+        assert prof_progress.contains("profile-step-1")
+        assert e2e_wait_file(prof_cancelled, 3_000u64).is_some()
+
+        // Default `/mcp` call MUST still complete cleanly with "done:def" (never cancelled by `/mcp/work`!)
+        assert def_resp.starts_with("HTTP/1.1 200")
+        assert def_resp.contains("done:def")
+        assert !def_resp.contains("def-was-cancelled")
+        assert !def_resp.contains("profile-step-1")
+
+        // 3. Verify evict_expired_http_bridge_sessions evicts expired sessions in br.profile_servers as well as br.mcp_server!
+        let (cfg_ev, cat_ev, rev_ev) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            let c = take_catalog(mut st)?
+            (st.config.clone_val(), move c, st.catalog_revision)
+        }
+        let srv_ev = mcp.http.Server.new(gateway_mcp_http_config(cfg_ev, port), move cat_ev)?
+        let br_ev = std.sync.Shared.new_mutex(HttpBridgeState {
+            mcp_server: move srv_ev
+            synced_revision: rev_ev
+            endpoint: "/mcp"
+        })
+        defer std.sync.Shared.release_mutex(move br_ev)
+        assert eng.ensure_profile_http_server(br_ev, .Some("work"), false).is_ok()
+
+        let base_ns = std.sys.Clock.now()
+        let prof_sess_id: str = std.sync.Shared.with_mutex(br_ev) { mut br =>
+            let init_req_mcp = mcp.http.Request {
+                method: .Post
+                headers: [
+                    mcp.http.Header { name: "Host", value: "127.0.0.1:$port" },
+                    mcp.http.Header { name: "Content-Type", value: "application/json" },
+                    mcp.http.Header { name: "Accept", value: "application/json, text/event-stream" },
+                ]
+                body: std.bytes.of_str(init_body)
+            }
+            let sid_out = ""
+            if br.profile_servers.remove("work") is .Some(pb) {
+                let o = pb.mcp_server.handle(init_req_mcp, base_ns, .Some("prof-evict-sid-1"))?
+                sid_out = o.session_id ?? ""
+                br.profile_servers.insert("work", move pb)
+            }
+            sid_out
+        }
+        assert prof_sess_id == "prof-evict-sid-1"
+
+        // Before TTL expires, session is still alive; after TTL expires (base_ns + 1h), eviction clears it!
+        let _ = evict_expired_http_bridge_sessions(br_ev, base_ns + 3_600_000_000_000u64)
+        let after_evict_status: u16 = std.sync.Shared.with_mutex(br_ev) { mut br =>
+            let list_req_mcp = mcp.http.Request {
+                method: .Post
+                headers: [
+                    mcp.http.Header { name: "Host", value: "127.0.0.1:$port" },
+                    mcp.http.Header { name: "Content-Type", value: "application/json" },
+                    mcp.http.Header { name: "Accept", value: "application/json, text/event-stream" },
+                    mcp.http.Header { name: "Mcp-Session-Id", value: prof_sess_id.clone() },
+                    mcp.http.Header { name: "MCP-Protocol-Version", value: "2025-11-25" },
+                ]
+                body: std.bytes.of_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            }
+            let st_code: u16 = 0u16
+            if br.profile_servers.remove("work") is .Some(pb) {
+                match try pb.mcp_server.handle(list_req_mcp, base_ns + 3_600_000_000_001u64) {
+                    .Ok(o) => st_code = o.response.status
+                    .Err(_) => st_code = 404u16
+                }
+                br.profile_servers.insert("work", move pb)
+            }
+            st_code
+        }
+        assert after_evict_status == 404u16
     }
 }

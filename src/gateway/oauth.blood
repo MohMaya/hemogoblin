@@ -581,9 +581,14 @@ pub fn parse_oauth_error_response(status: u16, body: str, context: str) -> OAuth
 
 priv fn oauth_extract_url_scheme_and_host(url: str) -> Option<(str, str)> {
     let trimmed = url.trim()
-    let (scheme, rest) = if trimmed.starts_with("https://") {
+    let low_prefix = if trimmed.len() >= 8u64 {
+        std.text.ascii_lower_str(trimmed[0..8u64].clone())
+    } else {
+        std.text.ascii_lower_str(trimmed)
+    }
+    let (scheme, rest) = if low_prefix.starts_with("https://") {
         ("https", trimmed[8..trimmed.len()].clone())
-    } else if trimmed.starts_with("http://") {
+    } else if low_prefix.starts_with("http://") {
         ("http", trimmed[7..trimmed.len()].clone())
     } else {
         return .None
@@ -739,12 +744,186 @@ pub fn is_loopback_http_endpoint(url: str) -> bool {
     }
 }
 
+priv fn oauth_is_valid_single_label_mdns(host: str) -> bool {
+    if !host.ends_with(".local") || host.len() <= 6u64 {
+        return false
+    }
+    let label = host[0..(host.len() - 6u64)].clone()
+    if label.is_empty() || label.contains(".") {
+        return false
+    }
+    if label == "metadata" || label == "instance-data" || label == "link-local" || label == "imds" {
+        return false
+    }
+    let lb: [u8] = label
+    if lb[0] == '-' || lb[lb.len() - 1u64] == '-' {
+        return false
+    }
+    for b in lb {
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !is_alnum && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn oauth_parse_hex_u16(s: str) -> Option<u16> {
+    let bytes: [u8] = s
+    if bytes.is_empty() || bytes.len() > 4u64 {
+        return .None
+    }
+    let val: u16 = 0u16
+    for b in bytes {
+        let d: u16 = if b >= '0' && b <= '9' {
+            (b - '0').to_u16()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u16()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u16()
+        } else {
+            return .None
+        }
+        val = (val << 4u16) | d
+    }
+    .Some(val)
+}
+
+priv fn oauth_strip_ip_brackets_and_zone(raw: str) -> str {
+    let s = std.text.ascii_lower_str(raw.trim())
+    let no_br = if s.starts_with("[") && s.ends_with("]") && s.len() >= 2u64 {
+        s[1..(s.len() - 1u64)].clone()
+    } else {
+        s
+    }
+    match try no_br.find_from("%", 0u64) {
+        .Ok(idx) => no_br[0..idx].clone()
+        .Err(_) => no_br
+    }
+}
+
+priv fn oauth_extract_ipv4_mapped_v6(ip_lower: str) -> Option<(u8, u8, u8, u8)> {
+    let tail = if ip_lower.starts_with("::ffff:") {
+        ip_lower[7..ip_lower.len()].clone()
+    } else if ip_lower.starts_with("0:0:0:0:0:ffff:") {
+        ip_lower[15..ip_lower.len()].clone()
+    } else {
+        return .None
+    }
+    if oauth_parse_strict_ipv4(tail) is .Some(v4) {
+        return .Some(v4)
+    }
+    if (try tail.find_from(":", 0u64)) is .Ok(colon) {
+        let hi_s = tail[0..colon].clone()
+        let lo_s = tail[(colon + 1u64)..tail.len()].clone()
+        if !lo_s.contains(":") {
+            match (oauth_parse_hex_u16(hi_s), oauth_parse_hex_u16(lo_s)) {
+                (.Some(hi), .Some(lo)) => return .Some((
+                    ((hi >> 8u16) & 0xFFu16).to_u8(),
+                    (hi & 0xFFu16).to_u8(),
+                    ((lo >> 8u16) & 0xFFu16).to_u8(),
+                    (lo & 0xFFu16).to_u8(),
+                ))
+                _ => ()
+            }
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `addr` is a cloud metadata, link-local, unspecified, or CGNAT IP literal
+/// that must NEVER be dialed even when loopback/LAN targets are permitted.
+pub fn oauth_is_blocked_metadata_or_link_local_ip(addr: str) -> bool {
+    let ip = oauth_strip_ip_brackets_and_zone(addr)
+    if ip.is_empty() { return true }
+    if oauth_parse_strict_ipv4(ip) is .Some((a, b, _, _)) {
+        return a == 0u8
+            || (a == 169u8 && b == 254u8)
+            || (a == 100u8 && b >= 64u8 && b <= 127u8)
+    }
+    if oauth_extract_ipv4_mapped_v6(ip) is .Some((a, b, _, _)) {
+        return a == 0u8
+            || (a == 169u8 && b == 254u8)
+            || (a == 100u8 && b >= 64u8 && b <= 127u8)
+    }
+    if ip == "::" || ip == "0:0:0:0:0:0:0:0" {
+        return true
+    }
+    // IPv6 link-local fe80::/10 (fe80..febf) and AWS IPv6 IMDS fd00:ec2::/32
+    if ip.starts_with("fe8") || ip.starts_with("fe9") || ip.starts_with("fea") || ip.starts_with("feb") {
+        return true
+    }
+    if ip.starts_with("fd00:ec2:") || ip.starts_with("fd00:0ec2:") {
+        return true
+    }
+    false
+}
+
+/// Returns `true` when `addr` is strictly a loopback IP (`127.0.0.0/8` or `::1`).
+pub fn oauth_is_loopback_ip(addr: str) -> bool {
+    let ip = oauth_strip_ip_brackets_and_zone(addr)
+    if ip == "::1" || ip == "0:0:0:0:0:0:0:1" {
+        return true
+    }
+    if oauth_parse_strict_ipv4(ip) is .Some((127u8, _, _, _)) {
+        return true
+    }
+    false
+}
+
+/// Returns `true` when `addr` is strictly loopback (`127.0.0.0/8`, `::1`) or RFC 1918 LAN
+/// (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) — never link-local/metadata/public.
+pub fn oauth_is_loopback_or_rfc1918_ip(addr: str) -> bool {
+    if oauth_is_blocked_metadata_or_link_local_ip(addr) {
+        return false
+    }
+    if oauth_is_loopback_ip(addr) {
+        return true
+    }
+    let ip = oauth_strip_ip_brackets_and_zone(addr)
+    match oauth_parse_strict_ipv4(ip) {
+        .Some((a, b, _, _)) => a == 10u8
+            || (a == 172u8 && b >= 16u8 && b <= 31u8)
+            || (a == 192u8 && b == 168u8)
+        .None => false
+    }
+}
+
+priv fn oauth_is_always_blocked_host(host: str) -> bool {
+    if host.is_empty() || host.ends_with(".") {
+        return true
+    }
+    if host == "metadata" || host == "metadata.goog" || host.ends_with(".internal") || host == "instance-data" {
+        return true
+    }
+    let bare = oauth_strip_ip_brackets_and_zone(host)
+    if oauth_is_blocked_metadata_or_link_local_ip(bare) {
+        return true
+    }
+    // Reject IPv4-mapped IPv6 literals and integer/hex IP obfuscations (e.g. 2852039166 / 0xa9fea9fe).
+    if bare.starts_with("::ffff:") || bare.starts_with("0:0:0:0:0:ffff:") {
+        return true
+    }
+    if !host.starts_with("[") && oauth_parse_strict_ipv4(host).is_none() {
+        let hb: [u8] = host
+        let last_dot: u64 = 0u64
+        for i in 0..hb.len() {
+            if hb[i] == '.' { last_dot = i + 1u64 }
+        }
+        let last_label = host[last_dot..host.len()].clone()
+        if oauth_is_all_digits(last_label) || last_label.starts_with("0x") {
+            return true
+        }
+    }
+    false
+}
+
 /// Per-server SSRF policy helper: returns `true` ONLY when `url` explicitly names a loopback
-/// host (`127.0.0.1`, `localhost`, `[::1]`) or an explicit RFC 1918 LAN IP / `.local` host.
-/// Always returns `false` for public hostnames (so remote HTTPS servers enforce strict
-/// dial-time `allow_http: false, allow_private_ips: false`) and ALWAYS returns `false` for
-/// cloud metadata / link-local endpoints (`169.254.169.254`, `169.254.x.x`, `[fe80::*]`,
-/// `[fd00:ec2::254]`, `metadata.google.internal`, `0.0.0.0`).
+/// host (`127.0.0.1`, `localhost`, `[::1]`), an explicit RFC 1918 LAN IP, or a single-label
+/// `.local` mDNS host (whose resolved IP is still filtered at dial time against metadata/link-local).
+/// Always returns `false` for public hostnames and ALWAYS returns `false` for cloud metadata /
+/// link-local / unspecified endpoints (`169.254.169.254`, `[fe80::*]`, `[fd00:ec2::254]`, `0.0.0.0`,
+/// `metadata.google.internal`, multi-label `*.local` bypasses like `169.254.169.254.local`).
 pub fn is_explicit_loopback_or_lan_url(url: str) -> bool {
     let .Some((scheme, host)) = oauth_extract_url_scheme_and_host(url) else {
         return false
@@ -752,17 +931,13 @@ pub fn is_explicit_loopback_or_lan_url(url: str) -> bool {
     if scheme != "http" && scheme != "https" {
         return false
     }
+    if oauth_is_always_blocked_host(host) {
+        return false
+    }
     if oauth_is_loopback_host(host) {
         return true
     }
-    // Never allow cloud metadata or link-local hosts.
-    if host == "0.0.0.0" || host == "[::]" || host.starts_with("[fe80") || host.starts_with("[fd00:ec2") {
-        return false
-    }
-    if host == "metadata" || host.ends_with(".internal") || host == "metadata.goog" {
-        return false
-    }
-    if host.ends_with(".local") && !host.starts_with(".") {
+    if oauth_is_valid_single_label_mdns(host) {
         return true
     }
     match oauth_parse_strict_ipv4(host) {
@@ -774,6 +949,73 @@ pub fn is_explicit_loopback_or_lan_url(url: str) -> bool {
         }
         .None => false
     }
+}
+
+/// Validates a `3xx` `Location` header value against SSRF policy so redirects to cloud metadata,
+/// link-local, or disallowed private/cleartext targets are always refused.
+pub fn oauth_validate_redirect_location(
+    req_url: str,
+    location: str,
+    allow_local: bool,
+    allowed_origin: Option<str> = .None,
+) -> Result<(), str> {
+    let loc = location.trim()
+    if loc.is_empty() {
+        return .Ok(())
+    }
+    let req_scheme = match oauth_extract_url_scheme_and_host(req_url) {
+        .Some((s, _)) => s
+        .None => "https"
+    }
+    let req_host = match oauth_extract_url_scheme_and_host(req_url) {
+        .Some((_, h)) => h
+        .None => ""
+    }
+    let candidate = if loc.starts_with("//") {
+        "$req_scheme:$loc"
+    } else if loc.contains("://") {
+        loc.clone()
+    } else {
+        // Relative redirect stays on the exact same origin.
+        return .Ok(())
+    }
+    let .Some((rscheme, rhost)) = oauth_extract_url_scheme_and_host(candidate) else {
+        return .Err("refused redirect to invalid or non-HTTP(S) URL '$loc'")
+    }
+    if oauth_is_always_blocked_host(rhost) {
+        return .Err("refused redirect to blocked metadata or link-local host '$rhost'")
+    }
+    if allowed_origin is .Some(orig) {
+        if is_loopback_http_endpoint(orig) {
+            if !oauth_is_loopback_host(rhost) && (rscheme != "https" || oauth_is_loopback_or_private_host(rhost)) {
+                return .Err("refused redirect from loopback origin to private/insecure host '$rhost'")
+            }
+            return .Ok(())
+        }
+        if is_explicit_loopback_or_lan_url(orig) {
+            let same_origin = origin_of_url(candidate) == origin_of_url(orig)
+            if !same_origin && (rscheme != "https" || oauth_is_loopback_or_private_host(rhost)) {
+                return .Err("refused cross-origin redirect to private/insecure host '$rhost'")
+            }
+            return .Ok(())
+        }
+        // Remote HTTPS origin: never redirect to cleartext HTTP or any private/loopback/LAN host.
+        if rscheme != "https" || oauth_is_loopback_or_private_host(rhost) {
+            return .Err("refused redirect from remote HTTPS origin to disallowed target '$loc'")
+        }
+        return .Ok(())
+    }
+    if !allow_local {
+        if rscheme != "https" || oauth_is_loopback_or_private_host(rhost) {
+            return .Err("refused redirect from remote origin to private or cleartext target '$loc'")
+        }
+        return .Ok(())
+    }
+    // Even for an explicitly local request, refuse redirecting from loopback into LAN/private hosts.
+    if oauth_is_loopback_host(req_host) && !oauth_is_loopback_host(rhost) && oauth_is_loopback_or_private_host(rhost) {
+        return .Err("refused redirect from loopback to non-loopback private host '$rhost'")
+    }
+    .Ok(())
 }
 
 /// Validates an OAuth discovery, registration, authorization, or token URL against SSRF.
@@ -837,125 +1079,289 @@ priv struct SafeClientState {
     slots: Vec<SafeClientSlot> = []
 }
 
-priv fn oauth_fetch_config_for_url(url: str) -> http.ClientFetchConfig {
-    if is_explicit_loopback_or_lan_url(url) {
-        http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    } else {
-        http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
+priv layer PinnedHostLookup(pinned: Vec<str>): http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let _ = host
+        pinned.clone()
+    }
+}
+
+priv fn oauth_allow_local_for_request(req_url: str, allowed_origin: Option<str>) -> bool {
+    match allowed_origin {
+        .Some(orig_url) => {
+            if is_loopback_http_endpoint(orig_url) {
+                is_loopback_http_endpoint(req_url)
+            } else if is_explicit_loopback_or_lan_url(orig_url) {
+                origin_of_url(req_url) == origin_of_url(orig_url) && is_explicit_loopback_or_lan_url(req_url)
+            } else {
+                false
+            }
+        }
+        .None => is_explicit_loopback_or_lan_url(req_url)
     }
 }
 
 priv fn oauth_safe_execute_one(
     req: http.ClientRequest,
+    allowed_origin: Option<str> = .None,
 ) -> http.ClientResponse
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
     fails { http.ClientError }
 {
-    let cfg = oauth_fetch_config_for_url(req.url)
-    provide { http.ClientFetch(cfg) } {
-        http.Client.execute(req)?
+    let req_method = req.method
+    let req_url = req.url.clone()
+    let .Some((_, host)) = oauth_extract_url_scheme_and_host(req_url) else {
+        fail http.ClientError.Request {
+            method: req_method
+            url: req_url
+            kind: .InvalidUrl { detail: "unsupported or malformed HTTP(S) URL" }
+        }
+    }
+    if oauth_is_always_blocked_host(host) {
+        fail http.ClientError.Request {
+            method: req_method
+            url: req_url
+            kind: .PrivateAddress { host: host.clone(), addr: host }
+        }
+    }
+
+    let allow_local = oauth_allow_local_for_request(req_url, allowed_origin)
+    let resp = if allow_local {
+        let bare = oauth_strip_ip_brackets_and_zone(host)
+        let is_literal = oauth_parse_strict_ipv4(bare).is_some() || bare.contains(":")
+        let safe_addrs: Vec<str> = []
+        if is_literal {
+            if oauth_is_blocked_metadata_or_link_local_ip(bare) {
+                fail http.ClientError.Request {
+                    method: req_method
+                    url: req_url
+                    kind: .PrivateAddress { host: host.clone(), addr: bare }
+                }
+            }
+            safe_addrs.push(bare)
+        } else {
+            let resolved = match try http.HostLookup.resolve(bare) {
+                .Ok(addrs) => addrs
+                .Err(fe) => fail http.ClientError.Request {
+                    method: req_method
+                    url: req_url
+                    kind: .Dns { host: bare, detail: "$fe" }
+                }
+            }
+            for addr in resolved {
+                if oauth_is_blocked_metadata_or_link_local_ip(addr) {
+                    fail http.ClientError.Request {
+                        method: req_method
+                        url: req_url
+                        kind: .PrivateAddress { host: host.clone(), addr: addr.clone() }
+                    }
+                }
+                if oauth_is_loopback_host(host) && !oauth_is_loopback_ip(addr) {
+                    fail http.ClientError.Request {
+                        method: req_method
+                        url: req_url
+                        kind: .PrivateAddress { host: host.clone(), addr: addr.clone() }
+                    }
+                }
+                if host.ends_with(".local") && !oauth_is_loopback_or_rfc1918_ip(addr) {
+                    fail http.ClientError.Request {
+                        method: req_method
+                        url: req_url
+                        kind: .PrivateAddress { host: host.clone(), addr: addr.clone() }
+                    }
+                }
+                safe_addrs.push(addr.clone())
+            }
+            if safe_addrs.is_empty() {
+                fail http.ClientError.Request {
+                    method: req_method
+                    url: req_url
+                    kind: .Dns { host: bare, detail: "no safe addresses resolved" }
+                }
+            }
+        }
+        provide {
+            PinnedHostLookup(safe_addrs),
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            http.Client.execute(req)?
+        }
+    } else {
+        provide {
+            http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }),
+        } {
+            http.Client.execute(req)?
+        }
+    }
+
+    // Never allow 3xx responses carrying Location headers pointing to blocked metadata,
+    // link-local, or disallowed private/cleartext targets.
+    if resp.status == 301u16 || resp.status == 302u16 || resp.status == 303u16 || resp.status == 307u16 || resp.status == 308u16 {
+        if resp.headers.get("location") is .Some(loc) {
+            if oauth_validate_redirect_location(req_url, loc, allow_local, allowed_origin) is .Err(detail) {
+                fail http.ClientError.Request {
+                    method: req_method
+                    url: req_url
+                    kind: .BadRedirect { detail }
+                }
+            }
+        }
+    }
+    resp
+}
+
+priv fn safe_client_mint_opened(
+    store: std.sync.Mutex<SafeClientState>,
+    move resp: http.ClientResponse,
+) -> http.OpenedResponse {
+    let handle = std.sync.Mutex.with(store) { mut st =>
+        let chosen: Option<u64> = .None
+        for i in 0..st.slots.len() {
+            if !st.slots[i].open {
+                chosen = .Some(i)
+                break
+            }
+        }
+        match chosen {
+            .Some(idx) => {
+                let g = st.slots[idx].gen
+                st.slots[idx].open = true
+                st.slots[idx].data = resp.body.clone()
+                st.slots[idx].pos = 0u64
+                http.BodyHandle.mint(st.cap, idx.to_u32(), g)
+            }
+            .None => {
+                let idx = st.slots.len()
+                st.slots.push(SafeClientSlot {
+                    gen: 1u32
+                    open: true
+                    data: resp.body.clone()
+                    pos: 0u64
+                })
+                http.BodyHandle.mint(st.cap, idx.to_u32(), 1u32)
+            }
+        }
+    }
+    http.OpenedResponse.new(resp.status, move resp.headers, move handle)
+}
+
+priv fn safe_client_read_body(
+    store: std.sync.Mutex<SafeClientState>,
+    handle: http.BodyHandle,
+    max_bytes: u64,
+) -> http.ClientBodyChunk fails { http.ClientError } {
+    let res: Result<http.ClientBodyChunk, http.ClientError> = std.sync.Mutex.with(store) { mut st =>
+        let .Some((slot_u32, gen)) = http.BodyHandle.parts(st.cap, handle) else {
+            return .Err(http.ClientError.Request {
+                method: .Get
+                url: ""
+                kind: .BodyRead { detail: "invalid body handle issuer" }
+            })
+        }
+        let idx = slot_u32.to_u64()
+        if idx >= st.slots.len() || !st.slots[idx].open || st.slots[idx].gen != gen {
+            return .Err(http.ClientError.Request {
+                method: .Get
+                url: ""
+                kind: .BodyRead { detail: "closed body handle" }
+            })
+        }
+        let total = st.slots[idx].data.len()
+        let pos = st.slots[idx].pos
+        if pos >= total {
+            return .Ok(http.ClientBodyChunk { data: [], done: true })
+        }
+        let rem = total - pos
+        let take = if max_bytes == 0u64 || max_bytes >= rem { rem } else { max_bytes }
+        let end = pos + take
+        let chunk = st.slots[idx].data.slice(pos, end)
+        st.slots[idx].pos = end
+        .Ok(http.ClientBodyChunk { data: move chunk, done: end >= total })
+    }
+    res?
+}
+
+priv fn safe_client_close_body(
+    store: std.sync.Mutex<SafeClientState>,
+    move handle: http.BodyHandle,
+) fails { http.ClientError } {
+    let cap = std.sync.Mutex.with(store) { mut st => st.cap }
+    let unpacked = http.BodyHandle.unpack(cap, move handle)
+    let .Some((slot_u32, gen)) = unpacked else {
+        fail http.ClientError.Request {
+            method: .Get
+            url: ""
+            kind: .BodyRead { detail: "invalid body handle issuer on close" }
+        }
+    }
+    std.sync.Mutex.with(store) { mut st =>
+        let idx = slot_u32.to_u64()
+        if idx < st.slots.len() && st.slots[idx].open && st.slots[idx].gen == gen {
+            st.slots[idx].open = false
+            st.slots[idx].data.clear()
+            st.slots[idx].pos = 0u64
+            st.slots[idx].gen = st.slots[idx].gen + 1u32
+        }
     }
 }
 
 /// Fail-closed `http.Client` layer enforcing strict SSRF defaults (`allow_http: false, allow_private_ips: false`)
-/// for all remote URLs while permitting explicitly configured loopback/LAN MCP server URLs.
-/// Remote HTTPS servers can never dial `169.254.169.254`, `127.0.0.1`, or LAN hosts.
+/// for all remote URLs, DNS-pinning & link-local/metadata IP filtering for explicit local/LAN URLs,
+/// and 3xx redirect target validation.
 pub layer SafeHttpClientFetch: http.Client needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let store: std.sync.Mutex<SafeClientState> = std.sync.Mutex.new(SafeClientState {
         cap: http.next_client_issuer()
     })
 
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
-        let resp = oauth_safe_execute_one(req)?
-        let handle = std.sync.Mutex.with(store) { mut st =>
-            let chosen: Option<u64> = .None
-            for i in 0..st.slots.len() {
-                if !st.slots[i].open {
-                    chosen = .Some(i)
-                    break
-                }
-            }
-            match chosen {
-                .Some(idx) => {
-                    let g = st.slots[idx].gen
-                    st.slots[idx].open = true
-                    st.slots[idx].data = resp.body.clone()
-                    st.slots[idx].pos = 0u64
-                    http.BodyHandle.mint(st.cap, idx.to_u32(), g)
-                }
-                .None => {
-                    let idx = st.slots.len()
-                    st.slots.push(SafeClientSlot {
-                        gen: 1u32
-                        open: true
-                        data: resp.body.clone()
-                        pos: 0u64
-                    })
-                    http.BodyHandle.mint(st.cap, idx.to_u32(), 1u32)
-                }
-            }
-        }
-        http.OpenedResponse.new(resp.status, move resp.headers, move handle)
+        let resp = oauth_safe_execute_one(req, .None)?
+        safe_client_mint_opened(store, move resp)
     }
 
     fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
-        let res: Result<http.ClientBodyChunk, http.ClientError> = std.sync.Mutex.with(store) { mut st =>
-            let .Some((slot_u32, gen)) = http.BodyHandle.parts(st.cap, handle) else {
-                return .Err(http.ClientError.Request {
-                    method: .Get
-                    url: ""
-                    kind: .BodyRead { detail: "invalid body handle issuer" }
-                })
-            }
-            let idx = slot_u32.to_u64()
-            if idx >= st.slots.len() || !st.slots[idx].open || st.slots[idx].gen != gen {
-                return .Err(http.ClientError.Request {
-                    method: .Get
-                    url: ""
-                    kind: .BodyRead { detail: "closed body handle" }
-                })
-            }
-            let total = st.slots[idx].data.len()
-            let pos = st.slots[idx].pos
-            if pos >= total {
-                return .Ok(http.ClientBodyChunk { data: [], done: true })
-            }
-            let rem = total - pos
-            let take = if max_bytes == 0u64 || max_bytes >= rem { rem } else { max_bytes }
-            let end = pos + take
-            let chunk = st.slots[idx].data.slice(pos, end)
-            st.slots[idx].pos = end
-            .Ok(http.ClientBodyChunk { data: move chunk, done: end >= total })
-        }
-        res?
+        safe_client_read_body(store, handle, max_bytes)?
     }
 
     fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
-        let cap = std.sync.Mutex.with(store) { mut st => st.cap }
-        let unpacked = http.BodyHandle.unpack(cap, move handle)
-        let .Some((slot_u32, gen)) = unpacked else {
-            fail http.ClientError.Request {
-                method: .Get
-                url: ""
-                kind: .BodyRead { detail: "invalid body handle issuer on close" }
-            }
-        }
-        std.sync.Mutex.with(store) { mut st =>
-            let idx = slot_u32.to_u64()
-            if idx < st.slots.len() && st.slots[idx].open && st.slots[idx].gen == gen {
-                st.slots[idx].open = false
-                st.slots[idx].data.clear()
-                st.slots[idx].pos = 0u64
-                st.slots[idx].gen = st.slots[idx].gen + 1u32
-            }
-        }
+        safe_client_close_body(store, move handle)?
     }
 
     fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
         let _ = max_in_flight
         let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
         for req in reqs {
-            out.push(try oauth_safe_execute_one(req))
+            out.push(try oauth_safe_execute_one(req, .None))
+        }
+        out
+    }
+}
+
+/// Origin-scoped fail-closed `http.Client` layer that decides SSRF policy strictly from the
+/// configured server `origin_url` rather than trusting each outbound `req.url`.
+/// Remote HTTPS servers can NEVER reach loopback, LAN, `.local`, or cloud metadata endpoints.
+pub layer SafeHttpClientFetchForOrigin(origin_url: str): http.Client needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let store: std.sync.Mutex<SafeClientState> = std.sync.Mutex.new(SafeClientState {
+        cap: http.next_client_issuer()
+    })
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let resp = oauth_safe_execute_one(req, .Some(origin_url.clone()))?
+        safe_client_mint_opened(store, move resp)
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        safe_client_read_body(store, handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        safe_client_close_body(store, move handle)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            out.push(try oauth_safe_execute_one(req, .Some(origin_url.clone())))
         }
         out
     }

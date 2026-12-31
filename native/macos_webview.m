@@ -148,6 +148,9 @@ static char *hemo_normalize_asset_path(const uint8_t *path, size_t len) {
     if (path == NULL || len == 0) {
         return strdup("/index.html");
     }
+    if (memchr(path, '\0', len) != NULL) {
+        return NULL;
+    }
     size_t clean_len = len;
     for (size_t i = 0; i < len; i++) {
         if (path[i] == '?' || path[i] == '#') {
@@ -169,9 +172,24 @@ static char *hemo_normalize_asset_path(const uint8_t *path, size_t len) {
     if (need_slash) out[pos++] = '/';
     memcpy(out + pos, path, clean_len);
     out[total] = '\0';
-    if (strstr(out, "..") != NULL || strchr(out, '\\') != NULL) {
+    if (strchr(out, '\\') != NULL) {
         free(out);
         return NULL;
+    }
+    // Segment-wise traversal check: reject "." or ".." path segments without
+    // false-positiving on legitimate filenames containing ".." (e.g. "foo..bar.js").
+    const char *p = out;
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        const char *seg_start = p;
+        while (*p != '\0' && *p != '/') p++;
+        size_t seg_len = (size_t)(p - seg_start);
+        if ((seg_len == 1 && seg_start[0] == '.') ||
+            (seg_len == 2 && seg_start[0] == '.' && seg_start[1] == '.')) {
+            free(out);
+            return NULL;
+        }
     }
     return out;
 }
@@ -661,24 +679,30 @@ int32_t hemo_webview_recv_rpc_u64(
     NSString *normStr = [NSString stringWithUTF8String:norm];
     free(norm);
 
-    // 2. Fall back to Contents/Resources/web/ or ./web/dist/ with strict root containment.
+    // 2. Fall back to Contents/Resources/web/ or ./web/dist/ with strict symlink-resolved root containment.
     if (!bodyData && normStr.length > 0) {
         NSString *root = hemo_resolve_asset_root();
         if (root.length > 0) {
+            NSString *resolvedRoot = root.stringByResolvingSymlinksInPath;
+            NSString *rootPrefix = [resolvedRoot hasSuffix:@"/"]
+                ? resolvedRoot
+                : [resolvedRoot stringByAppendingString:@"/"];
             NSString *rel = [normStr hasPrefix:@"/"] ? [normStr substringFromIndex:1] : normStr;
             if (rel.length == 0) rel = @"index.html";
-            NSString *cand = [[root stringByAppendingPathComponent:rel] stringByStandardizingPath];
-            NSString *rootPrefix = [root hasSuffix:@"/"] ? root : [root stringByAppendingString:@"/"];
+            NSString *rawCand = [resolvedRoot stringByAppendingPathComponent:rel];
+            NSString *cand = rawCand.stringByResolvingSymlinksInPath;
             NSFileManager *fm = [NSFileManager defaultManager];
             BOOL isDir = NO;
-            if (([cand isEqualToString:root] || [cand hasPrefix:rootPrefix]) &&
+            if (([cand isEqualToString:resolvedRoot] || [cand hasPrefix:rootPrefix]) &&
                 [fm fileExistsAtPath:cand isDirectory:&isDir] && !isDir) {
                 bodyData = [NSData dataWithContentsOfFile:cand];
                 mimeStr = hemo_mime_for_path(cand);
-            } else if (rel.pathExtension.length == 0) {
-                // SPA fallback for extensionless client-side routes.
-                NSString *idx = [root stringByAppendingPathComponent:@"index.html"];
-                if ([fm fileExistsAtPath:idx isDirectory:&isDir] && !isDir) {
+            } else if (rel.pathExtension.length == 0 &&
+                       [fm attributesOfItemAtPath:rawCand error:nil] == nil) {
+                // SPA fallback for extensionless client-side routes (never for escaping symlinks).
+                NSString *idx = [[resolvedRoot stringByAppendingPathComponent:@"index.html"]
+                    stringByResolvingSymlinksInPath];
+                if ([idx hasPrefix:rootPrefix] && [fm fileExistsAtPath:idx isDirectory:&isDir] && !isDir) {
                     bodyData = [NSData dataWithContentsOfFile:idx];
                     mimeStr = @"text/html; charset=utf-8";
                 }
@@ -1201,8 +1225,13 @@ static BOOL hemo_is_installed_in_applications(void) {
 
 - (void)onToggleLogin:(NSSwitch *)sender {
     BOOL enable = (sender.state == NSControlStateValueOn);
-    (void)hemo_macos_set_open_at_login(enable ? 1 : 0);
+    int32_t rc = hemo_macos_set_open_at_login(enable ? 1 : 0);
     if (self.stateDict) [self applyState:self.stateDict];
+    if (rc < 0) {
+        int32_t cur = hemo_macos_open_at_login_status();
+        sender.state = (cur == 1 || cur == 2) ? NSControlStateValueOn : NSControlStateValueOff;
+        return;
+    }
     // Notify WebView Settings to stay in sync.
     hemo_rpc_enqueue_json_object(@{
         @"method": @"update_settings",
@@ -1983,6 +2012,10 @@ static NSString *hemo_json_string_literal(NSString *raw) {
         replyHandler(nil, @"window_closed");
         return;
     }
+    if (!message.frameInfo.isMainFrame) {
+        replyHandler(nil, @"forbidden_non_main_frame");
+        return;
+    }
 
     NSData *payloadData = nil;
     id body = message.body;
@@ -2608,6 +2641,9 @@ int64_t hemo_macos_move_to_applications(uint8_t *out_buf, size_t out_cap) {
         if (hemo_is_installed_in_applications()) {
             return 0;
         }
+        if (!out_buf || out_cap == 0) {
+            return -1;
+        }
         NSBundle *bundle = NSBundle.mainBundle;
         NSString *srcPath = bundle.bundlePath;
         if (!srcPath || ![srcPath.lowercaseString hasSuffix:@".app"]) {
@@ -2618,22 +2654,51 @@ int64_t hemo_macos_move_to_applications(uint8_t *out_buf, size_t out_cap) {
         NSString *destDir = [fm isWritableFileAtPath:@"/Applications"]
             ? @"/Applications"
             : [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"];
+        NSString *destPath = [destDir stringByAppendingPathComponent:appName];
+        NSData *utf8 = [destPath dataUsingEncoding:NSUTF8StringEncoding];
+        if (!utf8 || utf8.length > out_cap) {
+            return -1;
+        }
         NSError *err = nil;
         if (![fm createDirectoryAtPath:destDir withIntermediateDirectories:YES attributes:nil error:&err]) {
             return -1;
         }
-        NSString *destPath = [destDir stringByAppendingPathComponent:appName];
-        if ([fm fileExistsAtPath:destPath]) {
-            if (![fm removeItemAtPath:destPath error:&err]) {
-                return -1;
+        // Stage into a unique sibling path first so any copy failure leaves an existing install intact.
+        NSString *stagingPath = nil;
+        for (uint64_t attempt = 0; attempt < 64; attempt++) {
+            NSString *candName = [NSString stringWithFormat:@".%@.tmp.%d.%llu.%llu",
+                appName, (int)getpid(), (unsigned long long)hemo_now_ms(), (unsigned long long)attempt];
+            NSString *cand = [destDir stringByAppendingPathComponent:candName];
+            if (![fm fileExistsAtPath:cand]) {
+                stagingPath = cand;
+                break;
             }
         }
-        if (![fm copyItemAtPath:srcPath toPath:destPath error:&err]) {
+        if (!stagingPath) {
             return -1;
         }
-        NSData *utf8 = [destPath dataUsingEncoding:NSUTF8StringEncoding];
-        if (!utf8 || !out_buf || utf8.length > out_cap) {
+        if (![fm copyItemAtPath:srcPath toPath:stagingPath error:&err]) {
+            (void)[fm removeItemAtPath:stagingPath error:nil];
             return -1;
+        }
+        if ([fm fileExistsAtPath:destPath]) {
+            NSURL *destURL = [NSURL fileURLWithPath:destPath];
+            NSURL *stagingURL = [NSURL fileURLWithPath:stagingPath];
+            NSURL *resultingURL = nil;
+            if (![fm replaceItemAtURL:destURL
+                        withItemAtURL:stagingURL
+                       backupItemName:nil
+                              options:NSFileManagerItemReplacementUsingNewMetadataOnly
+                     resultingItemURL:&resultingURL
+                                error:&err]) {
+                (void)[fm removeItemAtPath:stagingPath error:nil];
+                return -1;
+            }
+        } else {
+            if (![fm moveItemAtPath:stagingPath toPath:destPath error:&err]) {
+                (void)[fm removeItemAtPath:stagingPath error:nil];
+                return -1;
+            }
         }
         if (utf8.length > 0) {
             memcpy(out_buf, utf8.bytes, utf8.length);

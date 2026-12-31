@@ -98,15 +98,9 @@ priv fn refresh_oauth_token_scoped(
     server_id: str,
     rec: StoredOAuthRecord,
 ) -> StoredOAuthRecord needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } fails { OAuthError } {
-    let cfg = if is_loopback_http_endpoint(rec.endpoint_url) {
-        http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    } else {
-        // Enforce HTTPS and block DNS-resolved private/loopback/link-local IPs at dial time.
-        http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
-    }
     provide {
         tls.awslc.Live,
-        http.ClientFetch(cfg),
+        SafeHttpClientFetchForOrigin(rec.endpoint_url.clone()),
     } {
         match eng.oauth_refresh_gate {
             .Some(gate) => refresh_oauth_token_singleflight(gate, store_path, server_id, rec)?

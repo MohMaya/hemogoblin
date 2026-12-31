@@ -555,7 +555,7 @@ pub fn build_route_table_with_state(
                 routes.tools.insert(public_name.clone(), tr.clone())
                 routes.tool_list.push(move tr)
 
-                if allowed {
+                if allowed && !schema_changed {
                     let rebuilt = mcp.Tool {
                         name: public_name
                         title: tool.title.clone()

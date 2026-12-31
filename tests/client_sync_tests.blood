@@ -584,3 +584,79 @@ test "Mixed status deduplicates custom-named gateway entries, handles nested Ope
         assert !oc_p2.changed
     }
 }
+
+test "restore_client_sync rejects out-of-root backups, symlink backups, traversal, and arbitrary targets with zero disk changes" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo_sync_restore_sec")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let backup_dir = "${dir.path()}/backups"
+        let outside_dir = "${dir.path()}/outside"
+        std.sys.Fs.make_dir_all("$home/.cursor")?
+        std.sys.Fs.make_dir_all(backup_dir)?
+        std.sys.Fs.make_dir_all(outside_dir)?
+
+        let cursor_path = "$home/.cursor/mcp.json"
+        let orig = "{\n  \"mcpServers\": {\n    \"github\": { \"command\": \"gh-mcp\" }\n  }\n}\n"
+        std.sys.write_text(cursor_path, orig)?
+        let plan = preview_client_sync(ClientSyncOptions {
+            client: .Cursor
+            target_path: .Some(cursor_path.clone())
+            mode: .ConnectAndMigrate
+        }, home)?
+        let applied = apply_client_sync(plan, backup_dir)?
+        let assert .Some(valid_bak) = applied.backup_path
+        let patched_on_disk = std.sys.Fs.read_text(cursor_path)?
+
+        // 1. Out-of-root backup_path rejected without modifying disk.
+        let outside_bak = "$outside_dir/cursor-20260101T000000-0Z.bak"
+        std.sys.write_text(outside_bak, "{\"pwned\":true}\n")?
+        assert (try restore_client_sync(outside_bak, .Some(cursor_path.clone()), .Some(backup_dir.clone()), .Some(home.clone()), .None)).is_err()
+        assert std.sys.Fs.read_text(cursor_path)? == patched_on_disk
+
+        // 2. Path traversal backup_path (`../outside/...`) rejected without modifying disk.
+        let trav_bak = "$backup_dir/../outside/cursor-20260101T000000-0Z.bak"
+        assert (try restore_client_sync(trav_bak, .Some(cursor_path.clone()), .Some(backup_dir.clone()), .Some(home.clone()), .None)).is_err()
+        assert std.sys.Fs.read_text(cursor_path)? == patched_on_disk
+
+        // 3. Symlinked backup inside backup_dir rejected without reading or writing target.
+        let secret_file = "$outside_dir/secret.txt"
+        std.sys.write_text(secret_file, "TOP_SECRET_DATA")?
+        let sym_bak = "$backup_dir/cursor-20260101T000001-0Z.bak"
+        std.sys.Fs.symlink(secret_file, sym_bak)?
+        assert (try restore_client_sync(sym_bak, .Some(cursor_path.clone()), .Some(backup_dir.clone()), .Some(home.clone()), .None)).is_err()
+        assert std.sys.Fs.read_text(cursor_path)? == patched_on_disk
+
+        // 4. Non-.bak file inside backup_dir rejected.
+        let non_bak = "$backup_dir/cursor-20260101T000002-0Z.json"
+        std.sys.write_text(non_bak, "{}")?
+        assert (try restore_client_sync(non_bak, .Some(cursor_path.clone()), .Some(backup_dir.clone()), .Some(home.clone()), .None)).is_err()
+
+        // 5. Arbitrary target_path (`<tmp>/evil_target`) rejected with zero disk changes (never created or overwritten!).
+        let evil_target = "${dir.path()}/evil_target"
+        assert (try restore_client_sync(valid_bak, .Some(evil_target.clone()), .Some(backup_dir.clone()), .Some(home.clone()), .None)).is_err()
+        assert !(std.sys.Fs.exists(evil_target) ?? true)
+
+        // Existing evil_target must remain completely untouched too.
+        std.sys.write_text(evil_target, "UNTOUCHED_SENTINEL")?
+        assert (try restore_client_sync(valid_bak, .Some(evil_target.clone()), .Some(backup_dir.clone()), .Some(home.clone()), .None)).is_err()
+        assert std.sys.Fs.read_text(evil_target)? == "UNTOUCHED_SENTINEL"
+
+        // Even lookalike suffix path outside home_dir/meta is rejected!
+        let fake_cursor = "$outside_dir/.cursor/mcp.json"
+        assert (try restore_client_sync(valid_bak, .Some(fake_cursor.clone()), .Some(backup_dir.clone()), .Some(home.clone()), .None)).is_err()
+        assert !(std.sys.Fs.exists(fake_cursor) ?? true)
+
+        // 6. Symlink at legitimate target path is rejected without overwriting symlink destination.
+        std.sys.Fs.remove(cursor_path)?
+        std.sys.Fs.symlink(evil_target, cursor_path)?
+        assert (try restore_client_sync(valid_bak, .Some(cursor_path.clone()), .Some(backup_dir.clone()), .Some(home.clone()), .None)).is_err()
+        assert std.sys.Fs.read_text(evil_target)? == "UNTOUCHED_SENTINEL"
+
+        // 7. Legitimate restore succeeds cleanly once target is a normal file/absent.
+        std.sys.Fs.remove(cursor_path)?
+        let ok_res = restore_client_sync(valid_bak, .Some(cursor_path.clone()), .Some(backup_dir), .Some(home), .None)?
+        assert ok_res.target_path == cursor_path
+        assert std.sys.Fs.read_text(cursor_path)? == orig
+    }
+}

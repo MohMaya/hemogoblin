@@ -245,22 +245,24 @@ priv fn strm_release_dispatch_job(move job: DispatchJob) {
 }
 
 priv linear struct StreamProgressQueue {
+    pub profile: Option<str> = .None
     pub sid: u64
     pub rx: std.sync.Channel<mcp.Progress>
 }
 
 priv fn strm_release_progress_queue(move q: StreamProgressQueue) {
-    let StreamProgressQueue { sid: _, rx } = move q
+    let StreamProgressQueue { profile: _, sid: _, rx } = move q
     std.sync.Channel.release(move rx)
 }
 
 priv linear struct CancelEntry {
+    pub profile: Option<str> = .None
     pub sid: u64
     pub flag: std.sync.Shared<std.sync.Atomic<bool>>
 }
 
 priv fn strm_release_cancel_entry(move ce: CancelEntry) {
-    let CancelEntry { sid: _, flag } = move ce
+    let CancelEntry { profile: _, sid: _, flag } = move ce
     std.sync.Shared.release_atomic(move flag)
 }
 
@@ -298,6 +300,7 @@ priv fn strm_release_progress_queues(move pqs: std.sync.Shared<std.sync.Mutex<Ve
 
 priv fn strm_remove_cancel_entry(
     cancels: std.sync.Shared<std.sync.Mutex<Vec<CancelEntry>>>,
+    profile: Option<str>,
     sid: u64,
 ) {
     std.sync.Shared.with_mutex(cancels) { mut list =>
@@ -305,7 +308,7 @@ priv fn strm_remove_cancel_entry(
         while list.len_linear() > 0u64 {
             match try list.pop_linear() {
                 .Ok(e) => {
-                    if e.sid == sid {
+                    if e.profile == profile && e.sid == sid {
                         strm_release_cancel_entry(move e)
                     } else {
                         kept.push_linear(move e)
@@ -326,11 +329,12 @@ priv fn strm_remove_cancel_entry(
 
 priv fn strm_signal_cancel(
     cancels: std.sync.Shared<std.sync.Mutex<Vec<CancelEntry>>>,
+    profile: Option<str>,
     sid: u64,
 ) {
     std.sync.Shared.with_mutex(cancels) { mut list =>
         for entry in list.view_linear() {
-            if entry.sid == sid {
+            if entry.profile == profile && entry.sid == sid {
                 entry.flag.with { a => a.store(true, .Release) }
                 break
             }
@@ -352,7 +356,7 @@ priv fn strm_execute_job(
     let p_ch: std.sync.Channel<mcp.Progress> = std.sync.Channel.new(32u64)
     let p_tx = p_ch.sink()
     std.sync.Shared.with_mutex(progress_queues) { mut pqs =>
-        pqs.push_linear(StreamProgressQueue { sid, rx: move p_ch })
+        pqs.push_linear(StreamProgressQueue { profile: profile.clone(), sid, rx: move p_ch })
     }
     let failed = false
     match move event {
@@ -426,7 +430,7 @@ priv fn strm_execute_job(
             if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
         }
     }
-    strm_remove_cancel_entry(cancels, sid)
+    strm_remove_cancel_entry(cancels, profile, sid)
     waker.wake()
     eng.flush_pending_oauth_saves()
     if dbg_on {
@@ -540,14 +544,16 @@ pub fn GatewayDispatchPool.try_submit(
     stream_id: u64,
     move event: mcp.Event,
     client_name: Option<str> = .None,
+    profile: Option<str> = .None,
 ) -> bool {
     let cf = std.sync.Shared.new_atomic(false)
     let cf_worker = cf.share()
     std.sync.Shared.with_mutex(pool.cancels) { mut list =>
-        list.push_linear(CancelEntry { sid: stream_id, flag: move cf })
+        list.push_linear(CancelEntry { profile: profile.clone(), sid: stream_id, flag: move cf })
     }
     match pool.tx.try_send(DispatchJob {
         stream_id
+        profile: profile.clone()
         event
         client_name: client_name.clone()
         cancel_flag: .Some(move cf_worker)
@@ -555,15 +561,19 @@ pub fn GatewayDispatchPool.try_submit(
         .Ok(()) => true
         .Err(.Full { item }) | .Err(.Closed { item }) => {
             strm_release_dispatch_job(move item)
-            strm_remove_cancel_entry(pool.cancels, stream_id)
+            strm_remove_cancel_entry(pool.cancels, profile, stream_id)
             false
         }
     }
 }
 
 /// Signals cancellation for an active offloaded call stream.
-pub fn GatewayDispatchPool.cancel_stream(pool: GatewayDispatchPool, stream_id: u64) {
-    strm_signal_cancel(pool.cancels, stream_id)
+pub fn GatewayDispatchPool.cancel_stream(
+    pool: GatewayDispatchPool,
+    stream_id: u64,
+    profile: Option<str> = .None,
+) {
+    strm_signal_cancel(pool.cancels, profile, stream_id)
 }
 
 /// Closes the dispatch queue and joins all worker threads cleanly.
@@ -577,22 +587,24 @@ pub fn GatewayDispatchPool.shutdown(move pool: GatewayDispatchPool) {
     strm_release_progress_queues(move progress_queues)
 }
 
-/// Drains non-blocking progress notifications from all active worker calls into `mcp.http.Server`.
+/// Drains non-blocking progress notifications from all active worker calls into the matching
+/// default or per-profile `mcp.http.Server`.
 priv fn strm_pump_progress(
     bridge: std.sync.Shared<std.sync.Mutex<HttpBridgeState>>,
     progress_queues: std.sync.Shared<std.sync.Mutex<Vec<StreamProgressQueue>>>,
 ) {
-    let updates: Vec<(u64, mcp.Progress)> = []
+    let updates: Vec<(Option<str>, u64, mcp.Progress)> = []
     std.sync.Shared.with_mutex(progress_queues) { mut list =>
         let kept: Vec<StreamProgressQueue> = Vec.new_linear<StreamProgressQueue>()
         while list.len_linear() > 0u64 {
             match try list.pop_linear() {
                 .Ok(q) => {
+                    let qprof = q.profile.clone()
                     let qsid = q.sid
                     let closed = false
                     loop {
                         match q.rx.try_recv() {
-                            .Ok(prog) => updates.push((qsid, prog.clone()))
+                            .Ok(prog) => updates.push((qprof.clone(), qsid, prog.clone()))
                             .Err(.Empty) => break
                             .Err(.Closed) => {
                                 closed = true
@@ -619,9 +631,21 @@ priv fn strm_pump_progress(
     }
     if !updates.is_empty() {
         std.sync.Shared.with_mutex(bridge) { mut br =>
-            for (sid, prog) in updates {
-                if br.mcp_server.notify_progress(sid, prog) {
-                    br.notify_streams = true
+            for (prof, sid, prog) in updates {
+                match prof {
+                    .None => {
+                        if br.mcp_server.notify_progress(sid, prog) {
+                            br.notify_streams = true
+                        }
+                    }
+                    .Some(pname) => {
+                        if br.profile_servers.remove(pname) is .Some(pb) {
+                            if pb.mcp_server.notify_progress(sid, prog) {
+                                br.notify_streams = true
+                            }
+                            br.profile_servers.insert(pname.clone(), move pb)
+                        }
+                    }
                 }
             }
         }
@@ -708,21 +732,21 @@ pub layer GatewayStreamsAsync(
     fn check_head(req: http.Request) -> http.HeadVerdict { http.HeadVerdict.for_head(req.head) }
     fn on_upgrade_detach(move detached: http.DetachedConn) { detached.close() }
     fn on_stream_close(id: http.ConnId, reason: http.StreamCloseReason) {
-        let cancel_sid: Option<u64> = std.sync.Shared.with_mutex(bridge) { mut br =>
+        let cancel_target: Option<(Option<str>, u64)> = std.sync.Shared.with_mutex(bridge) { mut br =>
             match br.streams.remove(id) {
                 .Some(.Listen { sid, profile }) => {
                     strm_disconnect(mut br, profile, sid)
                     .None
                 }
                 .Some(.Call { sid, profile }) => {
-                    strm_disconnect(mut br, profile, sid)
-                    .Some(sid)
+                    strm_disconnect(mut br, profile.clone(), sid)
+                    .Some((profile, sid))
                 }
                 _ => .None
             }
         }
-        if cancel_sid is .Some(sid) {
-            strm_signal_cancel(cancels, sid)
+        if cancel_target is .Some((prof, sid)) {
+            strm_signal_cancel(cancels, prof, sid)
         }
     }
     fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
@@ -914,18 +938,18 @@ pub layer GatewayStreamsAsync(
                 eng.record_client_session(effective_sid, client.name, client.version, .Http)
             }
             (.Some(.Cancelled { request_id, .. }), _) => {
-                let matching_sids: Vec<u64> = []
+                let matching: Vec<(Option<str>, u64)> = []
                 std.sync.Shared.with_mutex(bridge) { mut br =>
                     for (_, strm) in br.streams.entries() {
                         if strm is .Call { sid, profile: cprof } {
-                            if strm_request_id(br, cprof, sid) == .Some(request_id.clone()) {
-                                matching_sids.push(sid)
+                            if cprof == profile_opt && strm_request_id(br, cprof, sid) == .Some(request_id.clone()) {
+                                matching.push((cprof.clone(), sid))
                             }
                         }
                     }
                 }
-                for msid in matching_sids {
-                    strm_signal_cancel(cancels, msid)
+                for (mprof, msid) in matching {
+                    strm_signal_cancel(cancels, mprof, msid)
                 }
             }
             (.Some(ev), .Some(sid)) if (ev is .CallTool { .. } || ev is .ReadResource { .. } || ev is .GetPrompt { .. }) => {
@@ -934,7 +958,7 @@ pub layer GatewayStreamsAsync(
                     let cf = std.sync.Shared.new_atomic(false)
                     let cf_worker = cf.share()
                     std.sync.Shared.with_mutex(cancels) { mut list =>
-                        list.push_linear(CancelEntry { sid, flag: move cf })
+                        list.push_linear(CancelEntry { profile: profile_opt.clone(), sid, flag: move cf })
                     }
                     match dispatch_tx.try_send(DispatchJob {
                         stream_id: sid
@@ -961,7 +985,7 @@ pub layer GatewayStreamsAsync(
                                 eng.record_debug("http", "http.request", path_str, "error", req_sp.finish(), "queue saturated")
                             }
                             strm_release_dispatch_job(move item)
-                            strm_remove_cancel_entry(cancels, sid)
+                            strm_remove_cancel_entry(cancels, profile_opt, sid)
                             std.sync.Shared.with_mutex(bridge) { mut br =>
                                 strm_disconnect(mut br, profile_opt, sid)
                             }
@@ -977,7 +1001,7 @@ pub layer GatewayStreamsAsync(
                     let cf = std.sync.Shared.new_atomic(false)
                     let cf_worker = cf.share()
                     std.sync.Shared.with_mutex(cancels) { mut list =>
-                        list.push_linear(CancelEntry { sid, flag: move cf })
+                        list.push_linear(CancelEntry { profile: profile_opt.clone(), sid, flag: move cf })
                     }
                     match dispatch_tx.try_send(DispatchJob {
                         stream_id: sid
@@ -996,7 +1020,7 @@ pub layer GatewayStreamsAsync(
                                 }
                                 if done || eng.should_stop() { break }
                                 if (std.sys.Clock.now() / 1_000_000u64).saturating_sub(start_ms) >= timeout_ms + 2000u64 {
-                                    strm_signal_cancel(cancels, sid)
+                                    strm_signal_cancel(cancels, profile_opt, sid)
                                     break
                                 }
                                 std.time.sleep(std.time.millis(2))
@@ -1008,9 +1032,9 @@ pub layer GatewayStreamsAsync(
                                 eng.record_debug("http", "http.request", path_str, "error", req_sp.finish(), "queue saturated")
                             }
                             strm_release_dispatch_job(move item)
-                            strm_remove_cancel_entry(cancels, sid)
+                            strm_remove_cancel_entry(cancels, profile_opt, sid)
                             std.sync.Shared.with_mutex(bridge) { mut br =>
-                                strm_reply_error(mut br, profile_opt.clone(), sid, jsonrpc.RpcError { code: -32000, message: "gateway dispatch queue saturated" })
+                                strm_reply_error(mut br, profile_opt, sid, jsonrpc.RpcError { code: -32000, message: "gateway dispatch queue saturated" })
                             }
                         }
                     }
@@ -1179,6 +1203,36 @@ priv fn pump_gateway_streams(
     }
 }
 
+/// Evicts expired legacy MCP sessions across both the default `/mcp` server and every `/mcp/<profile>` server.
+pub fn evict_expired_http_bridge_sessions(
+    bridge: std.sync.Shared<std.sync.Mutex<HttpBridgeState>>,
+    now_ns: u64,
+) -> bool {
+    let evicted_any = false
+    std.sync.Shared.with_mutex(bridge) { mut br =>
+        let closed = br.mcp_server.evict_expired(now_ns)
+        if !closed.is_empty() {
+            br.notify_streams = true
+            evicted_any = true
+        }
+        let pnames: Vec<str> = []
+        for (pname, _) in br.profile_servers.entries() {
+            pnames.push(pname.clone())
+        }
+        for pname in pnames {
+            if br.profile_servers.remove(pname) is .Some(pb) {
+                let pclosed = pb.mcp_server.evict_expired(now_ns)
+                if !pclosed.is_empty() {
+                    br.notify_streams = true
+                    evicted_any = true
+                }
+                br.profile_servers.insert(pname.clone(), move pb)
+            }
+        }
+    }
+    evicted_any
+}
+
 priv fn strm_run_reactor_loop(
     eng: GatewayEngine,
     bridge: std.sync.Shared<std.sync.Mutex<HttpBridgeState>>,
@@ -1210,15 +1264,8 @@ priv fn strm_run_reactor_loop(
             pump_gateway_streams(eng, bridge, mut reactor, transport, now.ms)
         }
         if now.ms.saturating_sub(last_sample) >= 1000u64 {
-            // Always evict expired sessions — even when `stream_count() == 0` (POST-only clients).
-            let evicted_any = false
-            std.sync.Shared.with_mutex(bridge) { mut br =>
-                let closed = br.mcp_server.evict_expired(now.ms * 1_000_000u64)
-                if !closed.is_empty() {
-                    br.notify_streams = true
-                    evicted_any = true
-                }
-            }
+            // Always evict expired sessions across default AND all profile servers — even when `stream_count() == 0`.
+            let evicted_any = evict_expired_http_bridge_sessions(bridge, now.ms * 1_000_000u64)
             if evicted_any && reactor.stream_count() > 0u64 {
                 pump_gateway_streams(eng, bridge, mut reactor, transport, now.ms)
             }

@@ -1131,3 +1131,74 @@ test "implicit default profile, status labels, attention titles, cap badges, and
         assert resolved_sib.ends_with("/standalone/web/dist")
     }
 }
+
+test "restore_client_backup RPC blocks out-of-root backups, symlink backups, and arbitrary target paths" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-restore-sec")?
+        defer dir.close_quiet()
+        let cfg = GatewayConfig {}
+        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        save_config(cfg_path, cfg)?
+        let eng = GatewayEngine.new(cfg, .Some(cfg_path))?
+        defer eng.release()
+        let rt = test_make_runtime(dir.path())
+
+        // Create a real Cursor config and connect to produce a genuine backup in rt.backup_dir.
+        let cursor_file = "${rt.home_dir}/.cursor/mcp.json"
+        let orig_json = "{\n  \"mcpServers\": {\n    \"github\": { \"url\": \"https://mcp.github.example/mcp\" }\n  }\n}\n"
+        std.sys.Fs.make_dir_all("${rt.home_dir}/.cursor")?
+        std.sys.write_text(cursor_file, orig_json)?
+        let conn_raw = test_ctrl_raw(eng, rt, "connect_client", r#"{"client_slug":"cursor","mode":"connect_and_migrate"}"#)
+        let conn_doc = std.json.Doc.parse(conn_raw)?
+        let valid_bak = (jget(jget(conn_doc.root(), "result")?, "backup_path")?.as_str() ?? "").clone()
+        assert !valid_bak.is_empty()
+        let patched_json = std.sys.Fs.read_text(cursor_file)?
+
+        // 1. Out-of-root backup_path rejected.
+        let out_bak = "${dir.path()}/cursor-20260101T000000-0Z.bak"
+        std.sys.write_text(out_bak, "EVIL_OUTSIDE")?
+        let r1 = std.json.Doc.parse(test_ctrl_raw(
+            eng,
+            rt,
+            "restore_client_backup",
+            "{\"backup_path\":\"$out_bak\",\"target_path\":\"$cursor_file\"}"
+        ))?
+        assert jget(r1.root(), "ok")?.as_bool() == .Some(false)
+        assert std.sys.Fs.read_text(cursor_file)? == patched_json
+
+        // 2. Symlinked backup inside rt.backup_dir rejected.
+        let secret_src = "${dir.path()}/secret_src"
+        std.sys.write_text(secret_src, "SECRET_CONTENT")?
+        let sym_bak = "${rt.backup_dir}/cursor-20260101T000001-0Z.bak"
+        std.sys.Fs.symlink(secret_src, sym_bak)?
+        let r2 = std.json.Doc.parse(test_ctrl_raw(
+            eng,
+            rt,
+            "restore_client_backup",
+            "{\"backup_path\":\"$sym_bak\",\"target_path\":\"$cursor_file\"}"
+        ))?
+        assert jget(r2.root(), "ok")?.as_bool() == .Some(false)
+        assert std.sys.Fs.read_text(cursor_file)? == patched_json
+
+        // 3. Arbitrary target_path (<tmp>/evil_target) rejected with zero disk changes.
+        let evil_target = "${dir.path()}/evil_target"
+        let r3 = std.json.Doc.parse(test_ctrl_raw(
+            eng,
+            rt,
+            "restore_client_backup",
+            "{\"backup_path\":\"$valid_bak\",\"target_path\":\"$evil_target\"}"
+        ))?
+        assert jget(r3.root(), "ok")?.as_bool() == .Some(false)
+        assert !(std.sys.Fs.exists(evil_target) ?? true)
+
+        // 4. Legitimate restore_client_backup succeeds cleanly.
+        let r4 = std.json.Doc.parse(test_ctrl_raw(
+            eng,
+            rt,
+            "restore_client_backup",
+            "{\"backup_path\":\"$valid_bak\",\"target_path\":\"$cursor_file\"}"
+        ))?
+        assert jget(r4.root(), "ok")?.as_bool() == .Some(true)
+        assert std.sys.Fs.read_text(cursor_file)? == orig_json
+    }
+}

@@ -1890,41 +1890,269 @@ pub fn list_client_backups(
     out
 }
 
+priv fn sync_has_invalid_path_segments(path: str) -> bool {
+    if path.is_empty() { return true }
+    let bytes: [u8] = path
+    for b in bytes {
+        if b == 0u8 { return true }
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bytes.len() {
+        let at_sep = i == bytes.len() || bytes[i] == '/' || bytes[i] == '\\'
+        if at_sep {
+            let seg_len = i - start
+            if seg_len == 2u64 && bytes[start] == '.' && bytes[start + 1u64] == '.' {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sync_canonical_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    if sync_has_invalid_path_segments(path) {
+        return .None
+    }
+    if (try std.path.resolve(path)) is .Ok(resolved) {
+        return .Some(resolved)
+    }
+    let tail: Vec<str> = []
+    let cur = std.path.normalize(path)
+    loop {
+        let fname_res = try std.path.file_name(cur)
+        let parent_res = try std.path.parent(cur)
+        match (fname_res, parent_res) {
+            (.Ok(name), .Ok(parent)) if !parent.is_empty() && parent != cur => {
+                tail.push(name)
+                if (try std.path.resolve(parent)) is .Ok(resolved_parent) {
+                    let acc = resolved_parent
+                    let k = tail.len()
+                    while k > 0u64 {
+                        k -= 1u64
+                        acc = std.path.join(acc, tail[k])
+                    }
+                    return .Some(acc)
+                }
+                cur = parent
+            }
+            _ => break
+        }
+    }
+    .Some(std.path.normalize(path))
+}
+
+priv fn sync_is_known_workspace_config_path(client: ClientKind, path: str) -> bool {
+    match client {
+        .OpenCode => path.ends_with("/opencode.jsonc") || path.ends_with("/opencode.json")
+        .ClaudeCode => path.ends_with("/.mcp.json")
+        .Cursor => path.ends_with("/.cursor/mcp.json")
+        .VsCode => path.ends_with("/.vscode/mcp.json")
+        .Codex => path.ends_with("/.codex/config.toml")
+        .Zed => path.ends_with("/.zed/settings.json")
+        _ => false
+    }
+}
+
+priv fn sync_is_known_global_config_suffix(client: ClientKind, path: str) -> bool {
+    match client {
+        .OpenCode => path.ends_with("/.config/opencode/opencode.jsonc") || path.ends_with("/.config/opencode/opencode.json")
+        .ClaudeDesktop => path.ends_with("/Library/Application Support/Claude/claude_desktop_config.json")
+            || path.ends_with("/.config/Claude/claude_desktop_config.json")
+        .ClaudeCode => path.ends_with("/.claude.json")
+        .Cursor => path.ends_with("/.cursor/mcp.json")
+        .VsCode => path.ends_with("/Library/Application Support/Code/User/mcp.json")
+            || path.ends_with("/Library/Application Support/Code/User/settings.json")
+            || path.ends_with("/.config/Code/User/mcp.json")
+            || path.ends_with("/.config/Code/User/settings.json")
+            || path.ends_with("/.copilot/mcp-config.json")
+        .Codex => path.ends_with("/.codex/config.toml")
+        .Windsurf => path.ends_with("/.codeium/windsurf/mcp_config.json")
+        .Zed => path.ends_with("/.config/zed/settings.json")
+        .Antigravity => path.ends_with("/.gemini/antigravity/mcp_config.json")
+            || path.ends_with("/.gemini/config/mcp_config.json")
+    }
+}
+
+priv fn sync_read_verified_meta(backup_path: str) -> Result<Option<(Option<ClientKind>, Option<str>)>, ClientSyncError> needs { std.sys.Fs } {
+    let mp = meta_path_for_backup(backup_path)
+    if !(std.sys.Fs.exists(mp) ?? false) {
+        return .Ok(.None)
+    }
+    let st = match try std.sys.Fs.lstat(mp) {
+        .Ok(s) => s
+        .Err(e) => return .Err(sync_err("failed to stat backup metadata '$mp': ${e.kind}"))
+    }
+    if st.kind != .File {
+        return .Err(sync_err("refused non-regular backup metadata '$mp'"))
+    }
+    let raw = match try std.sys.Fs.read_regular_bounded_nofollow(mp, 262_144u64) {
+        .Ok(b) => b
+        .Err(e) => return .Err(sync_err("failed to read backup metadata '$mp': ${e.kind}"))
+    }
+    let txt = match try raw.to_str() {
+        .Ok(t) => t
+        .Err(_) => return .Err(sync_err("backup metadata '$mp' is not valid UTF-8"))
+    }
+    let doc = match try std.json.Doc.parse(txt) {
+        .Ok(d) => d
+        .Err(_) => return .Err(sync_err("backup metadata '$mp' is not valid JSON"))
+    }
+    let root = doc.root()
+    let m_client: Option<ClientKind> = match root.get("client") {
+        .Some(v) => match v.as_str() {
+            .Some(slug) => ClientKind.from_slug(slug)
+            .None => .None
+        }
+        .None => .None
+    }
+    let m_target: Option<str> = match root.get("target_path") {
+        .Some(v) => match v.as_str() {
+            .Some(tp) if !tp.trim().is_empty() => .Some(tp.trim().clone())
+            _ => .None
+        }
+        .None => .None
+    }
+    .Ok(.Some((m_client, m_target)))
+}
+
 /// Restores a client configuration file byte-for-byte from a `.bak` snapshot created by `apply_client_sync`.
+/// Validates that `backup_path` is a canonical, non-symlink regular `.bak` file strictly inside
+/// `backup_dir` (when provided) and that `target_path` resolves to an allowed known client config target.
 pub fn restore_client_sync(
     backup_path: str,
     target_path_override: Option<str> = .None,
+    backup_dir: Option<str> = .None,
+    home_dir: Option<str> = .None,
+    workspace_dir: Option<str> = .None,
 ) -> ClientRestoreResult needs { std.sys.Fs, ProcessMetricsSys } fails { ClientSyncError } {
-    if !(std.sys.Fs.exists(backup_path) ?? false) {
-        fail sync_err("backup file '$backup_path' does not exist")
+    let clean_backup = backup_path.trim().clone()
+    if sync_has_invalid_path_segments(clean_backup) {
+        fail sync_err("invalid backup path '$backup_path'")
     }
-    let raw_bytes = try { std.sys.Fs.read(backup_path)? } catch {
-        e => fail sync_err("failed to read backup '$backup_path': ${e.kind}")
+    if !clean_backup.ends_with(".bak") {
+        fail sync_err("refused backup path '$backup_path': must end with '.bak'")
     }
-    let target_path = match target_path_override {
-        .Some(p) if !p.trim().is_empty() => p.clone()
-        _ => match read_meta_target_path(backup_path) {
-            .Some(tp) if !tp.trim().is_empty() => tp
-            _ => fail sync_err("cannot determine restore target path for '$backup_path'; pass target_path_override")
+    let fname = sync_path_basename(clean_backup)
+    let .Some((client, _)) = match_backup_filename(fname) else {
+        fail sync_err("refused unrecognized backup filename '$fname'")
+    }
+
+    // Reject symlinks and non-regular files at backup_path before resolving or reading.
+    let bak_st = try { std.sys.Fs.lstat(clean_backup)? } catch {
+        e => fail sync_err("backup file '$clean_backup' does not exist or cannot be inspected: ${e.kind}")
+    }
+    if bak_st.kind != .File {
+        fail sync_err("refused backup path '$clean_backup': must be a regular non-symlink file")
+    }
+
+    let canon_backup = try { std.path.resolve(clean_backup)? } catch {
+        e => fail sync_err("failed to resolve backup path '$clean_backup': ${e.kind}")
+    }
+    if !canon_backup.ends_with(".bak") {
+        fail sync_err("refused resolved backup path '$canon_backup': must end with '.bak'")
+    }
+
+    // Enforce strict canonical containment inside backup_dir when supplied (always enforced by RPC & CLI).
+    if backup_dir is .Some(bdir_raw) {
+        let clean_bdir = trim_trailing_slash(bdir_raw.trim())
+        if clean_bdir.is_empty() || sync_has_invalid_path_segments(clean_bdir) {
+            fail sync_err("refused restore: backup directory is not configured")
+        }
+        let canon_bdir = try { std.path.resolve(clean_bdir)? } catch {
+            e => fail sync_err("refused restore: backup directory '$clean_bdir' cannot be resolved: ${e.kind}")
+        }
+        if !std.path.is_under_in(std.path.host_flavor(), canon_backup, canon_bdir) {
+            fail sync_err("refused backup path '$clean_backup': outside configured backup directory")
+        }
+        let bak_parent = try { std.path.parent(canon_backup)? } catch {
+            _ => fail sync_err("refused backup path '$clean_backup': invalid parent directory")
+        }
+        if bak_parent != canon_bdir {
+            fail sync_err("refused backup path '$clean_backup': outside configured backup directory root")
         }
     }
-    let fname = sync_path_basename(backup_path)
-    let client: ClientKind = match match_backup_filename(fname) {
-        .Some((c, _)) => c
-        .None => .OpenCode
+
+    // Verify optional companion .meta file (non-symlink regular file matching backup client).
+    let meta_info = match sync_read_verified_meta(canon_backup) {
+        .Ok(m) => m
+        .Err(e) => fail e
     }
-    if (try std.path.parent(target_path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
+    let meta_target: Option<str> = match meta_info {
+        .Some((meta_client, mt)) => {
+            if meta_client is .Some(mc) && mc != client {
+                fail sync_err("refused backup '$clean_backup': metadata client does not match backup filename")
+            }
+            mt
+        }
+        .None => .None
+    }
+
+    let raw_target = match target_path_override {
+        .Some(p) if !p.trim().is_empty() => p.trim().clone()
+        _ => match meta_target.clone() {
+            .Some(tp) if !tp.trim().is_empty() => tp
+            _ => fail sync_err("cannot determine restore target path for '$clean_backup'")
+        }
+    }
+    if sync_has_invalid_path_segments(raw_target) {
+        fail sync_err("refused invalid restore target path '$raw_target'")
+    }
+    if (try std.sys.Fs.lstat(raw_target)) is .Ok(tst) {
+        if tst.kind != .File {
+            fail sync_err("refused restore target '$raw_target': existing target must be a regular non-symlink file")
+        }
+    }
+    let .Some(canon_target) = sync_canonical_path(raw_target) else {
+        fail sync_err("refused restore target '$raw_target': failed to resolve target path")
+    }
+
+    let matches_known_candidate = false
+    if home_dir is .Some(h) && !h.trim().is_empty() {
+        let cands = client_candidate_paths(client, h, workspace_dir)
+        for cand in cands {
+            if sync_canonical_path(cand.path) == .Some(canon_target.clone()) {
+                matches_known_candidate = true
+                break
+            }
+        }
+    }
+    let matches_verified_meta = match meta_target {
+        .Some(mt) => sync_canonical_path(mt) == .Some(canon_target.clone())
+        .None => false
+    }
+    let has_known_suffix = sync_is_known_global_config_suffix(client, canon_target)
+        || sync_is_known_workspace_config_path(client, canon_target)
+
+    let target_allowed = if home_dir is .Some(h) && !h.trim().is_empty() {
+        matches_known_candidate || (matches_verified_meta && sync_is_known_workspace_config_path(client, canon_target))
+    } else {
+        has_known_suffix && (meta_target.is_none() || matches_verified_meta)
+    }
+    if !target_allowed {
+        fail sync_err("refused restore target '$raw_target': not an allowed ${client.label()} configuration target")
+    }
+
+    // Read backup with O_NOFOLLOW + regular-file verification (16 MiB cap) to close symlink TOCTOU.
+    let raw_buf = try { std.sys.Fs.read_regular_bounded_nofollow(canon_backup, 16_777_216u64)? } catch {
+        e => fail sync_err("failed to read backup '$clean_backup': ${e.kind}")
+    }
+    let raw_bytes = raw_buf.into_vec()
+
+    if (try std.path.parent(raw_target)) is .Ok(parent) && !parent.is_empty() && parent != "." {
         try { std.sys.Fs.make_dir_all(parent)? } catch {
             e => fail sync_err("failed to create restore parent directory '$parent': ${e.kind}")
         }
     }
-    if !write_private_bytes_0600(target_path, raw_bytes.view_of()) {
-        fail sync_err("failed to atomically restore '$target_path' from '$backup_path'")
+    if !write_private_bytes_0600(raw_target, raw_bytes.view_of()) {
+        fail sync_err("failed to atomically restore '$raw_target' from '$clean_backup'")
     }
     ClientRestoreResult {
         client
-        backup_path: backup_path.clone()
-        target_path
+        backup_path: clean_backup
+        target_path: raw_target
         restored_bytes: raw_bytes.len()
     }
 }

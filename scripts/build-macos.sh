@@ -234,12 +234,7 @@ ${ICON_PLIST_ENTRY}
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
-  <key>SUFeedURL</key>
-  <string>https://github.com/MohMaya/hemogoblin/releases/latest/download/appcast.xml</string>
-  <key>SUPublicEDKey</key>
-  <string></string>
-  <key>SUEnableAutomaticChecks</key>
-  <false/>
+  <!-- Sparkle auto-updater keys (SUFeedURL, SUPublicEDKey, SUEnableAutomaticChecks) will be added once Sparkle.framework is bundled. -->
 </dict>
 </plist>
 EOF

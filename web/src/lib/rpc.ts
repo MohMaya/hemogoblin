@@ -233,14 +233,59 @@ export function createRpcClient(rawTransport?: RawRpcTransport): RpcClient {
   };
 }
 
-function selectDefaultTransport(): RawRpcTransport {
-  const nativeBridge = getNativeBridge();
-  if (nativeBridge !== null) {
-    return createNativeRawTransport(nativeBridge);
+export function createAuthRequiredRawTransport(): RawRpcTransport {
+  return {
+    kind: 'http',
+    async sendRaw(): Promise<unknown> {
+      return {
+        ok: false,
+        error: {
+          code: 'auth_required',
+          message:
+            'Control-plane access token is missing. Open the tokenized URL printed by `hemogoblin --web` (with `?token=...`) to authenticate this session.',
+          field: null,
+        },
+      };
+    },
+    subscribeRaw(): () => void {
+      return () => {
+        // No-op until a valid control-plane token is provided.
+      };
+    },
+  };
+}
+
+export interface DefaultTransportEnv {
+  readonly nativeBridge: NativeHemoBridge | null;
+  readonly token: string | null;
+  readonly protocol: string | null;
+  readonly isViteDev: boolean;
+}
+
+export function resolveDefaultTransport(env: DefaultTransportEnv): RawRpcTransport {
+  if (env.nativeBridge !== null) {
+    return createNativeRawTransport(env.nativeBridge);
   }
-  const token = extractAndStoreControlToken();
-  if (token !== null) {
-    return createHttpRawTransport(token);
+  if (env.token !== null) {
+    return createHttpRawTransport(env.token);
+  }
+  if ((env.protocol === 'http:' || env.protocol === 'https:') && !env.isViteDev) {
+    return createAuthRequiredRawTransport();
   }
   return createMockRawTransport();
+}
+
+function isViteDevMode(): boolean {
+  const metaEnv = import.meta.env;
+  return typeof metaEnv === 'object' && metaEnv !== null && metaEnv.DEV === true;
+}
+
+function selectDefaultTransport(): RawRpcTransport {
+  const protocol = typeof window !== 'undefined' ? window.location.protocol : null;
+  return resolveDefaultTransport({
+    nativeBridge: getNativeBridge(),
+    token: extractAndStoreControlToken(),
+    protocol,
+    isViteDev: isViteDevMode(),
+  });
 }

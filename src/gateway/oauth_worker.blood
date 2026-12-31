@@ -128,56 +128,28 @@ priv fn run_oauth_flow_scoped(
 ) -> Result<StoredOAuthRecord, OAuthError>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys }
 {
-    if is_loopback_http_endpoint(url) {
-        provide {
-            tls.awslc.Live,
-            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-        } {
-            try {
-                run_interactive_oauth_flow(
-                    server_id,
-                    server_name,
-                    url,
-                    www_opt,
-                    oauth_client_id,
-                    pre_secret,
-                    oauth_scopes,
-                    gens_ref,
-                    my_gen,
-                    stop_ref,
-                    on_auth_url,
-                    open_browser,
-                    cimd_url,
-                    redirect_port,
-                    stored_client
-                )?
-            }
-        }
-    } else {
-        // Enforce HTTPS and reject DNS-resolved private/loopback/link-local IPs at dial time.
-        provide {
-            tls.awslc.Live,
-            http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }),
-        } {
-            try {
-                run_interactive_oauth_flow(
-                    server_id,
-                    server_name,
-                    url,
-                    www_opt,
-                    oauth_client_id,
-                    pre_secret,
-                    oauth_scopes,
-                    gens_ref,
-                    my_gen,
-                    stop_ref,
-                    on_auth_url,
-                    open_browser,
-                    cimd_url,
-                    redirect_port,
-                    stored_client
-                )?
-            }
+    provide {
+        tls.awslc.Live,
+        SafeHttpClientFetchForOrigin(url.clone()),
+    } {
+        try {
+            run_interactive_oauth_flow(
+                server_id,
+                server_name,
+                url,
+                www_opt,
+                oauth_client_id,
+                pre_secret,
+                oauth_scopes,
+                gens_ref,
+                my_gen,
+                stop_ref,
+                on_auth_url,
+                open_browser,
+                cimd_url,
+                redirect_port,
+                stored_client
+            )?
         }
     }
 }
@@ -351,8 +323,17 @@ pub fn GatewayEngine.start_oauth_login(
         })
         st.revision = st.revision + 1
     }
-    // Give the worker an isolated empty oauth_threads handle so joining cannot self-deadlock.
+    // Give the worker an isolated empty oauth_threads handle so joining cannot self-deadlock,
+    // while propagating debug_flag and wake_hub so OAuth debug logs and --web SSE wakes work.
     let empty_othreads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let dbg_copy: Option<std.sync.Shared<std.sync.Atomic<bool>>> = match eng.debug_flag {
+        .Some(f) => .Some(f.share())
+        .None => .None
+    }
+    let wake_copy: Option<std.sync.Shared<std.sync.Mutex<WakeHub>>> = match eng.wake_hub {
+        .Some(h) => .Some(h.share())
+        .None => .None
+    }
     let gate_copy: Option<OAuthRefreshGate> = match eng.oauth_refresh_gate {
         .Some(g) => .Some(g.share())
         .None => .None
@@ -363,6 +344,8 @@ pub fn GatewayEngine.start_oauth_login(
         stop_flag: eng.stop_flag.share()
         auth_gens: eng.auth_gens.share()
         oauth_threads: std.sync.Shared.new_mutex(move empty_othreads)
+        debug_flag: move dbg_copy
+        wake_hub: move wake_copy
         oauth_refresh_gate: move gate_copy
     }
     let sid = server_id.clone()

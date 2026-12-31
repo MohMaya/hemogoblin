@@ -391,6 +391,8 @@ uint64_t hemo_ipc_resolve_socket_path(
     return 0;
 }
 
+static pthread_mutex_t g_hemo_umask_mu = PTHREAD_MUTEX_INITIALIZER;
+
 int32_t hemo_ipc_listen(const uint8_t *sock_path, size_t sock_path_len) {
     struct sockaddr_un addr;
     if (!sock_path || sock_path_len == 0 || sock_path_len >= sizeof(addr.sun_path) || memchr(sock_path, '\0', sock_path_len)) {
@@ -403,6 +405,23 @@ int32_t hemo_ipc_listen(const uint8_t *sock_path, size_t sock_path_len) {
 
     if (hemo_mkdir_parents_private(path) != 0) {
         return -1;
+    }
+
+    // Enforce 0700 on the existing parent directory when owned by the current effective UID.
+    const char *slash = strrchr(path, '/');
+    if (slash && slash > path) {
+        char parent_dir[sizeof(addr.sun_path)];
+        size_t plen = (size_t)(slash - path);
+        memcpy(parent_dir, path, plen);
+        parent_dir[plen] = '\0';
+        struct stat pst;
+        if (lstat(parent_dir, &pst) == 0 && S_ISDIR(pst.st_mode) && pst.st_uid == geteuid()) {
+            if ((pst.st_mode & 0777) != 0700) {
+                if (chmod(parent_dir, (mode_t)0700) != 0) {
+                    return -1;
+                }
+            }
+        }
     }
 
     struct stat st;
@@ -425,7 +444,16 @@ int32_t hemo_ipc_listen(const uint8_t *sock_path, size_t sock_path_len) {
     addr.sun_family = AF_UNIX;
     memcpy(addr.sun_path, path, sock_path_len + 1);
 
-    if (bind(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
+    // Tighten umask(0077) around bind() so daemon.sock is never exposed with looser permissions.
+    pthread_mutex_lock(&g_hemo_umask_mu);
+    mode_t prev_umask = umask((mode_t)0077);
+    int bind_rc = bind(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+    int bind_errno = errno;
+    (void)umask(prev_umask);
+    pthread_mutex_unlock(&g_hemo_umask_mu);
+
+    if (bind_rc != 0) {
+        errno = bind_errno;
         close(fd);
         return -1;
     }

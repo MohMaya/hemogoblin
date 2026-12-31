@@ -324,7 +324,7 @@ pub fn execute_dynamic_search_tools(routes: RouteTable, arguments_raw: str) -> m
     let total_enabled: u64 = 0u64
     let scored: Vec<ScoredTool> = []
     for tr in routes.tool_list {
-        if !tr.enabled { continue }
+        if !tr.enabled || tr.schema_changed { continue }
         total_enabled += 1u64
         if server_filter is .Some(sf) && !std.text.eq_ignore_ascii_case(tr.server_id, sf) {
             continue

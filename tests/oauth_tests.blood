@@ -932,3 +932,164 @@ test "OAuthCallbackApp enforces Host check, CSP/X-Frame-Options, and never overw
         assert code == "first-good-code"
     }
 }
+
+priv layer PoisonedLocalHostLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        match std.text.ascii_lower_str(host) {
+            "evil.local" => ["169.254.169.254"]
+            "linklocal.local" => ["fe80::1"]
+            "imds6.local" => ["fd00:ec2::254"]
+            "mapped.local" => ["::ffff:169.254.169.254"]
+            "mappedhex.local" => ["::ffff:a9fe:a9fe"]
+            "spoof.localhost" => ["169.254.169.254"]
+            "pub.local" => ["93.184.216.34"]
+            _ => ["127.0.0.1"]
+        }
+    }
+}
+
+priv fn oauth_test_serve_single_redirect(
+    move listener: std.os.Fd,
+    location: str,
+) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move listener)
+    if (try std.sys.Net.accept(listener)) is .Ok(conn) {
+        defer std.sys.Net.close_quiet(move conn)
+        let req_buf = std.bytes.Bytes.new()
+        let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 4096u64)
+        let raw = "HTTP/1.1 302 Found\r\nLocation: $location\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let bytes: [u8] = raw
+        let _ = try std.sys.Net.send(conn, bytes)
+    }
+}
+
+test "SafeHttpClientFetch blocks *.local metadata DNS bypasses, origin escapes, and 3xx redirects to IMDS/private IPs" {
+    // 1. Strict URL classifier rejects multi-label *.local bypasses, metadata.local, IPv4-mapped IPv6, and integer IPs.
+    assert !is_explicit_loopback_or_lan_url("http://169.254.169.254.local/latest")
+    assert !is_explicit_loopback_or_lan_url("http://metadata.local/latest")
+    assert !is_explicit_loopback_or_lan_url("http://a.b.local/mcp")
+    assert !is_explicit_loopback_or_lan_url("http://..local/mcp")
+    assert !is_explicit_loopback_or_lan_url("http://[::ffff:169.254.169.254]/latest")
+    assert !is_explicit_loopback_or_lan_url("http://[::ffff:a9fe:a9fe]/latest")
+    assert !is_explicit_loopback_or_lan_url("http://2852039166/latest")
+    assert !is_explicit_loopback_or_lan_url("http://0xa9fea9fe/latest")
+    assert !is_explicit_loopback_or_lan_url("http://mybox.local./mcp")
+
+    // 2. Redirect location validator blocks metadata, link-local, and remote->private/cleartext redirects.
+    assert oauth_validate_redirect_location("https://mcp.linear.app/mcp", "http://169.254.169.254/latest/meta-data/", false).is_err()
+    assert oauth_validate_redirect_location("https://mcp.linear.app/mcp", "http://127.0.0.1:7420/mcp", false).is_err()
+    assert oauth_validate_redirect_location("https://mcp.linear.app/mcp", "http://192.168.1.1/admin", false).is_err()
+    assert oauth_validate_redirect_location("https://mcp.linear.app/mcp", "//169.254.169.254/latest", false).is_err()
+    assert oauth_validate_redirect_location("http://127.0.0.1:8080/mcp", "http://169.254.169.254/latest", true).is_err()
+    assert oauth_validate_redirect_location("http://127.0.0.1:8080/mcp", "http://192.168.1.1/admin", true).is_err()
+    assert oauth_validate_redirect_location("https://mcp.linear.app/mcp", "/v2/mcp", false).is_ok()
+    assert oauth_validate_redirect_location("https://mcp.linear.app/mcp", "https://auth.linear.app/authorize", false).is_ok()
+
+    // 3. Dial-time DNS filter under SafeHttpClientFetch rejects *.local and *.localhost resolving to IMDS/link-local/public.
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        PoisonedLocalHostLookup,
+        SafeHttpClientFetch,
+    } {
+        let r_imds = try http.Client.get("http://evil.local:8080/latest/meta-data/")
+        assert r_imds is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+
+        let r_ll = try http.Client.get("http://linklocal.local:8080/mcp")
+        assert r_ll is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+
+        let r_imds6 = try http.Client.get("http://imds6.local:8080/latest")
+        assert r_imds6 is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+
+        let r_mapped = try http.Client.get("http://mapped.local:8080/latest")
+        assert r_mapped is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+
+        let r_mapped_hex = try http.Client.get("http://mappedhex.local:8080/latest")
+        assert r_mapped_hex is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+
+        let r_spoof_lo = try http.Client.get("http://spoof.localhost:8080/latest")
+        assert r_spoof_lo is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+
+        let r_pub_local = try http.Client.get("http://pub.local:8080/mcp")
+        assert r_pub_local is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+
+        let r_direct_imds = try http.Client.get("http://169.254.169.254/latest/meta-data/")
+        assert r_direct_imds is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+    }
+
+    // 4. Origin-scoped SafeHttpClientFetchForOrigin(remote HTTPS) refuses ALL local/LAN/metadata targets!
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        SafeHttpClientFetchForOrigin("https://mcp.linear.app/mcp"),
+    } {
+        let r_lo = try http.Client.get("http://127.0.0.1:7420/mcp")
+        assert r_lo is .Err(.Request { kind: .Insecure, .. })
+
+        let r_lan = try http.Client.get("http://192.168.1.20:3000/mcp")
+        assert r_lan is .Err(.Request { kind: .Insecure, .. })
+
+        let r_mdns = try http.Client.get("https://mybox.local/mcp")
+        assert r_mdns.is_err()
+
+        let r_imds = try http.Client.get("http://169.254.169.254/latest/meta-data/")
+        assert r_imds is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+    }
+
+    // 5. Live 302 redirect to 169.254.169.254 and 192.168.1.1 is refused with BadRedirect by SafeHttpClientFetch!
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        SafeHttpClientFetch,
+    } {
+        let l1 = http.listen_on(http.LOOPBACK, 0u16)?
+        let p1 = std.sys.Net.local_port(l1) ?? 0u16
+        let t1 = std.sys.Thread.spawn(move l1) { move fd =>
+            oauth_test_serve_single_redirect(move fd, "http://169.254.169.254/latest/meta-data/")
+        }
+        match move t1 {
+            .Ok(thr1) => {
+                let redir_imds = try http.Client.get("http://127.0.0.1:$p1/mcp")
+                std.sys.Thread.join(move thr1)
+                assert redir_imds is .Err(.Request { kind: .BadRedirect { .. }, .. })
+            }
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg: fd, .. } = move err
+                std.sys.Net.close_quiet(move fd)
+                assert false
+            }
+        }
+
+        let l2 = http.listen_on(http.LOOPBACK, 0u16)?
+        let p2 = std.sys.Net.local_port(l2) ?? 0u16
+        let t2 = std.sys.Thread.spawn(move l2) { move fd =>
+            oauth_test_serve_single_redirect(move fd, "http://192.168.1.1/admin")
+        }
+        match move t2 {
+            .Ok(thr2) => {
+                let redir_lan = try http.Client.get("http://127.0.0.1:$p2/mcp")
+                std.sys.Thread.join(move thr2)
+                assert redir_lan is .Err(.Request { kind: .BadRedirect { .. }, .. })
+            }
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg: fd, .. } = move err
+                std.sys.Net.close_quiet(move fd)
+                assert false
+            }
+        }
+    }
+}
