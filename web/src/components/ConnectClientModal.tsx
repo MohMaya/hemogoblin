@@ -1,0 +1,384 @@
+import { AlertTriangle, CheckCircle2, History, RotateCcw, ShieldCheck } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { formatBytes, pluralize } from '../lib/format';
+import { useAppStore } from '../lib/store';
+import type { PreviewClientSyncResult, SyncMode, WorkspacePolicy } from '../types/protocol';
+import { Button } from './ui/Button';
+import { ClientIcon } from './ui/BrandMark';
+import { DialogShell } from './ui/DialogShell';
+
+export function ConnectClientModal() {
+  const {
+    rpc,
+    clients,
+    profiles,
+    bootstrap,
+    connectClientSlug,
+    openConnectClientModal,
+    refreshAll,
+    showToast,
+    reportError,
+  } = useAppStore();
+
+  const client = clients.find((c) => c.slug === connectClientSlug) ?? null;
+
+  const [mode, setMode] = useState<SyncMode>('connect_and_migrate');
+  const [profile, setProfile] = useState<string>('default');
+  const [workspacePolicy, setWorkspacePolicy] = useState<WorkspacePolicy>('skip_repo_local');
+  const [filePath, setFilePath] = useState<string | null>(null);
+  const [preview, setPreview] = useState<PreviewClientSyncResult | null>(null);
+  const [loadingPreview, setLoadingPreview] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!client) return;
+    setMode(client.importable_servers.length > 0 ? 'connect_and_migrate' : 'connect_only');
+    setProfile(client.assigned_profile ?? bootstrap?.default_profile ?? 'default');
+    setWorkspacePolicy('skip_repo_local');
+    setFilePath(client.primary_path || null);
+  }, [client, bootstrap?.default_profile]);
+
+  useEffect(() => {
+    if (!client) {
+      setPreview(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingPreview(true);
+    void rpc
+      .call('preview_client_sync', {
+        client_slug: client.slug,
+        mode,
+        profile,
+        workspace_policy: workspacePolicy,
+        file_path: filePath,
+      })
+      .then((res) => {
+        if (!cancelled) setPreview(res);
+      })
+      .catch((err) => {
+        if (!cancelled) reportError(err, 'Could not generate configuration diff preview.');
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPreview(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [rpc, client, mode, profile, workspacePolicy, filePath, reportError]);
+
+  if (!client) return null;
+
+  const hasWorkspaceWarning =
+    client.primary_scope === 'workspace' ||
+    client.files.some((f) => f.workspace_scoped_server_ids.length > 0) ||
+    client.importable_servers.some((s) => s.workspace_bound);
+
+  const handleApply = async () => {
+    setSubmitting(true);
+    try {
+      const res = await rpc.call('connect_client', {
+        client_slug: client.slug,
+        mode,
+        profile,
+        workspace_policy: workspacePolicy,
+        file_path: filePath,
+        stage_migrated_servers: true,
+      });
+      await refreshAll();
+      const migratedNote =
+        res.migrated_server_ids.length > 0
+          ? ` and migrated ${pluralize(res.migrated_server_ids.length, 'server')}`
+          : '';
+      showToast(`Connected ${client.label}${migratedNote}`, { tone: 'ok' });
+      openConnectClientModal(null);
+    } catch (err) {
+      reportError(err, `Could not update ${client.label} configuration.`);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDisconnect = async () => {
+    setSubmitting(true);
+    try {
+      await rpc.call('disconnect_client', {
+        client_slug: client.slug,
+        file_path: filePath,
+      });
+      await refreshAll();
+      showToast(`Disconnected ${client.label}. Original config backed up.`, { tone: 'ok' });
+      openConnectClientModal(null);
+    } catch (err) {
+      reportError(err, `Could not disconnect ${client.label}.`);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleRestore = async (backupPath: string) => {
+    setSubmitting(true);
+    try {
+      await rpc.call('restore_client_backup', {
+        backup_path: backupPath,
+        target_path: filePath,
+      });
+      await refreshAll();
+      showToast(`Restored ${client.label} backup byte-for-byte`, { tone: 'ok' });
+      openConnectClientModal(null);
+    } catch (err) {
+      reportError(err, 'Could not restore backup.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const diffLines = (preview?.diff ?? '').split('\n');
+
+  return (
+    <DialogShell
+      open={connectClientSlug !== null}
+      onOpenChange={(open) => {
+        if (!open) openConnectClientModal(null);
+      }}
+      title={`${client.status === 'connected' ? 'Manage' : 'Connect'} ${client.label}`}
+      description={preview?.target_path ?? client.primary_path}
+      widthClass="max-w-[660px]"
+      headerExtra={<ClientIcon slug={client.slug} size={16} />}
+      footer={
+        <>
+          <div className="flex items-center gap-2">
+            {(client.status === 'connected' || client.status === 'mixed') && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => void handleDisconnect()}
+                disabled={submitting}
+                className="text-err hover:text-err"
+              >
+                Disconnect
+              </Button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => openConnectClientModal(null)}
+              disabled={submitting}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => void handleApply()}
+              disabled={submitting || loadingPreview}
+            >
+              {submitting
+                ? 'Applying…'
+                : mode === 'connect_and_migrate' && (preview?.migrated_server_ids.length ?? 0) > 0
+                  ? 'Connect & migrate'
+                  : client.status === 'connected'
+                    ? 'Update connection'
+                    : 'Connect'}
+            </Button>
+          </div>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        {/* Controls row: Mode & Profile */}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <label
+              htmlFor="sync-mode-select"
+              className="mb-1 block text-[12px] font-medium text-ink-secondary"
+            >
+              Sync mode
+            </label>
+            <select
+              id="sync-mode-select"
+              value={mode}
+              onChange={(ev) => {
+                const v = ev.target.value;
+                if (v === 'connect_and_migrate' || v === 'connect_only') setMode(v);
+              }}
+              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
+            >
+              <option value="connect_and_migrate">Connect &amp; migrate existing servers</option>
+              <option value="connect_only">Connect only (keep standalone servers)</option>
+            </select>
+          </div>
+
+          <div>
+            <label
+              htmlFor="sync-profile-select"
+              className="mb-1 block text-[12px] font-medium text-ink-secondary"
+            >
+              Tool profile
+            </label>
+            <select
+              id="sync-profile-select"
+              value={profile}
+              onChange={(ev) => setProfile(ev.target.value)}
+              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
+            >
+              {profiles.map((p) => (
+                <option key={p.name} value={p.name}>
+                  {p.display_name} ({p.mode === 'dynamic' ? 'Dynamic' : pluralize(p.active_tools, 'tool')})
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {/* File selector when multiple config files exist */}
+        {client.files.length > 1 && (
+          <div>
+            <label
+              htmlFor="sync-file-select"
+              className="mb-1 block text-[12px] font-medium text-ink-secondary"
+            >
+              Target config file
+            </label>
+            <select
+              id="sync-file-select"
+              value={filePath ?? ''}
+              onChange={(ev) => setFilePath(ev.target.value)}
+              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
+            >
+              {client.files.map((f) => (
+                <option key={f.path} value={f.path}>
+                  [{f.scope}] {f.path}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {/* Workspace-scope guard */}
+        {hasWorkspaceWarning && (
+          <div className="rounded-[8px] border border-line bg-warn-bg/60 p-3 space-y-2">
+            <div className="flex items-start gap-2">
+              <AlertTriangle size={15} className="mt-0.5 shrink-0 text-warn" aria-hidden="true" />
+              <div className="min-w-0 text-[12.5px]">
+                <div className="font-medium text-warn">Workspace-scoped servers detected</div>
+                <p className="mt-0.5 text-ink-secondary">
+                  Repo-local servers using relative paths or workspace variables stay in this file by
+                  default so they do not break in other repositories.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 pl-6">
+              <button
+                type="button"
+                onClick={() => setWorkspacePolicy('skip_repo_local')}
+                className={`rounded-[5px] border px-2.5 py-1 text-[12px] transition-colors ${
+                  workspacePolicy === 'skip_repo_local'
+                    ? 'border-line-strong bg-elevated font-medium text-ink'
+                    : 'border-transparent text-ink-muted hover:text-ink'
+                }`}
+              >
+                Keep repo-local in workspace (recommended)
+              </button>
+              <button
+                type="button"
+                onClick={() => setWorkspacePolicy('pin_absolute_paths')}
+                className={`rounded-[5px] border px-2.5 py-1 text-[12px] transition-colors ${
+                  workspacePolicy === 'pin_absolute_paths'
+                    ? 'border-line-strong bg-elevated font-medium text-ink'
+                    : 'border-transparent text-ink-muted hover:text-ink'
+                }`}
+              >
+                Pin absolute paths &amp; migrate
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Warnings from preview */}
+        {preview && preview.warnings.length > 0 && (
+          <div className="space-y-1 rounded-[8px] border border-line bg-surface p-3 text-[12px] text-warn">
+            {preview.warnings.map((w, idx) => (
+              <div key={idx} className="flex items-start gap-2">
+                <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
+                <span>{w}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Unified diff preview */}
+        <div>
+          <div className="mb-1.5 flex items-center justify-between text-[12px]">
+            <span className="font-medium text-ink-secondary">Diff preview</span>
+            <span className="inline-flex items-center gap-1.5 text-ink-muted">
+              <ShieldCheck size={13} className="text-ok" aria-hidden="true" />
+              <span>Timestamped .bak created automatically before editing</span>
+            </span>
+          </div>
+          <div className="max-h-[240px] overflow-auto rounded-[8px] border border-line bg-[var(--bg-code)] p-3 font-mono text-[12px] leading-[1.55] select-text">
+            {loadingPreview ? (
+              <span className="text-ink-muted">Computing configuration diff…</span>
+            ) : preview && preview.diff.trim().length > 0 ? (
+              diffLines.map((line, idx) => {
+                const lineCls = line.startsWith('+') && !line.startsWith('+++')
+                  ? 'bg-ok-bg/60 text-ok'
+                  : line.startsWith('-') && !line.startsWith('---')
+                    ? 'bg-err-bg/60 text-err'
+                    : line.startsWith('@@')
+                      ? 'text-accent'
+                      : 'text-ink-secondary';
+                return (
+                  <div key={idx} className={`whitespace-pre-wrap break-all px-1 ${lineCls}`}>
+                    {line || ' '}
+                  </div>
+                );
+              })
+            ) : (
+              <div className="flex items-center gap-2 text-ink-muted">
+                <CheckCircle2 size={14} className="text-ok" aria-hidden="true" />
+                <span>Configuration is already up to date.</span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Timestamped Backups */}
+        {client.backups.length > 0 && (
+          <div className="rounded-[8px] border border-line-subtle bg-surface p-3">
+            <div className="mb-2 flex items-center gap-1.5 text-[12px] font-medium text-ink-secondary">
+              <History size={13} aria-hidden="true" />
+              <span>Saved backups ({client.backups.length})</span>
+            </div>
+            <div className="divide-y divide-line-subtle">
+              {client.backups.slice(0, 4).map((b) => (
+                <div
+                  key={b.backup_path}
+                  className="flex items-center justify-between gap-2 py-1.5 text-[12px]"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate font-mono text-ink">{b.file_name}</div>
+                    <div className="text-[11.5px] text-ink-muted tabular-nums">
+                      {b.timestamp} · {formatBytes(b.size_bytes)}
+                    </div>
+                  </div>
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => void handleRestore(b.backup_path)}
+                    disabled={submitting}
+                  >
+                    <RotateCcw size={12} aria-hidden="true" />
+                    <span>Restore</span>
+                  </Button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </DialogShell>
+  );
+}
