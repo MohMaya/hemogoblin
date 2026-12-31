@@ -256,6 +256,25 @@ test "DaemonIpcSys single-instance lock, long-path socket hashing, AF_UNIX 0600 
         DaemonIpcSys.unlink_socket(sb)
         assert !(std.sys.Fs.exists(short_sock) ?? true)
 
+        // 3b. Non-hemogoblin parent directory permissions must NOT be tightened to 0700.
+        let pid = ProcessMetricsSys.getpid()
+        let shared_dir = "/tmp/wksp-$pid"
+        let _ = try std.sys.Fs.remove_tree(shared_dir)
+        std.sys.Fs.make_dir_all(shared_dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(shared_dir) }
+        let shared_sock = "$shared_dir/daemon.sock"
+        let shared_sb: [u8] = shared_sock
+        let before_mode = (std.sys.Fs.lstat(shared_dir)?).mode & 0o777u16
+        assert before_mode != 0o700u16
+        let sfd = DaemonIpcSys.listen_unix(shared_sb)
+        assert sfd >= 0i32
+        let after_mode = (std.sys.Fs.lstat(shared_dir)?).mode & 0o777u16
+        assert after_mode == before_mode
+        let ssock_mode = (std.sys.Fs.lstat(shared_sock)?).mode & 0o777u16
+        assert ssock_mode == 0o600u16
+        DaemonIpcSys.close_fd(sfd)
+        DaemonIpcSys.unlink_socket(shared_sb)
+
         // 4. Signal handler state starts clear.
         DaemonIpcSys.install_signal_handlers()
         DaemonIpcSys.reset_stop_signal()

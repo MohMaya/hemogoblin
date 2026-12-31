@@ -393,6 +393,21 @@ uint64_t hemo_ipc_resolve_socket_path(
 
 static pthread_mutex_t g_hemo_umask_mu = PTHREAD_MUTEX_INITIALIZER;
 
+static bool hemo_is_private_socket_parent(const char *parent_dir) {
+    if (!parent_dir || parent_dir[0] == '\0') {
+        return false;
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0] != '\0' && strcmp(parent_dir, home) == 0) {
+        return false;
+    }
+    const char *base = strrchr(parent_dir, '/');
+    base = (base != NULL) ? base + 1 : parent_dir;
+    return strcmp(base, "hemogoblin") == 0
+        || strcmp(base, "Hemogoblin") == 0
+        || strncmp(base, "hemo-", 5) == 0;
+}
+
 int32_t hemo_ipc_listen(const uint8_t *sock_path, size_t sock_path_len) {
     struct sockaddr_un addr;
     if (!sock_path || sock_path_len == 0 || sock_path_len >= sizeof(addr.sun_path) || memchr(sock_path, '\0', sock_path_len)) {
@@ -407,18 +422,21 @@ int32_t hemo_ipc_listen(const uint8_t *sock_path, size_t sock_path_len) {
         return -1;
     }
 
-    // Enforce 0700 on the existing parent directory when owned by the current effective UID.
+    // Enforce 0700 only on dedicated Hemogoblin/temp socket directories owned by geteuid()
+    // so `--config ~/hemogoblin.toml` or project dirs never get silently tightened.
     const char *slash = strrchr(path, '/');
     if (slash && slash > path) {
         char parent_dir[sizeof(addr.sun_path)];
         size_t plen = (size_t)(slash - path);
         memcpy(parent_dir, path, plen);
         parent_dir[plen] = '\0';
-        struct stat pst;
-        if (lstat(parent_dir, &pst) == 0 && S_ISDIR(pst.st_mode) && pst.st_uid == geteuid()) {
-            if ((pst.st_mode & 0777) != 0700) {
-                if (chmod(parent_dir, (mode_t)0700) != 0) {
-                    return -1;
+        if (hemo_is_private_socket_parent(parent_dir)) {
+            struct stat pst;
+            if (lstat(parent_dir, &pst) == 0 && S_ISDIR(pst.st_mode) && pst.st_uid == geteuid()) {
+                if ((pst.st_mode & 0777) != 0700) {
+                    if (chmod(parent_dir, (mode_t)0700) != 0) {
+                        return -1;
+                    }
                 }
             }
         }

@@ -3447,19 +3447,34 @@ priv fn rpc_update_settings(
     let open_at_login_req = ctrl_param_bool(params, "open_at_login")
 
     // Apply macOS Open at Login before persisting SettingsPatch so a failed login-item
-    // update never leaves partial settings written to disk.
+    // update never leaves partial settings written to disk; roll back if patch fails.
+    let rollback_login_to: Option<bool> = .None
     if runtime.native_ui && std.os.target() is .MacOs {
         if open_at_login_req is .Some(enable_login) {
+            let prev_status = WebViewSys.open_at_login_status()
             let rc = WebViewSys.set_open_at_login(if enable_login { 1i32 } else { 0i32 })
             if rc < 0i32 {
                 return ctrl_err("unsupported", "Move Hemogoblin to Applications to enable Open at Login.", .Some("open_at_login"))
+            }
+            if prev_status == 0i32 || prev_status == 1i32 {
+                let prev_enabled = prev_status == 1i32
+                if prev_enabled != enable_login {
+                    rollback_login_to = .Some(prev_enabled)
+                }
             }
         }
     }
 
     let (next_cfg, restart_required) = match try eng.apply_settings_patch(patch) {
         .Ok(pair) => pair
-        .Err(e) => return ctrl_err("validation_error", e.message, ctrl_config_field_name(e.field))
+        .Err(e) => {
+            if runtime.native_ui && std.os.target() is .MacOs {
+                if rollback_login_to is .Some(prev_enabled) {
+                    let _ = WebViewSys.set_open_at_login(if prev_enabled { 1i32 } else { 0i32 })
+                }
+            }
+            return ctrl_err("validation_error", e.message, ctrl_config_field_name(e.field))
+        }
     }
 
     if runtime.native_ui && std.os.target() is .MacOs {

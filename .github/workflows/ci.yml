@@ -54,6 +54,17 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Check and test web UI
+        run: |
+          cd web
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun test
+          ! grep -rnE '\bany\b| as [A-Za-z]' src/
+
       - name: Build, test, and package Hemogoblin.app
         run: ./scripts/build-macos.sh
 

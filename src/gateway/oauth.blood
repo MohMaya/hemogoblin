@@ -831,6 +831,20 @@ priv fn oauth_extract_ipv4_mapped_v6(ip_lower: str) -> Option<(u8, u8, u8, u8)> 
     .None
 }
 
+priv fn oauth_is_all_zero_ipv6(ip: str) -> bool {
+    if !ip.contains(":") || ip.contains(":::") { return false }
+    let bytes: [u8] = ip
+    let saw_colon = false
+    for b in bytes {
+        if b == ':' {
+            saw_colon = true
+        } else if b != '0' {
+            return false
+        }
+    }
+    saw_colon
+}
+
 /// Returns `true` when `addr` is a cloud metadata, link-local, unspecified, or CGNAT IP literal
 /// that must NEVER be dialed even when loopback/LAN targets are permitted.
 pub fn oauth_is_blocked_metadata_or_link_local_ip(addr: str) -> bool {
@@ -846,7 +860,7 @@ pub fn oauth_is_blocked_metadata_or_link_local_ip(addr: str) -> bool {
             || (a == 169u8 && b == 254u8)
             || (a == 100u8 && b >= 64u8 && b <= 127u8)
     }
-    if ip == "::" || ip == "0:0:0:0:0:0:0:0" {
+    if oauth_is_all_zero_ipv6(ip) {
         return true
     }
     // IPv6 link-local fe80::/10 (fe80..febf) and AWS IPv6 IMDS fd00:ec2::/32

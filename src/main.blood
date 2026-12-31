@@ -1060,9 +1060,24 @@ priv fn cmd_auth(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, s
             std.sys.Stdio.eprintln("hemogoblin auth refresh: no stored OAuth token for '$sid'")
             return 1u8
         }
+        let refresh_url: Option<str> = .None
+        for s in cfg.servers {
+            if s.id == sid {
+                if s.transport is .Http { url, .. } {
+                    refresh_url = .Some(url.clone())
+                }
+                break
+            }
+        }
         let gate = OAuthRefreshGate.new()
         defer gate.release()
-        match try refresh_oauth_token_singleflight(gate, store_path, sid, rec.clone_val()) {
+        let refresh_res = match refresh_url {
+            .Some(srv_url) => provide { tls.awslc.Live, SafeHttpClientFetchForOrigin(srv_url) } {
+                try refresh_oauth_token_singleflight(gate, store_path, sid, rec.clone_val())
+            }
+            .None => try refresh_oauth_token_singleflight(gate, store_path, sid, rec.clone_val())
+        }
+        match refresh_res {
             .Ok(_) => {
                 cli_notify_daemon_reload_oauth(cfg_path)
                 std.sys.Stdio.eprintln("refreshed OAuth token for '$sid'")
@@ -1132,7 +1147,9 @@ priv fn cmd_auth(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, s
     }
 
     // Perform unauthenticated 401/403 discovery probe to capture WWW-Authenticate (RFC 9728).
-    let www_opt = probe_www_authenticate(url)
+    let www_opt = provide { tls.awslc.Live, SafeHttpClientFetchForOrigin(url) } {
+        probe_www_authenticate(url)
+    }
     let prev_scope: Option<str> = match existing_rec {
         .Some(r) => r.scope.clone()
         .None => .None

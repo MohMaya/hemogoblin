@@ -974,6 +974,14 @@ test "SafeHttpClientFetch blocks *.local metadata DNS bypasses, origin escapes, 
     assert !is_explicit_loopback_or_lan_url("http://2852039166/latest")
     assert !is_explicit_loopback_or_lan_url("http://0xa9fea9fe/latest")
     assert !is_explicit_loopback_or_lan_url("http://mybox.local./mcp")
+    assert oauth_is_blocked_metadata_or_link_local_ip("::")
+    assert oauth_is_blocked_metadata_or_link_local_ip("::0")
+    assert oauth_is_blocked_metadata_or_link_local_ip("0::")
+    assert oauth_is_blocked_metadata_or_link_local_ip("0::0")
+    assert oauth_is_blocked_metadata_or_link_local_ip("[::0]")
+    assert !oauth_is_blocked_metadata_or_link_local_ip("::1")
+    assert oauth_is_blocked_metadata_or_link_local_ip("0000::0000")
+    assert oauth_is_blocked_metadata_or_link_local_ip("0:0:0:0:0:0:0:0")
 
     // 2. Redirect location validator blocks metadata, link-local, and remote->private/cleartext redirects.
     assert oauth_validate_redirect_location("https://mcp.linear.app/mcp", "http://169.254.169.254/latest/meta-data/", false).is_err()
