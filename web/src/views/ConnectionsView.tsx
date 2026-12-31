@@ -36,7 +36,7 @@ import {
   pluralize,
   splitShellArguments,
 } from '../lib/format';
-import { filterConnectionGroups, isEditableEventTarget } from '../lib/selectors';
+import { isEditableEventTarget, resolveConnectionView } from '../lib/selectors';
 import { useAppStore } from '../lib/store';
 import type {
   ConnectionAccount,
@@ -144,7 +144,7 @@ export function ConnectionsView() {
     rpc,
     connectionGroups,
     toolsData,
-    selectedConnectionId,
+    connectionSelection,
     selectedConnectionSubtab,
     openConnection,
     setSelectedConnectionSubtab,
@@ -158,8 +158,8 @@ export function ConnectionsView() {
     copyWithToast,
   } = useAppStore();
 
-  const [search, setSearch] = useState('');
-  const [previousSelection, setPreviousSelection] = useState(selectedConnectionId);
+  const [query, setSearch] = useState('');
+  const [previousSelection, setPreviousSelection] = useState(connectionSelection);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const sidebarItemRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const [stderrOpen, setStderrOpen] = useState(false);
@@ -189,18 +189,14 @@ export function ConnectionsView() {
   const [renamePrefixDirty, setRenamePrefixDirty] = useState(false);
   const [renaming, setRenaming] = useState(false);
 
-  const filtered = useMemo(
-    () => filterConnectionGroups(connectionGroups, search),
-    [connectionGroups, search],
+  const { search, filtered, selectedAccount } = useMemo(
+    () => resolveConnectionView(connectionGroups, query, connectionSelection, previousSelection),
+    [connectionGroups, query, connectionSelection, previousSelection],
   );
 
-  // A new selection from outside the sidebar must own the detail pane and OAuth actions.
-  // Reset an incompatible filter before rendering controls for a different account.
-  if (previousSelection !== selectedConnectionId) {
-    setPreviousSelection(selectedConnectionId);
-    if (search && !filtered.flatAccounts.some((account) => account.id === selectedConnectionId)) {
-      setSearch('');
-    }
+  if (previousSelection !== connectionSelection) {
+    setPreviousSelection(connectionSelection);
+    if (search !== query) setSearch(search);
   }
 
   const hasMultiGroup = useMemo(
@@ -212,20 +208,6 @@ export function ConnectionsView() {
       ),
     [filtered.groups],
   );
-
-  const selectedAccount = useMemo(() => {
-    const inFiltered = filtered.flatAccounts.find((a) => a.id === selectedConnectionId);
-    if (inFiltered) return inFiltered;
-    if (search.trim().length > 0 && filtered.flatAccounts.length > 0) {
-      return filtered.flatAccounts[0] ?? null;
-    }
-    for (const g of connectionGroups) {
-      for (const a of g.accounts) {
-        if (a.id === selectedConnectionId) return a;
-      }
-    }
-    return filtered.flatAccounts[0] ?? null;
-  }, [connectionGroups, selectedConnectionId, filtered.flatAccounts, search]);
 
   const selectedGroup: ConnectionGroup | null = useMemo(() => {
     if (!selectedAccount) return null;
@@ -2056,11 +2038,22 @@ export function ConnectionsView() {
           </div>
         ) : (
           <div className="hemo-dot-canvas flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-            <p className="type-body text-ink-secondary">No connections configured yet.</p>
-            <Button variant="primary" size="sm" onClick={() => openAddModal('catalog')}>
-              <Plus size={14} aria-hidden="true" />
-              <span>Add your first connection</span>
-            </Button>
+            {search.trim() ? (
+              <>
+                <p className="type-body text-ink-secondary">No matching connections.</p>
+                <Button variant="secondary" size="sm" onClick={() => setSearch('')}>Clear filter</Button>
+              </>
+            ) : connectionGroups.length > 0 ? (
+              <p className="type-body text-ink-secondary">Select a connection to see its details.</p>
+            ) : (
+              <>
+                <p className="type-body text-ink-secondary">No connections configured yet.</p>
+                <Button variant="primary" size="sm" onClick={() => openAddModal('catalog')}>
+                  <Plus size={14} aria-hidden="true" />
+                  <span>Add your first connection</span>
+                </Button>
+              </>
+            )}
           </div>
         )}
       </div>

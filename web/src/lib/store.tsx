@@ -10,7 +10,7 @@ import {
 } from 'react';
 import { createRpcClient, type RpcClient } from './rpc';
 import { copyToClipboard } from './format';
-import { isEditableEventTarget } from './selectors';
+import { isEditableEventTarget, type ConnectionSelection } from './selectors';
 import type {
   ActivityEntry,
   BootstrapResult,
@@ -54,7 +54,7 @@ export interface AppStoreValue {
   readonly diagnostics: DiagnosticsResult | null;
 
   readonly activeTab: NavTab;
-  readonly selectedConnectionId: string | null;
+  readonly connectionSelection: ConnectionSelection | null;
   readonly selectedConnectionSubtab: 'accounts' | 'tools' | 'settings';
   readonly expandedToolName: string | null;
   readonly themeMode: ThemeMode;
@@ -158,7 +158,7 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
   const [diagnostics, setDiagnostics] = useState<DiagnosticsResult | null>(null);
 
   const [activeTab, setActiveTab] = useState<NavTab>('clients');
-  const [selectedConnectionId, setSelectedConnectionId] = useState<string | null>(null);
+  const [connectionSelection, setConnectionSelection] = useState<ConnectionSelection | null>(null);
   const [selectedConnectionSubtab, setSelectedConnectionSubtab] = useState<
     'accounts' | 'tools' | 'settings'
   >('accounts');
@@ -290,12 +290,13 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
       const toolsRes = await rpc.call('list_tools', { profile: desiredProfile });
       setToolsData(toolsRes);
 
-      setSelectedConnectionId((prev) => {
+      setConnectionSelection((prev) => {
         if (prev !== null) {
-          const exists = connRes.groups.some((g) => g.accounts.some((a) => a.id === prev));
+          const exists = connRes.groups.some((g) => g.accounts.some((a) => a.id === prev.id));
           if (exists) return prev;
         }
-        return connRes.groups[0]?.accounts[0]?.id ?? null;
+        const first = connRes.groups[0]?.accounts[0];
+        return first ? { id: first.id } : null;
       });
 
       if (diagnosticsOpenRef.current) {
@@ -443,7 +444,7 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
 
   const openConnection = useCallback(
     (serverId: string, subtab: 'accounts' | 'tools' | 'settings' = 'accounts') => {
-      setSelectedConnectionId(serverId);
+      setConnectionSelection({ id: serverId });
       setSelectedConnectionSubtab(subtab);
       setActiveTab('connections');
     },
@@ -461,7 +462,7 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
   }, []);
 
   const openRenameConnection = useCallback((serverId: string) => {
-    setSelectedConnectionId(serverId);
+    setConnectionSelection({ id: serverId });
     setActiveTab('connections');
     setRenameConnectionId(serverId);
   }, []);
@@ -560,7 +561,7 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
       catalog,
       diagnostics,
       activeTab,
-      selectedConnectionId,
+      connectionSelection,
       selectedConnectionSubtab,
       expandedToolName,
       themeMode,
@@ -617,7 +618,7 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
       catalog,
       diagnostics,
       activeTab,
-      selectedConnectionId,
+      connectionSelection,
       selectedConnectionSubtab,
       expandedToolName,
       themeMode,
