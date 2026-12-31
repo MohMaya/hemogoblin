@@ -45,14 +45,18 @@ export function catalogHeaders(
   connectors: readonly CatalogConnector[],
   url: string,
   headers: readonly SecretEntryInput[],
+  previous: readonly SecretEntryInput[] = [],
 ): readonly SecretEntryInput[] {
   const key = catalogForUrl(connectors, url)?.auth_header?.toLowerCase();
   if (!key) return headers;
-  return headers.map((entry) =>
-    entry.masked || entry.key.toLowerCase() !== key
-      ? entry
-      : { ...entry, value: catalogHeaderValue(key, entry.value) },
-  );
+  const original = previous.find((entry) => entry.key.toLowerCase() === key);
+  return headers.map((entry) => {
+    if (entry.masked || entry.key.toLowerCase() !== key) return entry;
+    if (original && !original.masked && original.value === entry.value) return entry;
+    // In Settings a variable can supply the entire header, including its scheme.
+    if (entry.value.includes('${')) return entry;
+    return { ...entry, value: catalogHeaderValue(key, entry.value) };
+  });
 }
 
 export function buildCatalogSetup(

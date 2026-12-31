@@ -165,6 +165,19 @@ describe('catalog setup', () => {
     expect(catalogHeaders(connectors, 'https://mcp.exa.ai/mcp', [apiKey])).toEqual([apiKey]);
   });
 
+  test('editing a different header keeps the complete Authorization value supplied by the environment', () => {
+    const region = 'https://mcp.datadoghq.eu/v1/mcp';
+    const auth = { key: 'Authorization', value: '${DUMMY_TOKEN}', masked: false };
+    const previous = [auth, { key: 'X-Team', value: 'dev' }];
+    const edited = [auth, { key: 'X-Team', value: 'ops' }];
+    expect(catalogHeaders(connectors, region, edited, previous)).toEqual(edited);
+    const replacement = { ...auth, value: '${OTHER_AUTH_HEADER}' };
+    expect(catalogHeaders(connectors, region, [replacement], previous)).toEqual([replacement]);
+    const plain = { ...auth, value: 'replacement' };
+    expect(catalogHeaders(connectors, region, [plain], previous)).toEqual([{ ...plain, value: 'Bearer replacement' }]);
+    expect(catalogHeaders(connectors, region, [plain], [plain])).toEqual([plain]);
+  });
+
   test('uses the selected Datadog region with a required bearer token', () => {
     const datadog = connector('datadog');
     expect(buildCatalogSetup(datadog, '', '', '', 'https://mcp.datadoghq.eu/v1/mcp')).toBeNull();

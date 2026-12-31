@@ -111,7 +111,7 @@ function toSecretEntries(inputs: readonly SecretEntryInput[] | undefined, existi
       if (entry.masked && prev) {
         return prev;
       }
-      const isSecret = /token|key|secret|auth|pass|cookie|^database_uri$/i.test(entry.key);
+      const isSecret = /token|key|secret|auth|pass|cookie|database_uri|database_url|connection_string|dsn/i.test(entry.key);
       return {
         key: entry.key.trim(),
         value: isSecret ? '••••••••' : entry.value,

@@ -646,7 +646,7 @@ export function ConnectionsView() {
       if (!nextUrl) return;
       if (!overrideHeaders && nextUrl === acct.transport.url) return;
       const headersInput = overrideHeaders
-        ? catalogHeaders(catalog, nextUrl, overrideHeaders)
+        ? catalogHeaders(catalog, nextUrl, overrideHeaders, acct.transport.headers)
         : acct.transport.headers.map(({ key, value, masked }) => ({ key, value, masked }));
       void commitServerPatch(acct, {
         id: acct.id,

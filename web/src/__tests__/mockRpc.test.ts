@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { buildCatalogSetup } from '../lib/catalogSetup';
 import { createMockRawTransport, createRpcClient } from '../lib/rpc';
 import type { PushEvent, ServerTransportInput } from '../types/protocol';
 import { RpcClientError } from '../types/protocol';
@@ -226,9 +227,8 @@ describe('Mock RPC round-trips across all control-plane workflows', () => {
     const rpc = createRpcClient(createMockRawTransport());
     const { connectors } = await rpc.call('list_catalog', {});
     const datadog = connectors.find((connector) => connector.slug === 'datadog');
-    const postgres = connectors.find((connector) => connector.slug === 'postgres');
     const [primary, alternate] = datadog?.endpoints ?? [];
-    if (!primary || !alternate || !postgres?.default_command) throw new Error('Missing connector defaults');
+    if (!primary || !alternate) throw new Error('Missing connector defaults');
     expect(datadog).toMatchObject({
       default_url: primary.url,
       auth_hint: 'api_key',
@@ -238,19 +238,17 @@ describe('Mock RPC round-trips across all control-plane workflows', () => {
     expect(await rpc.call('probe_url', { url: alternate.url })).toMatchObject({
       catalog_slug: 'datadog', requires_oauth: false,
     });
-    const { server_id: id } = await rpc.call('add_server', {
-      name: postgres.name,
-      transport: {
-        kind: 'stdio',
-        command: postgres.default_command,
-        args: postgres.default_args,
-        env: [{ key: 'DATABASE_URI', value: 'test fixture' }],
-      },
-    });
-    const { groups } = await rpc.call('list_connections', {});
-    expect(groups.flatMap((group) => group.accounts).find((account) => account.id === id)).toMatchObject({
-      transport: { env: [{ key: 'DATABASE_URI', value: '••••••••', is_secret: true, masked: true }] },
-    });
+    const local = connectors.filter((c) => c.transport_kind === 'stdio' && c.auth_hint === 'api_key');
+    expect(local.map((c) => c.slug)).toEqual(expect.arrayContaining(['postgres', 'mongodb']));
+    for (const connector of local) {
+      const request = buildCatalogSetup(connector, '', 'test fixture', '');
+      if (!request) throw new Error(`Missing setup for ${connector.name}`);
+      const { server_id: id } = await rpc.call('add_server', request);
+      const { groups } = await rpc.call('list_connections', {});
+      expect(groups.flatMap((group) => group.accounts).find((account) => account.id === id)).toMatchObject({
+        transport: { env: [{ key: connector.auth_env_hint, value: '••••••••', is_secret: true, masked: true }] },
+      });
+    }
   });
 
   test('settings validation rejects invalid separator', async () => {
