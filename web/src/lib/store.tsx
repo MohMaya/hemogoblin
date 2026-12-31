@@ -183,6 +183,8 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
   const diagnosticsOpenRef = useRef(diagnosticsOpen);
   diagnosticsOpenRef.current = diagnosticsOpen;
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshInFlightRef = useRef(false);
+  const refreshQueuedRef = useRef(false);
 
   const dismissToast = useCallback((id: number) => {
     setToasts((prev) => prev.filter((item) => item.id !== id));
@@ -253,6 +255,11 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
   }, [rpc]);
 
   const refreshAll = useCallback(async () => {
+    if (refreshInFlightRef.current) {
+      refreshQueuedRef.current = true;
+      return;
+    }
+    refreshInFlightRef.current = true;
     try {
       const [boot, clientsRes, connRes, profRes, actRes, catRes] = await Promise.all([
         rpc.call('get_bootstrap', {}),
@@ -300,7 +307,12 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
         err instanceof Error ? err.message : 'Unable to reach Hemogoblin gateway control plane.';
       setInitialError(message);
     } finally {
+      refreshInFlightRef.current = false;
       setLoading(false);
+      if (refreshQueuedRef.current) {
+        refreshQueuedRef.current = false;
+        void refreshAll();
+      }
     }
   }, [rpc]);
 
@@ -334,7 +346,7 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
           refreshTimerRef.current = setTimeout(() => {
             refreshTimerRef.current = null;
             void refreshAll();
-          }, 80);
+          }, 150);
           break;
         }
         case 'activity_appended': {

@@ -7,46 +7,104 @@ priv enum DispHttpCheckout {
     Timeout
 }
 
-/// Exclusively checks out the live `mcp.http.Client` for `server_id` so concurrent calls never
-/// clone-and-overwrite session/bearer state. Waits briefly if another call holds it.
+priv fn disp_release_http_slot(eng: GatewayEngine, server_id: str, connection: u64) {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if connection != 0u64 && connection_id(st, server_id) != connection {
+            return
+        }
+        let cur: u64 = match st.http_in_flight.get_view(server_id) {
+            .Some(n) => n
+            .None => 0u64
+        }
+        if cur <= 1u64 {
+            let _ = st.http_in_flight.remove(server_id)
+        } else {
+            st.http_in_flight.insert(server_id.clone(), cur - 1u64)
+        }
+    }
+}
+
+/// Checks out an HTTP MCP client from the bounded per-server pool, lazily opening up to
+/// `HTTP_CLIENT_POOL_MAX_PER_SERVER` concurrent sessions so slow calls never head-of-line block
+/// fast calls to the same server. Falls back cleanly to waiting if a server rejects extra sessions.
 priv fn disp_checkout_http_client(
     eng: GatewayEngine,
     server_id: str,
     connection: u64,
     timeout_ms: u64,
-) -> DispHttpCheckout needs { std.sys.Clock } {
+) -> DispHttpCheckout needs { http.Client, std.sys.Clock } {
     let start_ns = std.sys.Clock.now()
     let budget_ns = if timeout_ms > 0u64 { timeout_ms * 1_000_000u64 } else { 30_000_000_000u64 }
+    let attempted_scale_out = false
     loop {
         if eng.should_stop() {
             return .Missing
         }
+        let should_dial = false
         let step: Option<DispHttpCheckout> = std.sync.Shared.with_mutex(eng.state) { mut st =>
             if connection != 0u64 && connection_id(st, server_id) != connection {
                 return .Some(.Replaced)
             }
-            if st.http_checked_out.contains(server_id) {
-                return .None
-            }
-            match st.http_clients.remove(server_id) {
-                .Some(hc) => {
-                    st.http_checked_out.insert(server_id.clone(), connection)
-                    .Some(.Client { hc: move hc })
+            if st.http_clients.remove(server_id) is .Some(pool) {
+                if !pool.is_empty() {
+                    let hc = match try pool.pop() {
+                        .Ok(c) => c
+                        .Err(_) => return .Some(.Missing)
+                    }
+                    if !pool.is_empty() {
+                        st.http_clients.insert(server_id.clone(), move pool)
+                    }
+                    let cur: u64 = match st.http_in_flight.get_view(server_id) {
+                        .Some(n) => n
+                        .None => 0u64
+                    }
+                    st.http_in_flight.insert(server_id.clone(), cur + 1u64)
+                    return .Some(.Client { hc: move hc })
                 }
-                .None => .Some(.Missing)
             }
+            let in_flight: u64 = match st.http_in_flight.get_view(server_id) {
+                .Some(n) => n
+                .None => 0u64
+            }
+            if in_flight == 0u64 {
+                return .Some(.Missing)
+            }
+            if in_flight < HTTP_CLIENT_POOL_MAX_PER_SERVER && !attempted_scale_out {
+                st.http_in_flight.insert(server_id.clone(), in_flight + 1u64)
+                should_dial = true
+            }
+            .None
         }
         if move step is .Some(res) {
             return move res
         }
+        if should_dial {
+            match disp_connect_http_client_for_server(eng, server_id) {
+                .Ok(new_hc) => {
+                    let still_current = std.sync.Shared.with_mutex(eng.state) { mut st =>
+                        connection == 0u64 || connection_id(st, server_id) == connection
+                    }
+                    if still_current {
+                        return .Client { hc: move new_hc }
+                    }
+                    disp_release_http_slot(eng, server_id, connection)
+                    new_hc.close()
+                    return .Replaced
+                }
+                .Err(_) => {
+                    disp_release_http_slot(eng, server_id, connection)
+                    attempted_scale_out = true
+                }
+            }
+        }
         if std.sys.Clock.now().saturating_sub(start_ns) >= budget_ns {
             return .Timeout
         }
-        std.time.sleep(std.time.millis(5))
+        std.time.sleep(std.time.millis(2))
     }
 }
 
-/// Returns an exclusively checked-out `mcp.http.Client` to `eng.state`, or closes it cleanly if replaced.
+/// Returns a checked-out `mcp.http.Client` to the bounded per-server pool, or closes it cleanly if replaced/full.
 priv fn disp_return_http_client(
     eng: GatewayEngine,
     id: str,
@@ -54,10 +112,31 @@ priv fn disp_return_http_client(
     move client: mcp.http.Client,
 ) -> bool needs { http.Client, std.sys.Clock } {
     let stray: Option<mcp.http.Client> = std.sync.Shared.with_mutex(eng.state) { mut st =>
-        let _ = st.http_checked_out.remove(id)
-        if connection != 0u64 && connection_id(st, id) == connection && !st.http_clients.contains(id) {
-            st.http_clients.insert(id.clone(), move client)
-            .None
+        let is_current = connection == 0u64 || connection_id(st, id) == connection
+        if is_current {
+            let cur: u64 = match st.http_in_flight.get_view(id) {
+                .Some(n) => n
+                .None => 0u64
+            }
+            if cur <= 1u64 {
+                let _ = st.http_in_flight.remove(id)
+            } else {
+                st.http_in_flight.insert(id.clone(), cur - 1u64)
+            }
+        }
+        if connection != 0u64 && connection_id(st, id) == connection {
+            let pool: Vec<mcp.http.Client> = match st.http_clients.remove(id) {
+                .Some(p) => p
+                .None => []
+            }
+            if pool.len() < HTTP_CLIENT_POOL_MAX_PER_SERVER {
+                pool.push(move client)
+                st.http_clients.insert(id.clone(), move pool)
+                .None
+            } else {
+                st.http_clients.insert(id.clone(), move pool)
+                .Some(move client)
+            }
         } else {
             .Some(move client)
         }
@@ -206,6 +285,7 @@ priv fn disp_singleflight_oauth_refresh(
                     })
                     st.revision += 1
                     st.event_revision += 1
+                    st.ui_state_revision += 1
                     .Some(st.event_revision)
                 }
             }
@@ -289,13 +369,11 @@ priv fn disp_is_session_expired(ce: mcp.http.Client.Error) -> bool {
     }
 }
 
-/// Re-initializes an upstream HTTP MCP session after `404` / `SessionExpired`, closing `old_hc`.
-priv fn disp_reinit_http_client(
+/// Connects a fresh `mcp.http.Client` for `server_id` (used both for lazy pool scale-out and 404 re-init).
+priv fn disp_connect_http_client_for_server(
     eng: GatewayEngine,
     server_id: str,
-    move old_hc: mcp.http.Client,
 ) -> Result<mcp.http.Client, UpstreamError> needs { std.sys.Clock, http.Client } {
-    old_hc.close()
     let cfg_info: Option<(str, Map<str, str>, Option<str>, u64, u64, u64, Option<str>)> = std.sync.Shared.with_mutex(eng.state) { mut st =>
         let startup_ms = st.config.gateway.startup_timeout_ms
         let call_ms = st.config.gateway.call_timeout_ms
@@ -338,6 +416,16 @@ priv fn disp_reinit_http_client(
             }
         }
     }
+}
+
+/// Re-initializes an upstream HTTP MCP session after `404` / `SessionExpired`, closing `old_hc`.
+priv fn disp_reinit_http_client(
+    eng: GatewayEngine,
+    server_id: str,
+    move old_hc: mcp.http.Client,
+) -> Result<mcp.http.Client, UpstreamError> needs { std.sys.Clock, http.Client } {
+    old_hc.close()
+    disp_connect_http_client_for_server(eng, server_id)
 }
 
 /// Drains buffered events from `mcp.http.Client` after an RPC, forwarding progress and refreshing on `ListChanged`.
@@ -440,6 +528,9 @@ priv fn record_gateway_call(
         }
         st.revision = st.revision + 1
         st.event_revision += 1
+        if status != .Ok {
+            st.ui_state_revision += 1
+        }
         st.event_revision
     }
     eng_notify_wake_hub(eng.wake_hub, rev)
@@ -671,7 +762,7 @@ pub fn GatewayEngine.dispatch_tool_call_checked(
             connection = connection_id(st, tr.server_id)
             if st.mocks.get_view(tr.server_id) is .Some(mk) {
                 mock_opt = .Some(mk.to_owned())
-            } else if st.http_clients.contains(tr.server_id) || st.http_checked_out.contains(tr.server_id) {
+            } else if eng_has_http_client(st, tr.server_id) {
                 is_http = true
             }
         }
@@ -790,7 +881,7 @@ pub fn GatewayEngine.dispatch_tool_call_checked(
                             call_res = try { hc.call_tool(route.upstream_name, args_obj.clone())? }
                         } else {
                             let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
-                            std.sync.Shared.with_mutex(eng.state) { mut st => let _ = st.http_checked_out.remove(route.server_id) }
+                            disp_release_http_slot(eng, route.server_id, connection)
                             let msg = "upstream HTTP session expired and could not reinitialize"
                             record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), arguments_raw, msg, .Some(msg.clone()), .None, client_name)
                             if dbg_on { eng.record_debug("dispatch", "dispatch.tools_call", public_name, "error", dbg_sp.finish(), msg) }
@@ -948,7 +1039,7 @@ pub fn GatewayEngine.dispatch_read_resource_ctrl(
             connection = connection_id(st, sid)
             if st.mocks.get_view(sid) is .Some(mk) {
                 mock_opt = .Some(mk.to_owned())
-            } else if st.http_clients.contains(sid) || st.http_checked_out.contains(sid) {
+            } else if eng_has_http_client(st, sid) {
                 is_http = true
             }
         }
@@ -1016,7 +1107,7 @@ pub fn GatewayEngine.dispatch_read_resource_ctrl(
                             hc = move reinit_hc
                             r_res = try { hc.read_resource(upstream_uri)? }
                         } else {
-                            std.sync.Shared.with_mutex(eng.state) { mut st => let _ = st.http_checked_out.remove(server_id) }
+                            disp_release_http_slot(eng, server_id, connection)
                             let msg = "upstream HTTP session expired and could not reinitialize"
                             let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
                             record_gateway_call(eng, transport, server_id, "resources/read", uri, .Error, lat_us, uri.len(), msg.len(), uri, msg, .Some(msg.clone()), .None, client_name)
@@ -1121,7 +1212,7 @@ pub fn GatewayEngine.dispatch_get_prompt_ctrl(
             connection = connection_id(st, pr.server_id)
             if st.mocks.get_view(pr.server_id) is .Some(mk) {
                 mock_opt = .Some(mk.to_owned())
-            } else if st.http_clients.contains(pr.server_id) || st.http_checked_out.contains(pr.server_id) {
+            } else if eng_has_http_client(st, pr.server_id) {
                 is_http = true
             }
         }
@@ -1196,7 +1287,7 @@ pub fn GatewayEngine.dispatch_get_prompt_ctrl(
                             hc = move reinit_hc
                             p_res = try { hc.get_prompt(route.upstream_name, arguments)? }
                         } else {
-                            std.sync.Shared.with_mutex(eng.state) { mut st => let _ = st.http_checked_out.remove(route.server_id) }
+                            disp_release_http_slot(eng, route.server_id, connection)
                             let msg = "upstream HTTP session expired and could not reinitialize"
                             let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
                             record_gateway_call(eng, transport, route.server_id, "prompts/get", public_name, .Error, lat_us, req_bytes, msg.len(), public_name, msg, .Some(msg.clone()), .None, client_name)

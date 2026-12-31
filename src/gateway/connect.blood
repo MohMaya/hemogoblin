@@ -159,6 +159,7 @@ priv fn begin_connection(mut st: GatewayState, id: str) {
     }
     st.revision += 1
     st.event_revision += 1
+    st.ui_state_revision += 1
 }
 
 priv fn enqueue_connection(mut st: GatewayState, id: str) {
@@ -287,6 +288,7 @@ pub fn GatewayEngine.connect_server_with_env(
             st.statuses.insert(server_id.clone(), .Stopped)
             st.revision = st.revision + 1
             st.event_revision += 1
+            st.ui_state_revision += 1
         }
         eng.notify_change()
         return
@@ -431,6 +433,7 @@ pub fn GatewayEngine.connect_server_with_env(
                                     }
                                     st.revision = st.revision + 1
                                     st.event_revision += 1
+                                    st.ui_state_revision += 1
                                     if st.debug.enabled {
                                         let smp = conn_sp.finish()
                                         let _ = st.debug.record("upstream", "upstream.connect", server_id, "error", smp, "transport=stdio err=$bounded_err")
@@ -513,8 +516,7 @@ pub fn GatewayEngine.connect_server_with_env(
                             std.sync.Shared.with_mutex(eng.state) { mut st =>
                                 if server_matches_http_url(st, server_id, url) {
                                     let tool_cnt = disc.inventory.tools.len()
-                                    eng_retire_http_client(mut st, server_id)
-                                    st.http_clients.insert(server_id.clone(), move hc)
+                                    eng_store_initial_http_client(mut st, server_id, move hc)
                                     install_inventory(mut st, server_id, disc.inventory)
                                     st.statuses.insert(server_id.clone(), .Connected)
                                     eng_clear_diagnostic(mut st, server_id)
@@ -585,6 +587,7 @@ pub fn GatewayEngine.connect_server_with_env(
                                     eng_set_diagnostic(mut st, server_id, cause, reason)
                                     st.revision = st.revision + 1
                                     st.event_revision += 1
+                                    st.ui_state_revision += 1
                                     if st.debug.enabled {
                                         let smp = conn_sp.finish()
                                         let _ = st.debug.record("upstream", "upstream.connect", server_id, if denied { "forbidden" } else { "needs_auth" }, smp, "transport=http status=$code")
@@ -605,6 +608,7 @@ pub fn GatewayEngine.connect_server_with_env(
                                     eng_set_diagnostic(mut st, server_id, cause, emsg.clone())
                                     st.revision = st.revision + 1
                                     st.event_revision += 1
+                                    st.ui_state_revision += 1
                                     if st.debug.enabled {
                                         let smp = conn_sp.finish()
                                         let _ = st.debug.record("upstream", "upstream.connect", server_id, "error", smp, "transport=http retry_s=$delay err=$emsg")

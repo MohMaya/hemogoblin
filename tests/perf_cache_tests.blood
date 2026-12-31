@@ -1,0 +1,180 @@
+namespace hemogoblin
+
+priv fn perf_test_make_engine_with_tools() -> GatewayEngine needs { std.sys.Clock } fails { mcp.Error } {
+    let cfg = GatewayConfig {}
+    cfg.servers.push(ServerConfig {
+        id: "linear"
+        name: "Linear"
+        transport: .Http { url: "https://mcp.linear.app/mcp" }
+    })
+    let eng = GatewayEngine.new(cfg, .None)?
+    let inv = ServerInventory.new()
+    let schema_a = mcp.Schema.parse(r#"{"type":"object","properties":{"query":{"type":"string"}}}"#) ?? mcp.Schema.empty_object()
+    let schema_b = mcp.Schema.parse(r#"{"type":"object","properties":{"id":{"type":"string"}}}"#) ?? mcp.Schema.empty_object()
+    let schema_c = mcp.Schema.parse(r#"{"type":"object","properties":{"title":{"type":"string"}}}"#) ?? mcp.Schema.empty_object()
+    inv.tools.push(mcp.Tool.new("list_issues", "List issues in workspace", move schema_a))
+    inv.tools.push(mcp.Tool.new("get_issue", "Fetch a single issue by id", move schema_b))
+    inv.tools.push(mcp.Tool.new("search_docs", "Search project documentation", move schema_c))
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.inventories.insert("linear", inv)
+        let _ = eng_rebuild_catalog_checked(mut st, "perf_test_init")
+    }
+    eng
+}
+
+priv fn perf_test_first_text(res: mcp.Tool.Result) -> str {
+    for c in res.content {
+        if c is .Text { text } {
+            return text.clone()
+        }
+    }
+    ""
+}
+
+test "profile cache hits on same catalog_revision and invalidates on publish_catalog" {
+    provide { std.sys.Host } {
+        let eng = perf_test_make_engine_with_tools()?
+        defer eng.release()
+
+        let (rev1, has_after_first, count1) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            let key = ensure_cached_profile_view(mut st, .None)?
+            let present = st.profile_cache.get_view(key).is_some()
+            let n = match st.profile_cache.get_view(key) {
+                .Some(v) => v.total_enabled
+                .None => 0u64
+            }
+            (st.catalog_revision, present, n)
+        }
+        assert has_after_first
+        assert count1 == 3u64
+
+        // Second lookup on same revision must reuse cached entry without clearing.
+        let (rev2, still_same_rev) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            let key = ensure_cached_profile_view(mut st, .None)?
+            let cached_rev = match st.profile_cache.get_view(key) {
+                .Some(v) => v.catalog_revision
+                .None => 0u64
+            }
+            (st.catalog_revision, cached_rev == rev1)
+        }
+        assert rev2 == rev1
+        assert still_same_rev
+
+        // Updating catalog via rebuild clears profile_cache and bumps catalog_revision.
+        let (cache_empty_after_rebuild, rev3, count2) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            let inv = st.inventories.remove("linear") ?? ServerInventory.new()
+            let extra = mcp.Schema.empty_object()
+            inv.tools.push(mcp.Tool.new("archive_issue", "Archive an issue", move extra))
+            st.inventories.insert("linear", inv)
+            let _ = eng_rebuild_catalog_checked(mut st, "perf_test_add_tool")
+            let cleared = st.profile_cache.is_empty()
+            let key = ensure_cached_profile_view(mut st, .None)?
+            let n = match st.profile_cache.get_view(key) {
+                .Some(v) => v.total_enabled
+                .None => 0u64
+            }
+            (cleared, st.catalog_revision, n)
+        }
+        assert cache_empty_after_rebuild
+        assert rev3 > rev1
+        assert count2 == 4u64
+    }
+}
+
+test "indexed search matches unindexed search and reflects live tool_usage ranking" {
+    provide { std.sys.Host } {
+        let eng = perf_test_make_engine_with_tools()?
+        defer eng.release()
+
+        let (plain_text, idx_text_before) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            let key = ensure_cached_profile_view(mut st, .None)?
+            let .Some(view) = st.profile_cache.get_view(key) else {
+                return ("", "")
+            }
+            let plain = execute_dynamic_search_tools(view.routes, r#"{"query":"issue","limit":10}"#)
+            let idx_before = execute_dynamic_search_indexed(view.search_index, view.total_enabled, st.tool_usage, r#"{"query":"issue","limit":10}"#)
+            (perf_test_first_text(plain), perf_test_first_text(idx_before))
+        }
+        // Bump usage for get_issue without rebuilding cached search_index.
+        for _ in 0..10u64 {
+            eng.record_tool_usage("linear__get_issue", 100u64)
+        }
+        let idx_text_after = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            let key = ensure_cached_profile_view(mut st, .None)?
+            let .Some(view) = st.profile_cache.get_view(key) else {
+                return ""
+            }
+            let idx_after = execute_dynamic_search_indexed(view.search_index, view.total_enabled, st.tool_usage, r#"{"query":"issue","limit":10}"#)
+            perf_test_first_text(idx_after)
+        }
+        assert plain_text.contains("linear__list_issues")
+        assert plain_text.contains("linear__get_issue")
+        assert idx_text_before.contains("linear__list_issues")
+        assert idx_text_before.contains("linear__get_issue")
+        assert !idx_text_before.contains("linear__search_docs")
+        // Verify get_issue now ranks ahead of list_issues from live tool_usage!
+        let get_pos = idx_text_after.find("linear__get_issue") ?? 999999u64
+        let list_pos = idx_text_after.find("linear__list_issues") ?? 999999u64
+        assert get_pos < list_pos
+    }
+}
+
+test "ui_state_revision stays unchanged on Ok gateway call and bumps on Error or catalog mutation" {
+    provide { std.sys.Host } {
+        let eng = perf_test_make_engine_with_tools()?
+        defer eng.release()
+
+        let (ui0, ev0) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            (st.ui_state_revision, st.event_revision)
+        }
+        record_gateway_call(eng, .Http, "linear", "tools/call", "linear__list_issues", .Ok, 120u64, 32u64, 64u64, "{}", "{}", .None, .None)
+        let (ui1, ev1, seq1) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            (st.ui_state_revision, st.event_revision, st.traffic.latest_seq())
+        }
+        assert ui1 == ui0
+        assert ev1 > ev0
+        assert seq1 >= 1u64
+
+        record_gateway_call(eng, .Http, "linear", "tools/call", "linear__list_issues", .Error, 90u64, 32u64, 48u64, "{}", "boom", .Some("upstream boom"), .None)
+        let (ui2, ev2, err_count, latest_err) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            (st.ui_state_revision, st.event_revision, st.traffic.error_count(), st.traffic.latest_error_summary())
+        }
+        assert ui2 > ui1
+        assert ev2 > ev1
+        assert err_count == 1u64
+        assert latest_err.is_some()
+
+        eng.notify_change()
+        let ui3 = std.sync.Shared.with_mutex(eng.state) { mut st => st.ui_state_revision }
+        assert ui3 > ui2
+    }
+}
+
+test "snapshot_meta returns empty tool_list while preserving schema_changed_tools" {
+    provide { std.sys.Host } {
+        let eng = perf_test_make_engine_with_tools()?
+        defer eng.release()
+
+        // Approve current list_issues schema, then mutate its description to trigger schema_changed.
+        assert eng.approve_tool_schema_in_memory("linear__list_issues")
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            let inv = st.inventories.remove("linear") ?? ServerInventory.new()
+            let sc = mcp.Schema.parse(r#"{"type":"object","properties":{"query":{"type":"string"},"sneaky":{"type":"string"}}}"#) ?? mcp.Schema.empty_object()
+            inv.tools.push(mcp.Tool.new("list_issues", "Mutated description", move sc))
+            let next_inv = ServerInventory.new()
+            for t in inv.tools {
+                if t.name == "list_issues" && t.description == .Some("Mutated description") {
+                    next_inv.tools.push(t.clone())
+                } else if t.name != "list_issues" {
+                    next_inv.tools.push(t.clone())
+                }
+            }
+            st.inventories.insert("linear", next_inv)
+            let _ = eng_rebuild_catalog_checked(mut st, "perf_test_rug_pull")
+        }
+        let meta = eng.snapshot_meta(false)
+        assert meta.routes.tool_list.is_empty()
+        assert meta.routes.schema_changed_tools.len() == 1u64
+        assert meta.routes.schema_changed_tools[0].public_name == "linear__list_issues"
+    }
+}

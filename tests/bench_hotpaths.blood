@@ -101,3 +101,67 @@ pub fn bench_dynamic_search_tools(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+priv fn bench_fixture_500_tools() -> (GatewayConfig, Map<str, ServerInventory>) {
+    let cfg = GatewayConfig {}
+    let invs: Map<str, ServerInventory> = Map.new()
+    let schema_json = r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}}}"#
+    let server_ids = ["linear", "linear_2", "notion", "notion_personal", "cloudflare"]
+    for si in 0..server_ids.len() {
+        let sid = server_ids[si].clone()
+        cfg.servers.push(ServerConfig {
+            id: sid.clone()
+            name: sid.clone()
+            transport: .Http { url: "https://mcp.example.com/$sid" }
+        })
+        let inv = ServerInventory.new()
+        for ti in 0..100u64 {
+            let sc = match try mcp.Schema.parse(schema_json) {
+                .Ok(s) => s
+                .Err(_) => mcp.Schema.empty_object()
+            }
+            let name = match ti % 4u64 {
+                0u64 => "list_issues_$ti"
+                1u64 => "search_pages_$ti"
+                2u64 => "get_document_$ti"
+                _ => "update_item_$ti"
+            }
+            inv.tools.push(mcp.Tool.new(name, "Tool $ti on $sid", move sc))
+        }
+        invs.insert(sid.clone(), inv)
+    }
+    (cfg, invs)
+}
+
+pub fn bench_route_table_build_500(mut b: std.perf.Bencher) -> u64 {
+    let (cfg, invs) = bench_fixture_500_tools()
+    let acc: u64 = 0u64
+    while b.step() {
+        match try build_route_table_with_state(cfg, invs, Map.new(), Map.new()) {
+            .Ok(built) => acc = acc.wrapping_add(built.routes.context.active_tools)
+            .Err(_) => ()
+        }
+    }
+    acc
+}
+
+pub fn bench_dynamic_search_tools_500_indexed(mut b: std.perf.Bencher) -> u64 {
+    let (cfg, invs) = bench_fixture_500_tools()
+    let usage: Map<str, ToolUsageStats> = Map.new()
+    let view = match try build_cached_profile_view(cfg, invs, Map.new(), usage, 1u64, .None) {
+        .Ok(v) => v
+        .Err(_) => CachedProfileView {
+            catalog_revision: 0u64
+            profile: ProfileConfig { name: "default", display_name: "Default", mode: .Dynamic }
+            routes: RouteTable {}
+            search_index: []
+            total_enabled: 0u64
+        }
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let res = execute_dynamic_search_indexed(view.search_index, view.total_enabled, usage, r#"{"query":"issues","limit":10}"#)
+        acc = acc.wrapping_add(res.content.len())
+    }
+    acc
+}

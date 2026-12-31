@@ -1125,7 +1125,7 @@ pub fn serve_gateway_http(
     provide {
         GatewayHttpApp(app_state, app_pool, app_stop, app_gens, app_oauth_threads, app_bridge, endpoint, security)
     } {
-        serve_gateway_streams_async(eng, bridge, listener, opts, 8u64, 64u64, stream_sec)?
+        serve_gateway_streams_async(eng, bridge, listener, opts, 24u64, 128u64, stream_sec)?
     }
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         st.listening = false
@@ -1145,7 +1145,7 @@ priv fn httpweb_rpc_worker_entry(
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
     provide {
         tls.awslc.Live,
-        SafeHttpClientFetch,
+        SafePooledHttpClient,
     } {
         loop {
             match try ch.recv() {
@@ -1438,7 +1438,7 @@ pub fn serve_gateway_http_web(
             rpc_tx,
         )
     } {
-        serve_gateway_streams_async(eng, bridge, listener, opts, 8u64, 64u64, stream_sec, web_control)?
+        serve_gateway_streams_async(eng, bridge, listener, opts, 24u64, 128u64, stream_sec, web_control)?
     }
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         st.listening = false

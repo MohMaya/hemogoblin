@@ -374,6 +374,14 @@ pub struct ResourceTemplateRoute {
     pub upstream_prefix: str
 }
 
+/// Lightweight notice for tools blocked by an unapproved schema/description change.
+@derive(Eq, Show)
+pub struct SchemaChangedNotice {
+    pub public_name: str
+    pub server_id: str
+    pub schema_diff: Option<str> = .None
+}
+
 /// Complete resolved route table backing both HTTP and stdio gateway endpoints.
 pub struct RouteTable {
     pub tools: Map<str, ToolRoute> = Map.new()
@@ -383,6 +391,7 @@ pub struct RouteTable {
     pub resource_template_servers: Vec<ResourceTemplateRoute> = []
     pub context: ContextReport = ContextReport {}
     pub aggregated_instructions: Option<str> = .None
+    pub schema_changed_tools: Vec<SchemaChangedNotice> = []
 }
 
 /// Result of compiling gateway config + discovered server inventories into routes and an `mcp.Catalog`.
@@ -448,6 +457,191 @@ pub fn build_route_table(
     inventories: Map<str, ServerInventory>,
 ) -> BuiltCatalog fails { mcp.Error } {
     build_route_table_with_state(cfg, inventories, Map.new(), Map.new())?
+}
+
+/// Builds `RouteTable` without constructing an `mcp.Catalog` (for cached profile views, search, and UI DTOs).
+pub fn build_routes_only_with_state(
+    cfg: GatewayConfig,
+    inventories: Map<str, ServerInventory>,
+    approved_hashes: Map<str, ApprovedToolSchema>,
+    tool_usage: Map<str, ToolUsageStats>,
+) -> RouteTable {
+    let routes = RouteTable {}
+    let used_tools: Map<str, bool> = Map.new()
+    let used_prompts: Map<str, bool> = Map.new()
+    let used_resources: Map<str, bool> = Map.new()
+    let used_templates: Map<str, bool> = Map.new()
+    let used_template_prefixes: Map<str, str> = Map.new()
+    let instruction_parts: Vec<str> = []
+
+    let sep = cfg.gateway.separator
+
+    for srv in cfg.servers {
+        let stats = ServerContextStats { server_id: srv.id.clone() }
+        let prefix = srv.effective_prefix()
+
+        if inventories.get_view(srv.id) is .Some(inv) {
+            if srv.enabled {
+                if inv.instructions is .Some(ins) {
+                    let trimmed = ins.trim()
+                    if !trimmed.is_empty() {
+                        instruction_parts.push("[${srv.id}] $trimmed")
+                    }
+                }
+            }
+            for tool in inv.tools {
+                let raw_name = tool.name.clone()
+                let desc = tool.description.clone() ?? ""
+                let schema_text: str = tool.input_schema.as_str().to_owned()
+                let schema_bytes = schema_text.len()
+                let out_schema_opt: Option<str> = match tool.output_schema {
+                    .Some(os) => .Some(os.as_str().to_owned())
+                    .None => .None
+                }
+                let (visible, locked) = tool_visibility(srv.filters, raw_name)
+                let allowed = srv.enabled && visible
+                let base_name = make_namespaced(prefix, sep, raw_name)
+                let public_name = disambiguate_name(base_name, used_tools)
+                used_tools.insert(public_name.clone(), true)
+                let est_tokens = estimate_tool_tokens_full(
+                    public_name,
+                    tool.title,
+                    desc,
+                    schema_text,
+                    out_schema_opt,
+                    tool.annotations,
+                )
+                let (name_valid, name_warning) = validate_llm_tool_name(public_name)
+                let schema_hash = compute_tool_schema_hash(public_name, desc, schema_text)
+                let (schema_changed, schema_diff): (bool, Option<str>) = match approved_hashes.get_view(public_name) {
+                    .Some(prev) if prev.hash != schema_hash => (true, .Some(rtr_schema_diff_summary(prev.to_owned(), desc, schema_bytes)))
+                    _ => (false, .None)
+                }
+                let (call_count, last_called_ms): (u64, Option<u64>) = match tool_usage.get_view(public_name) {
+                    .Some(u) => (u.call_count, u.last_called_ms)
+                    .None => (0u64, .None)
+                }
+
+                stats.total_tool_count = stats.total_tool_count + 1
+                if allowed {
+                    stats.active_tool_count = stats.active_tool_count + 1
+                    stats.active_tokens = stats.active_tokens + est_tokens
+                    routes.context.active_tools = routes.context.active_tools + 1
+                    routes.context.total_active_tokens = routes.context.total_active_tokens + est_tokens
+                } else {
+                    stats.suppressed_tokens = stats.suppressed_tokens + est_tokens
+                    routes.context.suppressed_tools = routes.context.suppressed_tools + 1
+                    routes.context.total_saved_tokens = routes.context.total_saved_tokens + est_tokens
+                }
+
+                if schema_changed {
+                    routes.schema_changed_tools.push(SchemaChangedNotice {
+                        public_name: public_name.clone()
+                        server_id: srv.id.clone()
+                        schema_diff: schema_diff.clone()
+                    })
+                }
+
+                let tr = ToolRoute {
+                    public_name: public_name.clone()
+                    server_id: srv.id.clone()
+                    upstream_name: raw_name
+                    description: desc
+                    enabled: allowed
+                    locked: locked || !srv.enabled
+                    connection_id: inv.connection_id
+                    schema_bytes
+                    est_tokens
+                    input_schema_json: schema_text
+                    title: tool.title.clone()
+                    annotations: tool.annotations.clone()
+                    output_schema_json: out_schema_opt
+                    call_count
+                    last_called_ms
+                    name_valid
+                    name_warning
+                    schema_hash
+                    schema_changed
+                    schema_diff
+                }
+                routes.tools.insert(public_name, tr.clone())
+                routes.tool_list.push(move tr)
+            }
+
+            if srv.enabled {
+                for res in inv.resources {
+                    if filter_allows(srv.filters, .Resource, res.uri) {
+                        let pub_uri = if !used_resources.contains(res.uri) {
+                            res.uri.clone()
+                        } else {
+                            "hemo://${srv.id}/${res.uri}"
+                        }
+                        used_resources.insert(pub_uri.clone(), true)
+                        routes.resources.insert(pub_uri.clone(), ResourceRoute {
+                            public_uri: pub_uri
+                            server_id: srv.id.clone()
+                            upstream_uri: res.uri.clone()
+                            name: res.name.clone()
+                        })
+                    }
+                }
+
+                for tmpl in inv.resource_templates {
+                    if filter_allows(srv.filters, .Resource, tmpl.uri_template) {
+                        let up_prefix = match try tmpl.uri_template.find("{") {
+                            .Ok(idx) => tmpl.uri_template[0..idx].clone()
+                            .Err(_) => tmpl.uri_template.clone()
+                        }
+                        let prefix_collides = match used_template_prefixes.get_view(up_prefix) {
+                            .Some(owner) => owner != srv.id
+                            .None => false
+                        }
+                        let must_disambiguate = up_prefix.is_empty()
+                            || used_templates.contains(tmpl.uri_template)
+                            || prefix_collides
+                        let pub_tmpl = if must_disambiguate {
+                            "hemo://${srv.id}/${tmpl.uri_template}"
+                        } else {
+                            tmpl.uri_template.clone()
+                        }
+                        used_templates.insert(pub_tmpl.clone(), true)
+                        if !must_disambiguate {
+                            used_template_prefixes.insert(up_prefix.clone(), srv.id.clone())
+                        }
+                        let pub_prefix = match try pub_tmpl.find("{") {
+                            .Ok(idx) => pub_tmpl[0..idx].clone()
+                            .Err(_) => pub_tmpl
+                        }
+                        routes.resource_template_servers.push(ResourceTemplateRoute {
+                            public_prefix: pub_prefix
+                            server_id: srv.id.clone()
+                            upstream_prefix: up_prefix
+                        })
+                    }
+                }
+
+                for pr in inv.prompts {
+                    if filter_allows(srv.filters, .Prompt, pr.name) {
+                        let base_name = make_namespaced(prefix, sep, pr.name)
+                        let public_name = disambiguate_name(base_name, used_prompts)
+                        used_prompts.insert(public_name.clone(), true)
+                        routes.prompts.insert(public_name.clone(), PromptRoute {
+                            public_name
+                            server_id: srv.id.clone()
+                            upstream_name: pr.name.clone()
+                            description: pr.description.clone() ?? ""
+                        })
+                    }
+                }
+            }
+        }
+        routes.context.per_server.push(move stats)
+    }
+
+    if !instruction_parts.is_empty() {
+        routes.aggregated_instructions = .Some(std.text.join(instruction_parts, "\n\n"))
+    }
+    routes
 }
 
 /// Builds `RouteTable` and `mcp.Catalog` with rug-pull schema hash comparison and per-tool usage stats.
@@ -528,6 +722,14 @@ pub fn build_route_table_with_state(
                     stats.suppressed_tokens = stats.suppressed_tokens + est_tokens
                     routes.context.suppressed_tools = routes.context.suppressed_tools + 1
                     routes.context.total_saved_tokens = routes.context.total_saved_tokens + est_tokens
+                }
+
+                if schema_changed {
+                    routes.schema_changed_tools.push(SchemaChangedNotice {
+                        public_name: public_name.clone()
+                        server_id: srv.id.clone()
+                        schema_diff: schema_diff.clone()
+                    })
                 }
 
                 let tr = ToolRoute {

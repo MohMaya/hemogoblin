@@ -1115,6 +1115,76 @@ priv fn oauth_allow_local_for_request(req_url: str, allowed_origin: Option<str>)
     }
 }
 
+priv fn oauth_execute_local_pinned(
+    req: http.ClientRequest,
+    host: str,
+) -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { http.ClientError }
+{
+    let req_method = req.method
+    let req_url = req.url.clone()
+    let bare = oauth_strip_ip_brackets_and_zone(host)
+    let is_literal = oauth_parse_strict_ipv4(bare).is_some() || bare.contains(":")
+    let safe_addrs: Vec<str> = []
+    if is_literal {
+        if oauth_is_blocked_metadata_or_link_local_ip(bare) {
+            fail http.ClientError.Request {
+                method: req_method
+                url: req_url
+                kind: .PrivateAddress { host: host.clone(), addr: bare }
+            }
+        }
+        safe_addrs.push(bare)
+    } else {
+        let resolved = match try http.HostLookup.resolve(bare) {
+            .Ok(addrs) => addrs
+            .Err(fe) => fail http.ClientError.Request {
+                method: req_method
+                url: req_url
+                kind: .Dns { host: bare, detail: "$fe" }
+            }
+        }
+        for addr in resolved {
+            if oauth_is_blocked_metadata_or_link_local_ip(addr) {
+                fail http.ClientError.Request {
+                    method: req_method
+                    url: req_url
+                    kind: .PrivateAddress { host: host.clone(), addr: addr.clone() }
+                }
+            }
+            if oauth_is_loopback_host(host) && !oauth_is_loopback_ip(addr) {
+                fail http.ClientError.Request {
+                    method: req_method
+                    url: req_url
+                    kind: .PrivateAddress { host: host.clone(), addr: addr.clone() }
+                }
+            }
+            if host.ends_with(".local") && !oauth_is_loopback_or_rfc1918_ip(addr) {
+                fail http.ClientError.Request {
+                    method: req_method
+                    url: req_url
+                    kind: .PrivateAddress { host: host.clone(), addr: addr.clone() }
+                }
+            }
+            safe_addrs.push(addr.clone())
+        }
+        if safe_addrs.is_empty() {
+            fail http.ClientError.Request {
+                method: req_method
+                url: req_url
+                kind: .Dns { host: bare, detail: "no safe addresses resolved" }
+            }
+        }
+    }
+    provide {
+        PinnedHostLookup(safe_addrs),
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        http.Client.execute(req)?
+    }
+}
+
 priv fn oauth_safe_execute_one(
     req: http.ClientRequest,
     allowed_origin: Option<str> = .None,
@@ -1141,65 +1211,7 @@ priv fn oauth_safe_execute_one(
 
     let allow_local = oauth_allow_local_for_request(req_url, allowed_origin)
     let resp = if allow_local {
-        let bare = oauth_strip_ip_brackets_and_zone(host)
-        let is_literal = oauth_parse_strict_ipv4(bare).is_some() || bare.contains(":")
-        let safe_addrs: Vec<str> = []
-        if is_literal {
-            if oauth_is_blocked_metadata_or_link_local_ip(bare) {
-                fail http.ClientError.Request {
-                    method: req_method
-                    url: req_url
-                    kind: .PrivateAddress { host: host.clone(), addr: bare }
-                }
-            }
-            safe_addrs.push(bare)
-        } else {
-            let resolved = match try http.HostLookup.resolve(bare) {
-                .Ok(addrs) => addrs
-                .Err(fe) => fail http.ClientError.Request {
-                    method: req_method
-                    url: req_url
-                    kind: .Dns { host: bare, detail: "$fe" }
-                }
-            }
-            for addr in resolved {
-                if oauth_is_blocked_metadata_or_link_local_ip(addr) {
-                    fail http.ClientError.Request {
-                        method: req_method
-                        url: req_url
-                        kind: .PrivateAddress { host: host.clone(), addr: addr.clone() }
-                    }
-                }
-                if oauth_is_loopback_host(host) && !oauth_is_loopback_ip(addr) {
-                    fail http.ClientError.Request {
-                        method: req_method
-                        url: req_url
-                        kind: .PrivateAddress { host: host.clone(), addr: addr.clone() }
-                    }
-                }
-                if host.ends_with(".local") && !oauth_is_loopback_or_rfc1918_ip(addr) {
-                    fail http.ClientError.Request {
-                        method: req_method
-                        url: req_url
-                        kind: .PrivateAddress { host: host.clone(), addr: addr.clone() }
-                    }
-                }
-                safe_addrs.push(addr.clone())
-            }
-            if safe_addrs.is_empty() {
-                fail http.ClientError.Request {
-                    method: req_method
-                    url: req_url
-                    kind: .Dns { host: bare, detail: "no safe addresses resolved" }
-                }
-            }
-        }
-        provide {
-            PinnedHostLookup(safe_addrs),
-            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-        } {
-            http.Client.execute(req)?
-        }
+        oauth_execute_local_pinned(req, host)?
     } else {
         provide {
             http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }),
@@ -1240,7 +1252,7 @@ priv fn safe_client_mint_opened(
             .Some(idx) => {
                 let g = st.slots[idx].gen
                 st.slots[idx].open = true
-                st.slots[idx].data = resp.body.clone()
+                st.slots[idx].data = move resp.body
                 st.slots[idx].pos = 0u64
                 http.BodyHandle.mint(st.cap, idx.to_u32(), g)
             }
@@ -1249,7 +1261,7 @@ priv fn safe_client_mint_opened(
                 st.slots.push(SafeClientSlot {
                     gen: 1u32
                     open: true
-                    data: resp.body.clone()
+                    data: move resp.body
                     pos: 0u64
                 })
                 http.BodyHandle.mint(st.cap, idx.to_u32(), 1u32)
@@ -1376,6 +1388,487 @@ pub layer SafeHttpClientFetchForOrigin(origin_url: str): http.Client needs { std
         let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
         for req in reqs {
             out.push(try oauth_safe_execute_one(req, .Some(origin_url.clone())))
+        }
+        out
+    }
+}
+
+/// Fail-closed pooled reactor configuration for outbound remote HTTPS MCP traffic.
+pub fn safe_reactor_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig {
+        allow_http: false
+        allow_private_ips: false
+        max_idle_per_host: 8u64
+        max_idle_total: 32u64
+        idle_pool_timeout_ms: 60_000u64
+    }
+}
+
+priv struct SafePooledReactor {
+    core: Option<http.ClientReactorCore> = .None
+    roots: Option<tls.TrustStore> = .None
+    roots_loaded: bool = false
+}
+
+priv fn safe_pooled_shutdown(move mtx: std.sync.Mutex<SafePooledReactor>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let st = std.sync.Mutex.into_inner(move mtx)
+    if move st.core is .Some(core) {
+        core.shutdown()
+    }
+}
+
+priv fn safe_pooled_poll_timeout_ns(core: http.ClientReactorCore, now_ns: u64) -> Option<u64> {
+    match core.next_deadline_ns() {
+        .Some(dl) => .Some(if dl > now_ns { dl - now_ns } else { 0u64 })
+        .None => .Some(100_000_000u64)
+    }
+}
+
+priv fn safe_pooled_discard_event(
+    mut core: http.ClientReactorCore,
+    move ev: http.ReactorEvent,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    match move ev {
+        .Opened { response, .. } => {
+            let (_, _, stale_body) = response.into_parts()
+            let _ = try core.submit_close(move stale_body, .Abort, now_ns)
+        }
+        .OpenFailed { .. } => ()
+        .ReadDone { .. } => ()
+        .ReadFailed { .. } => ()
+        .Closed { .. } => ()
+    }
+}
+
+priv fn safe_pooled_open_remote(
+    rmtx: std.sync.Mutex<SafePooledReactor>,
+    cfg: http.ClientReactorConfig,
+    req: http.ClientRequest,
+) -> http.OpenedResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { http.ClientError }
+{
+    let req_method = req.method
+    let req_url = req.url.clone()
+
+    let roots_opt: Option<tls.TrustStore> = std.sync.Mutex.with(rmtx) { mut st =>
+        if !st.roots_loaded {
+            st.roots_loaded = true
+            match try tls.TrustStore.system() {
+                .Ok(ts) => st.roots = .Some(ts)
+                .Err(_) => st.roots = .None
+            }
+        }
+        match st.roots {
+            .Some(ts) => .Some(ts.clone())
+            .None => .None
+        }
+    }
+
+    let attempt: u64 = 0u64
+    loop {
+        let attempt_roots: Option<tls.TrustStore> = match roots_opt {
+            .Some(ts) => .Some(ts.clone())
+            .None => .None
+        }
+        let prep = cfg.resolve_request(req.clone(), move attempt_roots)?
+        let retry_stale = false
+
+        let res: Result<http.OpenedResponse, http.ClientError> = std.sync.Mutex.with(rmtx) { mut st =>
+            let taken = std.mem.replace<Option<http.ClientReactorCore>>(mut st.core, .None)
+            let core = match move taken {
+                .Some(c) => move c
+                .None => match try http.ClientReactorCore.open(cfg) {
+                    .Ok(c) => move c
+                    .Err(e) => {
+                        http.PreparedOpen.zeroize(move prep)
+                        return Result.Err<http.OpenedResponse, http.ClientError>(http.ClientError.Request {
+                            method: req_method
+                            url: req_url.clone()
+                            kind: .Transport { detail: "reactor open failed: $e" }
+                        })
+                    }
+                }
+            }
+            let now_ns = std.sys.Clock.now()
+            let out: Result<http.OpenedResponse, http.ClientError> = match try core.submit_open(move prep, now_ns) {
+                .Err(e) => .Err(e.clone())
+                .Ok(ticket) => {
+                    let found: Option<Result<http.OpenedResponse, http.ClientError>> = .None
+                    let poll_err: Option<http.ClientError> = .None
+                    while found.is_none() && poll_err.is_none() {
+                        let events = core.take_events()
+                        let cur_ns = std.sys.Clock.now()
+                        Vec.drain_with(move events) { move ev =>
+                            match move ev {
+                                .Opened { slot, gen, response } => {
+                                    if found.is_none() && slot == ticket.slot && gen == ticket.gen {
+                                        let prev = std.mem.replace<Option<Result<http.OpenedResponse, http.ClientError>>>(mut found, .Some(.Ok(move response)))
+                                        match move prev {
+                                            .Some(.Ok(old_resp)) => {
+                                                let (_, _, old_body) = old_resp.into_parts()
+                                                let _ = try core.submit_close(move old_body, .Abort, cur_ns)
+                                            }
+                                            .Some(.Err(_)) => ()
+                                            .None => ()
+                                        }
+                                    } else {
+                                        let (_, _, stale_body) = response.into_parts()
+                                        let _ = try core.submit_close(move stale_body, .Abort, cur_ns)
+                                    }
+                                }
+                                .OpenFailed { slot, gen, err, retryable_stale } => {
+                                    if found.is_none() && slot == ticket.slot && gen == ticket.gen {
+                                        if retryable_stale && attempt == 0u64 {
+                                            retry_stale = true
+                                        }
+                                        let prev = std.mem.replace<Option<Result<http.OpenedResponse, http.ClientError>>>(mut found, .Some(.Err(err)))
+                                        match move prev {
+                                            .Some(.Ok(old_resp)) => {
+                                                let (_, _, old_body) = old_resp.into_parts()
+                                                let _ = try core.submit_close(move old_body, .Abort, cur_ns)
+                                            }
+                                            .Some(.Err(_)) => ()
+                                            .None => ()
+                                        }
+                                    }
+                                }
+                                .ReadDone { .. } => ()
+                                .ReadFailed { .. } => ()
+                                .Closed { .. } => ()
+                            }
+                        }
+                        if found.is_none() {
+                            let poll_ns = std.sys.Clock.now()
+                            let wait_ns = safe_pooled_poll_timeout_ns(core, poll_ns)
+                            if (try core.poll_once(wait_ns)) is .Err(io_err) && !io_err.kind.is_interrupted() {
+                                poll_err = .Some(http.ClientError.Request {
+                                    method: req_method
+                                    url: req_url.clone()
+                                    kind: .Transport { detail: "reactor poll failed: $io_err" }
+                                })
+                            }
+                        }
+                    }
+                    match move found {
+                        .Some(r) => move r
+                        .None => match poll_err {
+                            .Some(e) => .Err(e)
+                            .None => .Err(http.ClientError.Request {
+                                method: req_method
+                                url: req_url.clone()
+                                kind: .Transport { detail: "reactor open ended without event" }
+                            })
+                        }
+                    }
+                }
+            }
+            let prev_core = std.mem.replace<Option<http.ClientReactorCore>>(mut st.core, .Some(move core))
+            if move prev_core is .Some(old_core) {
+                old_core.shutdown()
+            }
+            move out
+        }
+        match move res {
+            .Ok(opened) => return move opened
+            .Err(err) => {
+                if retry_stale && attempt == 0u64 {
+                    attempt = 1u64
+                } else {
+                    fail err
+                }
+            }
+        }
+    }
+}
+
+priv fn safe_pooled_read_remote(
+    rmtx: std.sync.Mutex<SafePooledReactor>,
+    mut handle: http.BodyHandle,
+    max_bytes: u64,
+) -> http.ClientBodyChunk
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls }
+    fails { http.ClientError }
+{
+    let res: Result<http.ClientBodyChunk, http.ClientError> = std.sync.Mutex.with(rmtx) { mut st =>
+        let taken = std.mem.replace<Option<http.ClientReactorCore>>(mut st.core, .None)
+        let .Some(core) = move taken else {
+            return Result.Err<http.ClientBodyChunk, http.ClientError>(http.ClientError.Request {
+                method: .Get
+                url: ""
+                kind: .BodyRead { detail: "reactor closed" }
+            })
+        }
+        let now_ns = std.sys.Clock.now()
+        let out: Result<http.ClientBodyChunk, http.ClientError> = match try core.submit_read(handle, max_bytes, now_ns) {
+            .Err(e) => .Err(e.clone())
+            .Ok(()) => {
+                let found: Option<Result<http.ClientBodyChunk, http.ClientError>> = .None
+                while found.is_none() {
+                    let events = core.take_events()
+                    let cur_ns = std.sys.Clock.now()
+                    Vec.drain_with(move events) { move ev =>
+                        match move ev {
+                            .ReadDone { chunk, .. } => {
+                                if found.is_none() {
+                                    found = .Some(.Ok(move chunk))
+                                }
+                            }
+                            .ReadFailed { err, .. } => {
+                                if found.is_none() {
+                                    found = .Some(.Err(err))
+                                }
+                            }
+                            other => safe_pooled_discard_event(mut core, move other, cur_ns)
+                        }
+                    }
+                    if found.is_none() {
+                        let poll_ns = std.sys.Clock.now()
+                        let wait_ns = safe_pooled_poll_timeout_ns(core, poll_ns)
+                        if (try core.poll_once(wait_ns)) is .Err(io_err) && !io_err.kind.is_interrupted() {
+                            found = .Some(.Err(http.ClientError.Request {
+                                method: .Get
+                                url: ""
+                                kind: .BodyRead { detail: "reactor poll failed: $io_err" }
+                            }))
+                        }
+                    }
+                }
+                match move found {
+                    .Some(r) => move r
+                    .None => .Err(http.ClientError.Request {
+                        method: .Get
+                        url: ""
+                        kind: .BodyRead { detail: "reactor read ended without event" }
+                    })
+                }
+            }
+        }
+        let prev_core = std.mem.replace<Option<http.ClientReactorCore>>(mut st.core, .Some(move core))
+        if move prev_core is .Some(old_core) {
+            old_core.shutdown()
+        }
+        move out
+    }
+    res?
+}
+
+priv fn safe_pooled_close_remote(
+    rmtx: std.sync.Mutex<SafePooledReactor>,
+    fallback_cap: http.BodyMintCap,
+    move handle: http.BodyHandle,
+)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls }
+    fails { http.ClientError }
+{
+    let res: Result<(), http.ClientError> = std.sync.Mutex.with(rmtx) { mut st =>
+        let taken = std.mem.replace<Option<http.ClientReactorCore>>(mut st.core, .None)
+        let .Some(core) = move taken else {
+            let _ = http.BodyHandle.unpack(fallback_cap, move handle)
+            return Result.Err<(), http.ClientError>(http.ClientError.Request {
+                method: .Get
+                url: ""
+                kind: .BodyRead { detail: "reactor closed" }
+            })
+        }
+        let now_ns = std.sys.Clock.now()
+        let out: Result<(), http.ClientError> = match try core.submit_close(move handle, .Graceful, now_ns) {
+            .Err(e) => .Err(e.clone())
+            .Ok(.Closed) => .Ok(())
+            .Ok(.Draining { ticket }) => {
+                let done = false
+                while !done {
+                    let events = core.take_events()
+                    let cur_ns = std.sys.Clock.now()
+                    Vec.drain_with(move events) { move ev =>
+                        match move ev {
+                            .Closed { slot, gen } => {
+                                if slot == ticket.slot && gen == ticket.gen {
+                                    done = true
+                                }
+                            }
+                            other => safe_pooled_discard_event(mut core, move other, cur_ns)
+                        }
+                    }
+                    if !done {
+                        let poll_ns = std.sys.Clock.now()
+                        let wait_ns = safe_pooled_poll_timeout_ns(core, poll_ns)
+                        if (try core.poll_once(wait_ns)) is .Err(io_err) && !io_err.kind.is_interrupted() {
+                            done = true
+                        }
+                    }
+                }
+                .Ok(())
+            }
+        }
+        let prev_core = std.mem.replace<Option<http.ClientReactorCore>>(mut st.core, .Some(move core))
+        if move prev_core is .Some(old_core) {
+            old_core.shutdown()
+        }
+        move out
+    }
+    res?
+}
+
+/// Fail-closed pooled `http.Client` backed directly by `http.ClientReactorCore` + cached system
+/// `tls.TrustStore`. Remote HTTPS calls reuse warm TCP/TLS keep-alive sockets with zero body
+/// cloning while keeping strict host blocking and 3xx redirect validation; explicit local/LAN
+/// calls remain DNS-pinned via `PinnedHostLookup`.
+pub layer SafePooledHttpClient: http.Client needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let cfg: http.ClientReactorConfig = safe_reactor_config()
+    let store: std.sync.Mutex<SafeClientState> = std.sync.Mutex.new(SafeClientState {
+        cap: http.next_client_issuer()
+    })
+    let rmtx: std.sync.Mutex<SafePooledReactor> = std.sync.Mutex.new(SafePooledReactor {})
+    defer safe_pooled_shutdown(move rmtx)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let req_method = req.method
+        let req_url = req.url.clone()
+        let .Some((_, host)) = oauth_extract_url_scheme_and_host(req_url) else {
+            fail http.ClientError.Request {
+                method: req_method
+                url: req_url
+                kind: .InvalidUrl { detail: "unsupported or malformed HTTP(S) URL" }
+            }
+        }
+        if oauth_is_always_blocked_host(host) {
+            fail http.ClientError.Request {
+                method: req_method
+                url: req_url
+                kind: .PrivateAddress { host: host.clone(), addr: host }
+            }
+        }
+        let allow_local = oauth_allow_local_for_request(req_url, .None)
+        if allow_local {
+            let resp = oauth_execute_local_pinned(req, host)?
+            if resp.status == 301u16 || resp.status == 302u16 || resp.status == 303u16 || resp.status == 307u16 || resp.status == 308u16 {
+                if resp.headers.get("location") is .Some(loc) {
+                    if oauth_validate_redirect_location(req_url, loc, true, .None) is .Err(detail) {
+                        fail http.ClientError.Request {
+                            method: req_method
+                            url: req_url
+                            kind: .BadRedirect { detail }
+                        }
+                    }
+                }
+            }
+            return safe_client_mint_opened(store, move resp)
+        }
+        let opened = safe_pooled_open_remote(rmtx, cfg, req)?
+        if opened.status == 301u16 || opened.status == 302u16 || opened.status == 303u16 || opened.status == 307u16 || opened.status == 308u16 {
+            if opened.headers.get("location") is .Some(loc) {
+                if oauth_validate_redirect_location(req_url, loc, false, .None) is .Err(detail) {
+                    let (_, _, body) = opened.into_parts()
+                    let cap = std.sync.Mutex.with(store) { mut st => st.cap }
+                    let _ = try safe_pooled_close_remote(rmtx, cap, move body)
+                    fail http.ClientError.Request {
+                        method: req_method
+                        url: req_url
+                        kind: .BadRedirect { detail }
+                    }
+                }
+            }
+        }
+        move opened
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let cap = std.sync.Mutex.with(store) { mut st => st.cap }
+        if http.BodyHandle.parts(cap, handle).is_some() {
+            safe_client_read_body(store, handle, max_bytes)?
+        } else {
+            safe_pooled_read_remote(rmtx, mut handle, max_bytes)?
+        }
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let cap = std.sync.Mutex.with(store) { mut st => st.cap }
+        if http.BodyHandle.parts(cap, handle).is_some() {
+            safe_client_close_body(store, move handle)?
+        } else {
+            safe_pooled_close_remote(rmtx, cap, move handle)?
+        }
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            let res: Result<http.ClientResponse, http.ClientError> = try {
+                let req_method = req.method
+                let req_url = req.url.clone()
+                let .Some((_, host)) = oauth_extract_url_scheme_and_host(req_url) else {
+                    fail http.ClientError.Request {
+                        method: req_method
+                        url: req_url
+                        kind: .InvalidUrl { detail: "unsupported or malformed HTTP(S) URL" }
+                    }
+                }
+                if oauth_is_always_blocked_host(host) {
+                    fail http.ClientError.Request {
+                        method: req_method
+                        url: req_url
+                        kind: .PrivateAddress { host: host.clone(), addr: host }
+                    }
+                }
+                if oauth_allow_local_for_request(req_url, .None) {
+                    let resp = oauth_execute_local_pinned(req, host)?
+                    if resp.status == 301u16 || resp.status == 302u16 || resp.status == 303u16 || resp.status == 307u16 || resp.status == 308u16 {
+                        if resp.headers.get("location") is .Some(loc) {
+                            if oauth_validate_redirect_location(req_url, loc, true, .None) is .Err(detail) {
+                                fail http.ClientError.Request {
+                                    method: req_method
+                                    url: req_url
+                                    kind: .BadRedirect { detail }
+                                }
+                            }
+                        }
+                    }
+                    resp
+                } else {
+                    let opened = safe_pooled_open_remote(rmtx, cfg, req)?
+                    if opened.status == 301u16 || opened.status == 302u16 || opened.status == 303u16 || opened.status == 307u16 || opened.status == 308u16 {
+                        if opened.headers.get("location") is .Some(loc) {
+                            if oauth_validate_redirect_location(req_url, loc, false, .None) is .Err(detail) {
+                                let (_, _, bad_body) = opened.into_parts()
+                                let cap = std.sync.Mutex.with(store) { mut st => st.cap }
+                                let _ = try safe_pooled_close_remote(rmtx, cap, move bad_body)
+                                fail http.ClientError.Request {
+                                    method: req_method
+                                    url: req_url
+                                    kind: .BadRedirect { detail }
+                                }
+                            }
+                        }
+                    }
+                    let (status, headers, body) = opened.into_parts()
+                    let buf: Vec<u8> = []
+                    let read_err: Option<http.ClientError> = .None
+                    loop {
+                        match try safe_pooled_read_remote(rmtx, mut body, 65536u64) {
+                            .Ok(chunk) => {
+                                if !chunk.data.is_empty() {
+                                    buf.append_move(move chunk.data)
+                                }
+                                if chunk.done { break }
+                            }
+                            .Err(e) => {
+                                read_err = .Some(e)
+                                break
+                            }
+                        }
+                    }
+                    let close_cap = std.sync.Mutex.with(store) { mut st => st.cap }
+                    let _ = try safe_pooled_close_remote(rmtx, close_cap, move body)
+                    if read_err is .Some(e) {
+                        fail e
+                    }
+                    http.ClientResponse { status, headers, body: buf }
+                }
+            }
+            out.push(move res)
         }
         out
     }

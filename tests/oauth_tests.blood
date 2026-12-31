@@ -1111,3 +1111,61 @@ test "SafeHttpClientFetch blocks *.local metadata DNS bypasses, origin escapes, 
         }
     }
 }
+
+test "SafePooledHttpClient enforces SSRF, cleartext remote, and private-IP redirect blocking" {
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        SafePooledHttpClient,
+    } {
+        let r_imds = try http.Client.get("http://169.254.169.254/latest/meta-data/")
+        assert r_imds is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+
+        let r_gcp_meta = try http.Client.get("https://metadata.google.internal/")
+        assert r_gcp_meta is .Err(.Request { kind: .PrivateAddress { .. }, .. })
+
+        let r_cleartext = try http.Client.get("http://example.com/")
+        assert r_cleartext is .Err(.Request { kind: .Insecure, .. })
+
+        let l1 = http.listen_on(http.LOOPBACK, 0u16)?
+        let p1 = std.sys.Net.local_port(l1) ?? 0u16
+        let t1 = std.sys.Thread.spawn(move l1) { move fd =>
+            oauth_test_serve_single_redirect(move fd, "http://169.254.169.254/latest/meta-data/")
+        }
+        match move t1 {
+            .Ok(thr1) => {
+                let redir_imds = try http.Client.get("http://127.0.0.1:$p1/mcp")
+                std.sys.Thread.join(move thr1)
+                assert redir_imds is .Err(.Request { kind: .BadRedirect { .. }, .. })
+            }
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg: fd, .. } = move err
+                std.sys.Net.close_quiet(move fd)
+                assert false
+            }
+        }
+
+        let l2 = http.listen_on(http.LOOPBACK, 0u16)?
+        let p2 = std.sys.Net.local_port(l2) ?? 0u16
+        let t2 = std.sys.Thread.spawn(move l2) { move fd =>
+            oauth_test_serve_single_redirect(move fd, "http://192.168.1.1/admin")
+        }
+        match move t2 {
+            .Ok(thr2) => {
+                let redir_lan = try http.Client.get("http://127.0.0.1:$p2/mcp")
+                std.sys.Thread.join(move thr2)
+                assert redir_lan is .Err(.Request { kind: .BadRedirect { .. }, .. })
+            }
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg: fd, .. } = move err
+                std.sys.Net.close_quiet(move fd)
+                assert false
+            }
+        }
+    }
+}
