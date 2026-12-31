@@ -2,7 +2,7 @@ PATH := $(HOME)/.blood/bin:$(PATH)
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
-.PHONY: help check lint test build dev app run serve inspect debug debug-serve debug-profile debug-events bench profile web-build web-test web-typecheck smoke smoke-accessibility smoke-opencode test-login dmg candidate submission-archive release-archive verify-dmg distribution-check clean
+.PHONY: help check lint test build dev app run serve inspect debug debug-serve debug-profile debug-events bench profile web-build web-test web-typecheck web-lint smoke smoke-accessibility smoke-opencode test-login dmg candidate submission-archive release-archive verify-dmg distribution-check clean
 
 help:
 	@echo "Hemogoblin targets (primary: Apple Silicon macOS arm64):"
@@ -24,6 +24,7 @@ help:
 	@echo "  make web-build      Install deps and build web/ UI bundle (web/dist/)"
 	@echo "  make web-test       Run web/ frontend unit & contrast tests"
 	@echo "  make web-typecheck  Type-check web/ frontend with TypeScript"
+	@echo "  make web-lint       Run web/ typecheck and design-system lint gate"
 	@echo "  make smoke-opencode       [deprecated] Legacy Blood UI OpenCode clipboard check"
 	@echo "  make smoke-accessibility  [deprecated] Legacy Blood UI accessibility check (replaced by make web-test & make smoke)"
 	@echo "  make smoke          Test local stdio, HTTP, and OAuth account flows"
@@ -103,6 +104,9 @@ web-test:
 
 web-typecheck:
 	cd web && bun run typecheck
+
+web-lint:
+	cd web && bun run lint
 
 smoke: build
 	python3 scripts/smoke.py target/hemogoblin

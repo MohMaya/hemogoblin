@@ -196,7 +196,12 @@ priv fn run_oauth_cb_client(
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
         let bad_ok = match move (try http.Client.get(bad_url)) {
-            .Ok(resp) => resp.status == 400u16
+            .Ok(resp) => {
+                let body = match try resp.text() { .Ok(b) => b, .Err(_) => "" }
+                resp.status == 400u16
+                    && body.contains("The goblin came back empty-handed.")
+                    && body.contains("<svg")
+            }
             .Err(_) => false
         }
         if !bad_ok {
@@ -206,7 +211,12 @@ priv fn run_oauth_cb_client(
         match move res {
             .Ok(resp) => {
                 let body = match try resp.text() { .Ok(b) => b, .Err(_) => "" }
-                resp.status == 200u16 && body.contains("Authorization received for Linear") && !body.contains("Connected")
+                resp.status == 200u16
+                    && body.contains("Authorization received for Linear")
+                    && body.contains("The goblin has the keys.")
+                    && body.contains("<svg")
+                    && body.contains("prefers-color-scheme: light")
+                    && !body.contains("Connected")
             }
             .Err(_) => false
         }

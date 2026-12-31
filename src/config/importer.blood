@@ -1439,17 +1439,21 @@ priv fn probe_client(
         if !(std.sys.Fs.exists(cand.path) ?? false) {
             continue
         }
-        disc.found = true
-        if !picked_primary_any {
-            disc.primary_path = cand.path.clone()
-            disc.primary_scope = cand.scope
-            picked_primary_any = true
-        }
         let read_res = try {
             std.sys.Fs.read_text(cand.path)?
         } catch {
             std.sys.IoError { kind, .. } => {
-                let msg = "failed to read '${cand.path}': $kind"
+                // Dangling symlinks pass exists() on some layers or fail with NotFound on open.
+                if kind is .NotFound {
+                    continue
+                }
+                disc.found = true
+                if !picked_primary_any {
+                    disc.primary_path = cand.path.clone()
+                    disc.primary_scope = cand.scope
+                    picked_primary_any = true
+                }
+                let msg = "Could not read '${cand.path}': $kind"
                 disc.files.push(DiscoveredConfigFile {
                     client
                     path: cand.path.clone()
@@ -1460,7 +1464,13 @@ priv fn probe_client(
                 continue
             }
             std.Malformed { .. } => {
-                let msg = "failed to read '${cand.path}': invalid UTF-8"
+                disc.found = true
+                if !picked_primary_any {
+                    disc.primary_path = cand.path.clone()
+                    disc.primary_scope = cand.scope
+                    picked_primary_any = true
+                }
+                let msg = "Could not read '${cand.path}': invalid UTF-8"
                 disc.files.push(DiscoveredConfigFile {
                     client
                     path: cand.path.clone()
@@ -1470,6 +1480,12 @@ priv fn probe_client(
                 disc.warnings.push(move msg)
                 continue
             }
+        }
+        disc.found = true
+        if !picked_primary_any {
+            disc.primary_path = cand.path.clone()
+            disc.primary_scope = cand.scope
+            picked_primary_any = true
         }
         let parsed = parse_client_config(client, read_res, cand.path, cand.scope, gateway_host, gateway_port, gateway_endpoint)
         let has_mcp_content = !parsed.servers.is_empty() || !parsed.hemogoblin_ids.is_empty()

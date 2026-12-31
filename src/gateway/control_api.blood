@@ -1254,6 +1254,16 @@ priv fn rpc_get_diagnostics(eng: GatewayEngine) -> str needs { std.sys.Fs, Proce
     ctrl_ok_raw(buf.to_str() ?? "{}")
 }
 
+priv fn ctrl_filter_client_warnings(raw: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in raw {
+        if w.contains("points back to the gateway") { continue }
+        if w.starts_with("no '") && w.contains("object found") { continue }
+        out.push(w.clone())
+    }
+    out
+}
+
 priv fn rpc_list_clients(
     eng: GatewayEngine,
     params: std.json.DocNode,
@@ -1369,7 +1379,8 @@ priv fn rpc_list_clients(
             buf.push_str(",\"workspace_scoped_server_ids\":")
             ctrl_push_str_array(mut buf, f.workspace_scoped_server_ids.view_of())
             buf.push_str(",\"warnings\":")
-            ctrl_push_str_array(mut buf, f.warnings.view_of())
+            let file_warnings = ctrl_filter_client_warnings(f.warnings.view_of())
+            ctrl_push_str_array(mut buf, file_warnings.view_of())
             buf.push_byte('}')
         }
         buf.push_str("],\"importable_servers\":[")
@@ -1409,7 +1420,8 @@ priv fn rpc_list_clients(
             }
         }
         buf.push_str("],\"warnings\":")
-        ctrl_push_str_array(mut buf, d.warnings.view_of())
+        let client_warnings = ctrl_filter_client_warnings(d.warnings.view_of())
+        ctrl_push_str_array(mut buf, client_warnings.view_of())
         buf.push_str(",\"manual_snippet\":")
         std.json.push_str(mut buf, snippet)
         buf.push_str(",\"backups\":[")

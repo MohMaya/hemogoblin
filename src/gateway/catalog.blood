@@ -126,9 +126,9 @@ pub fn official_connector_catalog() -> Vec<CatalogConnector> {
             category: "cloud"
             description: "Query Cloudflare documentation, Workers, KV, D1, R2, and observability logs."
             icon_slug: "cloudflare"
-            verified_url: .Some("https://docs.mcp.cloudflare.com/mcp")
+            verified_url: .Some("https://mcp.cloudflare.com/mcp")
             transport_kind: "http"
-            default_url: .Some("https://docs.mcp.cloudflare.com/mcp")
+            default_url: .Some("https://mcp.cloudflare.com/mcp")
             auth_hint: "oauth"
             docs_url: "https://developers.cloudflare.com/agents/model-context-protocol/mcp-servers-for-cloudflare/"
         },
