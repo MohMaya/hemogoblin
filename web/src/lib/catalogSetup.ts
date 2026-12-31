@@ -6,10 +6,10 @@ export function searchCatalog(connectors: readonly CatalogConnector[], search: s
   if (!query) return connectors;
   // Enter should open GitHub even when it is configured and DeepWiki mentions GitHub.
   const exact = connectors.find((c) => c.slug === query || c.name.toLowerCase() === query);
-  if (exact) return [exact];
-  return connectors.filter((c) =>
+  const matches = connectors.filter((c) =>
     [c.slug, c.name, c.description, c.category].some((field) => field.toLowerCase().includes(query)),
   );
+  return exact ? [exact, ...matches.filter((c) => c !== exact)] : matches;
 }
 
 export function catalogCredentialLabel(connector: CatalogConnector): string {
@@ -23,6 +23,7 @@ export function catalogAuthSummary(connector: CatalogConnector): string {
     const optional = connector.credential_required ? '' : ' (optional)';
     return `${local ? 'Local · ' : ''}${label}${optional}`;
   }
+  if (connector.auth_hint === 'oauth' && !connector.sign_in_verified) return 'OAuth · Preview';
   return local ? 'Local' : formatAuthHint(connector.auth_hint);
 }
 

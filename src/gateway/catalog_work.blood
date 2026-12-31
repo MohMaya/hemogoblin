@@ -32,7 +32,7 @@ pub fn work_connectors() -> Vec<CatalogConnector> {
             transport_kind: "http"
             default_url: .Some("https://mcp.miro.com")
             auth_hint: "oauth"
-            setup_hint: .Some("Choose a team when signing in and use a full board URL to get started. Enterprise admins must enable MCP.")
+            setup_hint: .Some("Signing in can replace your existing Miro MCP connection, even in another app. Choose one team. Enterprise admins must enable MCP.")
             docs_url: "https://developers.miro.com/docs/miro-mcp"
         },
         CatalogConnector {

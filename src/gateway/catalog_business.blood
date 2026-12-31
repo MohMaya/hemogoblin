@@ -10,7 +10,7 @@ pub fn business_connectors() -> Vec<CatalogConnector> {
             transport_kind: "http"
             default_url: .Some("https://mcp.apollo.io/mcp")
             auth_hint: "oauth"
-            setup_hint: .Some("Turn off model training in your AI client before connecting. Enrichment and research can use Apollo credits.")
+            setup_hint: .Some("You need permission to authorize third-party apps. Turn off model training in your AI client. Enrichment and research can use Apollo credits.")
             docs_url: "https://docs.apollo.io/docs/apollo-mcp"
         },
         CatalogConnector {

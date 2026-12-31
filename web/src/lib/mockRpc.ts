@@ -2248,12 +2248,13 @@ export function createMockRpcTransport(): MockRpcHandle {
       case 'add_server': {
         const name = String(paramsObj.name ?? '').trim();
         if (!name) return err('validation_error', 'Enter a connection name.', 'name');
-        const id =
-          typeof paramsObj.id === 'string' && paramsObj.id.trim().length > 0
-            ? slugifyIdentifier(paramsObj.id)
-            : slugifyIdentifier(name);
-        if (servers.some((s) => s.id === id)) {
-          return err('conflict', `A connection with ID "${id}" already exists.`, 'id');
+        const explicit = typeof paramsObj.id === 'string' ? paramsObj.id.trim() : '';
+        const base = slugifyIdentifier(explicit || name);
+        let id = base;
+        let suffix = 2;
+        while (servers.some((s) => s.id === id)) {
+          if (explicit) return err('conflict', `A connection with ID "${id}" already exists.`, 'id');
+          id = `${base}_${suffix++}`;
         }
         const rawTransport = paramsObj.transport;
         if (typeof rawTransport !== 'object' || rawTransport === null || !('kind' in rawTransport)) {

@@ -38,7 +38,10 @@ describe('catalog setup', () => {
 
   test('an exact name wins over description matches, even for an existing account', () => {
     const github = { ...connector('github'), already_configured: true };
-    expect(searchCatalog([connector('deepwiki'), github], ' GitHub ')).toEqual([github]);
+    expect(searchCatalog([connector('deepwiki'), github], ' GitHub ')).toEqual([github, connector('deepwiki')]);
+    const matches = searchCatalog(connectors, 'git').map((c) => c.slug);
+    expect(matches[0]).toBe('git');
+    for (const slug of ['github', 'gitlab', 'gitbook']) expect(matches).toContain(slug);
     expect(searchCatalog(connectors, 'Jira')).toContain(connector('atlassian'));
   });
 
@@ -119,6 +122,12 @@ describe('catalog setup', () => {
     expect(catalogAuthSummary(remote)).toBe('Context7 API key (optional)');
     expect(catalogAuthSummary(connector('postgres'))).toBe('Local · PostgreSQL connection URI');
     expect(catalogAuthSummary(connector('github'))).toBe('GitHub personal access token');
+  });
+
+  test('distinguishes completed sign-ins from OAuth discovery', () => {
+    expect(catalogAuthSummary(connector('linear'))).toBe('OAuth');
+    expect(catalogAuthSummary(connector('notion'))).toBe('OAuth');
+    expect(catalogAuthSummary(connector('cloudflare'))).toBe('OAuth · Preview');
   });
 
   test('defaults to PayPal sandbox and uses the live endpoint when selected', () => {

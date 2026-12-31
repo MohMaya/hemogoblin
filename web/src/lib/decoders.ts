@@ -1088,6 +1088,7 @@ function decodeCatalogConnector(value: unknown, path: string): CatalogConnector 
     default_command: decodeNullableString(obj.default_command, `${path}.default_command`),
     default_args: decodeStringArray(obj.default_args, `${path}.default_args`),
     auth_hint: decodeAuthHint(obj.auth_hint, `${path}.auth_hint`),
+    sign_in_verified: decodeBoolean(obj.sign_in_verified, `${path}.sign_in_verified`),
     auth_env_hint: decodeNullableString(obj.auth_env_hint, `${path}.auth_env_hint`),
     setup_hint: decodeNullableString(obj.setup_hint, `${path}.setup_hint`),
     credential_label: decodeNullableString(obj.credential_label, `${path}.credential_label`),

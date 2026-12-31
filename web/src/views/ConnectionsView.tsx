@@ -159,6 +159,7 @@ export function ConnectionsView() {
   } = useAppStore();
 
   const [search, setSearch] = useState('');
+  const [previousSelection, setPreviousSelection] = useState(selectedConnectionId);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const sidebarItemRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const [stderrOpen, setStderrOpen] = useState(false);
@@ -192,6 +193,15 @@ export function ConnectionsView() {
     () => filterConnectionGroups(connectionGroups, search),
     [connectionGroups, search],
   );
+
+  // A new selection from outside the sidebar must own the detail pane and OAuth actions.
+  // Reset an incompatible filter before rendering controls for a different account.
+  if (previousSelection !== selectedConnectionId) {
+    setPreviousSelection(selectedConnectionId);
+    if (search && !filtered.flatAccounts.some((account) => account.id === selectedConnectionId)) {
+      setSearch('');
+    }
+  }
 
   const hasMultiGroup = useMemo(
     () =>

@@ -19,6 +19,8 @@ pub struct CatalogConnector {
     pub default_command: Option<str> = .None
     pub default_args: Vec<str> = []
     pub auth_hint: str
+    // Set only after a completed sign-in through Hemogoblin, never from discovery alone.
+    pub sign_in_verified: bool = false
     pub auth_env_hint: Option<str> = .None
     pub auth_header: Option<str> = .None
     pub credential_label: Option<str> = .None
@@ -32,7 +34,7 @@ pub struct CatalogConnector {
     pub docs_url: str
 }
 
-/// Only offer routes that work without a pre-registered Hemogoblin app.
+/// Exclude known client approval requirements. Mark untested OAuth flows as previews.
 pub fn official_connector_catalog() -> Vec<CatalogConnector> {
     let items = [
         CatalogConnector {
@@ -43,6 +45,7 @@ pub fn official_connector_catalog() -> Vec<CatalogConnector> {
             transport_kind: "http"
             default_url: .Some("https://mcp.linear.app/mcp")
             auth_hint: "oauth"
+            sign_in_verified: true
             docs_url: "https://linear.app/docs/mcp"
         },
         CatalogConnector {
@@ -67,6 +70,7 @@ pub fn official_connector_catalog() -> Vec<CatalogConnector> {
             transport_kind: "http"
             default_url: .Some("https://mcp.notion.com/mcp")
             auth_hint: "oauth"
+            sign_in_verified: true
             docs_url: "https://developers.notion.com/guides/mcp/get-started-with-mcp"
         },
         CatalogConnector {

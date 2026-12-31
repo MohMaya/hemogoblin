@@ -3583,6 +3583,8 @@ priv fn rpc_list_catalog(eng: GatewayEngine) -> str {
         std.json.push_str(mut buf, c.auth_hint)
         buf.push_str(",\"auth_env_hint\":")
         ctrl_push_opt_str(mut buf, c.auth_env_hint)
+        buf.push_str(",\"sign_in_verified\":")
+        buf.push_str(if c.sign_in_verified { "true" } else { "false" })
         buf.push_str(",\"auth_header\":")
         ctrl_push_opt_str(mut buf, c.auth_header)
         buf.push_str(",\"credential_label\":")

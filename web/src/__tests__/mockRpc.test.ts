@@ -126,6 +126,18 @@ describe('Mock RPC round-trips across all control-plane workflows', () => {
     unsub();
   });
 
+  test('a second catalog account gets its own ID and sign-in link', async () => {
+    const rpc = createRpcClient(createMockRawTransport());
+    const transport: ServerTransportInput = { kind: 'http', url: 'https://mcp.notion.com/mcp' };
+    const request = { name: 'Notion', transport, start_oauth: true };
+    const first = await rpc.call('add_server', { ...request, account: 'Personal' });
+    const second = await rpc.call('add_server', { ...request, account: 'Work' });
+    expect(second.server_id).toBe('notion_2');
+    expect(first.server_id).not.toBe(second.server_id);
+    expect((await rpc.call('get_oauth_link', { server_id: second.server_id })).auth_url)
+      .toBe('https://auth.example.test/authorize?server=notion_2');
+  });
+
   test('catalog setup preserves folder and masked header settings after reload', async () => {
     const rpc = createRpcClient(createMockRawTransport());
     const { connectors } = await rpc.call('list_catalog', {});

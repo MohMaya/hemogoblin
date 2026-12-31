@@ -42,13 +42,13 @@ Press **⌘N**, type the provider’s name and press **Enter**. Open the setup g
 - **Tokens and keys** — Paste only the credential. Hemogoblin adds the header or environment variable and saves the value in plain text in the private config file. For GitHub, limit a personal access token to the repositories you need. For Datadog, match the site to your account. Replace rejected credentials under **Settings**.
 - **Local commands** — Review the command and install its prerequisites. Select a folder for Filesystem, Git or Memory and an existing file for SQLite. Use a restricted database role for Postgres or MongoDB.
 
-Check **Tools** after connecting. An entry in the catalog means setup is available. Access still depends on your plan, account permissions and organization policies.
+Check **Tools** after connecting. [OAuth · Preview](connector-compatibility.md) marks providers where Hemogoblin has yet to complete a live sign-in. Access still depends on your plan, account permissions and organization policies.
 
 ![Selecting a Datadog region before adding a token](assets/ui-connector-setup.png)
 
 ### Providers that require extra registration
 
-The catalog omits [Figma](https://developers.figma.com/docs/figma-mcp-server/remote-server-installation/), [Slack](https://docs.slack.dev/ai/slack-mcp-server/) and [Google Drive](https://developers.google.com/workspace/drive/api/guides/configure-mcp-server). They require an approved client, a registered app or a separately configured OAuth project. Existing connections and custom configuration still work independently of the catalog.
+The catalog omits [Figma](https://developers.figma.com/docs/figma-mcp-server/remote-server-installation/), [Slack](https://docs.slack.dev/ai/slack-mcp-server/) and [Google Drive](https://developers.google.com/workspace/drive/api/guides/configure-mcp-server). They require an approved client, a registered app or a separately configured OAuth project. Removing a catalog entry leaves saved connections and custom configuration unchanged.
 
 ## Commands & Flags
 

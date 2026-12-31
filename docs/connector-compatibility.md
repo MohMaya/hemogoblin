@@ -1,0 +1,19 @@
+# Browser sign-in compatibility
+
+Hemogoblin skips providers that require the team to register an app or get approval. A workspace administrator can still restrict access.
+
+**OAuth · Preview** means the gateway discovered a registration endpoint and the provider documents a compatible client or sign-in flow. A provider can still reject this app’s registration or callback. Only mark `sign_in_verified` after completing sign-in through Hemogoblin with an authorized test account.
+
+## Evidence from the December 2026 audit
+
+| Evidence | Providers |
+| --- | --- |
+| Completed sign-in through Hemogoblin | [Linear](https://linear.app/docs/mcp), [Notion](https://developers.notion.com/guides/mcp/get-started-with-mcp) |
+| Provider documents loopback callbacks or implements them in its client or server | [Atlassian](https://support.atlassian.com/security-and-access-policies/docs/available-atlassian-mcp-server-domains/), [Intercom](https://developers.intercom.com/docs/guides/mcp), [PostHog](https://posthog.com/docs/api/oauth), [Neon](https://neon.com/docs/ai/neon-mcp-server), [Netlify](https://github.com/netlify/netlify-mcp/blob/main/netlify/functions/mcp-server/client-registry.ts), [Grafana Cloud](https://grafana.com/docs/grafana-cloud/ai-tools/mcp-servers/cloud-mcp/register-oauth-client/), [Tavily](https://github.com/tavily-ai/cli/blob/main/src/core/oauth.ts), [DigitalOcean](https://docs.digitalocean.com/reference/api/oauth/) |
+| Provider documents dynamic registration for MCP clients | [ClickUp](https://developer.clickup.com/docs/connect-an-ai-assistant-to-clickups-mcp-server), [Miro](https://developers.miro.com/docs/miro-mcp-server-frequently-asked-questions), [Lucid](https://github.com/lucidsoftware/lucid-mcp-server), [Calendly](https://developer.calendly.com/docs/mcp/calendly-mcp-server), [Supabase](https://supabase.com/docs/guides/ai-tools/mcp), [GitLab.com](https://docs.gitlab.com/user/model_context_protocol/mcp_server/), [Attio](https://attio.com/engineering/blog/building-the-attio-mcp-server), [Close](https://developer.close.com/mcp/), [Apify](https://apify.com/auth.md), [Railway](https://railway.com/auth.md) |
+| Provider documents connecting other MCP clients or configuring browser sign-in directly | [Sentry](https://mcp.sentry.dev/), [Stripe](https://docs.stripe.com/mcp), [Cloudflare](https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/), [Todoist](https://developer.todoist.com/api/v1/todoist-mcp.md), [Airtable](https://airtable.com/developers/agents/mcp/other), [Granola](https://docs.granola.ai/help-center/sharing/integrations/mcp), [Fireflies.ai](https://docs.fireflies.ai/getting-started/mcp-configuration), [Cal.com](https://cal.com/docs/mcp-server), [Apollo](https://docs.apollo.io/docs/apollo-mcp), [Klaviyo](https://developers.klaviyo.com/en/docs/connect_to_the_klaviyo_mcp_server), [GitBook](https://gitbook.com/docs/docs-as-code/gitbook-mcp), [Perplexity](https://docs.perplexity.ai/docs/getting-started/integrations/mcp-server) |
+| Maintained client integration documents both hosted endpoints with automatic registration | [PayPal](https://github.com/cursor/plugins/blob/main/third_party/paypal/README.md) |
+
+Hemogoblin registers the exact callback URI, including its port, and uses that same URI for token exchange. For previews, discovery stopped before registering a client, obtaining consent or using account permissions. Exact redirect acceptance, token exchange and refresh remain unverified. The setup guide on each card covers account prerequisites.
+
+Calendly uses a [localhost callback](https://github.com/openclaw/openclaw/issues/91433) during automatic registration. Most services use `127.0.0.1`. Both use the same loopback listener. PayPal defaults to Sandbox. Authorizing a new Miro client or team can replace the previous connection.

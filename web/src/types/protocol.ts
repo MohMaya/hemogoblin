@@ -740,6 +740,7 @@ export interface CatalogConnector {
   readonly default_command: string | null;
   readonly default_args: readonly string[];
   readonly auth_hint: AuthHint;
+  readonly sign_in_verified: boolean;
   readonly auth_env_hint: string | null;
   readonly setup_hint: string | null;
   readonly credential_label: string | null;

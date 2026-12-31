@@ -216,14 +216,16 @@ export function AddConnectionModal() {
     return searchCatalog(group, catSearch);
   }, [catalog, catSearch, catGroup]);
 
+  // Keep search results in relevance order, including already configured services.
+  const searching = catSearch.trim().length > 0;
   const availableConnectors = useMemo(
-    () => filteredCatalog.filter((c) => !c.already_configured),
-    [filteredCatalog],
+    () => searching ? filteredCatalog : filteredCatalog.filter((c) => !c.already_configured),
+    [filteredCatalog, searching],
   );
 
   const connectedConnectors = useMemo(
-    () => filteredCatalog.filter((c) => c.already_configured),
-    [filteredCatalog],
+    () => searching ? [] : filteredCatalog.filter((c) => c.already_configured),
+    [filteredCatalog, searching],
   );
 
   const allCatalogItems = useMemo(
@@ -802,6 +804,9 @@ export function AddConnectionModal() {
                             on your computer.
                           </p>
                         )}
+                        {selectedCatalog.auth_hint === 'oauth' && !selectedCatalog.sign_in_verified && (
+                          <p>Sign-in is in preview. {selectedCatalog.name} may decline Hemogoblin’s registration.</p>
+                        )}
                         {selectedCatalog.auth_hint === 'oauth' && (
                           <p>
                             {rpc.transportKind === 'native'
@@ -1061,14 +1066,16 @@ export function AddConnectionModal() {
                               </div>
                             </div>
                             <div className="flex items-center justify-between gap-2 pt-0.5">
-                              <span className="type-caption text-ink-muted">{catalogAuthSummary(connector)}</span>
+                              <span className="type-caption text-ink-muted">
+                                {connector.already_configured ? 'Already configured' : catalogAuthSummary(connector)}
+                              </span>
                               <Button
                                 variant="primary"
                                 size="xs"
                                 disabled={catalogBusy}
                                 onClick={() => activateCatalogConnector(connector)}
                               >
-                                <span>Set up</span>
+                                <span>{connector.already_configured ? 'Add account' : 'Set up'}</span>
                                 {isActive && !catalogBusy && (
                                   <KbdShortcut
                                     shortcut="↵"
