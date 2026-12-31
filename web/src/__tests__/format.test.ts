@@ -5,12 +5,15 @@ import {
   formatAuthHint,
   formatAuthKind,
   formatBytes,
+  formatClientStatus,
   formatLatencyUs,
   formatRelativeTime,
   formatServerStatus,
+  formatStandaloneSummary,
   formatTokens,
   pluralize,
   prettyJson,
+  shortenHomePath,
   smartParseServerInput,
   stripToolPrefix,
   tokenizeJson,
@@ -141,5 +144,46 @@ describe('Microcopy and formatting helpers', () => {
     expect(displayConnectionTitle('Linear', 'Work (SmartAC)', 'linear_2')).toBe(
       'Linear · Work (SmartAC)',
     );
+  });
+
+  test('formatClientStatus, shortenHomePath, and formatStandaloneSummary format client rows cleanly', () => {
+    expect(formatClientStatus('not_found')).toBe('Not installed');
+    expect(formatClientStatus('connected')).toBe('Connected');
+    expect(formatClientStatus('mixed')).toBe('Needs cleanup');
+    expect(formatClientStatus('standalone')).toBe('Ready to migrate');
+    expect(formatClientStatus('empty')).toBe('Ready to connect');
+
+    expect(shortenHomePath('/Users/mohmaya/.codex/config.toml')).toBe('~/.codex/config.toml');
+    expect(shortenHomePath('/home/alice/.config/opencode/opencode.json')).toBe(
+      '~/.config/opencode/opencode.json',
+    );
+    expect(shortenHomePath('C:\\Users\\alice\\.cursor\\mcp.json')).toBe('~/.cursor\\mcp.json');
+    expect(shortenHomePath('/opt/custom/mcp.json')).toBe('/opt/custom/mcp.json');
+
+    expect(formatStandaloneSummary([])).toBe('');
+    const makeSrv = (id: string, name: string) => ({
+      id,
+      name,
+      transport_kind: 'http' as const,
+      target: 'https://example.com/mcp',
+      already_imported: false,
+      workspace_bound: false,
+      source_path: '/Users/mohmaya/.codex/config.toml',
+      scope: 'global' as const,
+    });
+    expect(formatStandaloneSummary([makeSrv('github', 'GitHub')])).toBe(
+      '1 standalone server (github)',
+    );
+    expect(formatStandaloneSummary([makeSrv('github', 'GitHub'), makeSrv('linear', 'Linear')])).toBe(
+      '2 standalone servers (github, linear)',
+    );
+    expect(
+      formatStandaloneSummary([
+        makeSrv('github', 'GitHub'),
+        makeSrv('linear', 'Linear'),
+        makeSrv('slack', 'Slack'),
+        makeSrv('figma', 'Figma'),
+      ]),
+    ).toBe('4 standalone servers (github, linear, +2 more)');
   });
 });

@@ -82,7 +82,7 @@ export function KeyValueEditor(props: KeyValueEditorProps) {
   return (
     <div className="space-y-2">
       {rows.length === 0 ? (
-        <p className="text-[12.5px] text-ink-muted">{props.emptyText}</p>
+        <p className="type-meta text-ink-muted">{props.emptyText}</p>
       ) : (
         <div className="space-y-1.5">
           {rows.map((row) => (
@@ -100,10 +100,11 @@ export function KeyValueEditor(props: KeyValueEditorProps) {
                 }}
                 placeholder={props.keyPlaceholder}
                 aria-label={props.keyPlaceholder}
-                className="h-8 w-[40%] rounded-[6px] border border-line bg-surface px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
+                style={{ boxShadow: 'var(--input-shadow)' }}
+                className="h-8 w-[40%] rounded-[7px] border border-line bg-[var(--input-bg)] px-2.5 font-mono type-meta text-ink transition-[border-color,box-shadow] duration-150 hover:border-line-strong focus:border-accent/70 focus:ring-[3px] focus:ring-accent/15 focus:outline-none"
               />
               {row.masked ? (
-                <div className="flex h-8 flex-1 items-center justify-between rounded-[6px] border border-line bg-surface px-2.5 text-[12px] text-ink-muted">
+                <div className="flex h-8 flex-1 items-center justify-between rounded-[7px] border border-line bg-[var(--input-bg)] px-2.5 type-meta text-ink-muted">
                   <span className="inline-flex items-center gap-1.5 font-mono">
                     <Lock size={12} aria-hidden="true" />
                     <span>Stored secret</span>
@@ -111,7 +112,7 @@ export function KeyValueEditor(props: KeyValueEditorProps) {
                   <button
                     type="button"
                     onClick={() => updateRow(row.id, { masked: false, value: '' })}
-                    className="text-[12px] font-medium text-accent hover:underline"
+                    className="type-meta font-medium text-accent hover:underline"
                   >
                     Replace
                   </button>
@@ -130,7 +131,8 @@ export function KeyValueEditor(props: KeyValueEditorProps) {
                   }}
                   placeholder={props.valuePlaceholder}
                   aria-label={`${row.key || props.keyPlaceholder} value`}
-                  className="h-8 flex-1 rounded-[6px] border border-line bg-surface px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
+                  style={{ boxShadow: 'var(--input-shadow)' }}
+                  className="h-8 flex-1 rounded-[7px] border border-line bg-[var(--input-bg)] px-2.5 font-mono type-meta text-ink transition-[border-color,box-shadow] duration-150 hover:border-line-strong focus:border-accent/70 focus:ring-[3px] focus:ring-accent/15 focus:outline-none"
                 />
               )}
               <button

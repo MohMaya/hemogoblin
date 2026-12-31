@@ -8,7 +8,9 @@ import {
   Sun,
   Terminal,
 } from 'lucide-react';
+import { motion } from 'motion/react';
 import { useEffect, useState } from 'react';
+import { SPRING_PILL } from '../lib/motion';
 import {
   validateGatewayHost,
   validateGatewayPort,
@@ -18,6 +20,7 @@ import { useAppStore } from '../lib/store';
 import type { ThemeMode } from '../types/protocol';
 import { Button } from '../components/ui/Button';
 import { ToggleSwitch } from '../components/ui/Switch';
+import { TextField } from '../components/ui/TextField';
 
 export function SettingsView() {
   const {
@@ -153,8 +156,8 @@ export function SettingsView() {
         className="hemo-drag-region flex h-[52px] shrink-0 items-center justify-between border-b border-line-subtle px-6"
       >
         <div className="hemo-no-drag flex items-baseline gap-2.5">
-          <h1 className="text-[15px] font-semibold tracking-[-0.015em] text-ink">Settings</h1>
-          <span className="text-[12px] text-ink-muted">
+          <h1 className="type-section text-ink">Settings</h1>
+          <span className="type-meta text-ink-muted">
             {savedLabel ? (
               <span className="inline-flex items-center gap-1 text-ok">
                 <Check size={12} aria-hidden="true" />
@@ -166,21 +169,21 @@ export function SettingsView() {
           </span>
         </div>
         {bootstrap?.version && (
-          <span className="hemo-no-drag text-[12px] text-ink-muted tabular-nums">
+          <span className="hemo-no-drag type-meta text-ink-muted tabular-nums">
             v{bootstrap.version}
           </span>
         )}
       </header>
 
-      <div className="flex-1 overflow-y-auto px-6 py-5">
+      <div className="hemo-dot-canvas flex-1 overflow-y-auto px-6 py-5">
         <div className="mx-auto max-w-[680px] space-y-6">
           {/* Appearance */}
           <section aria-label="Appearance" className="space-y-2.5">
-            <h2 className="text-[13px] font-medium text-ink-secondary">Appearance</h2>
+            <h2 className="type-label font-medium text-ink-secondary">Appearance</h2>
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-line bg-surface px-4 py-3">
               <div>
-                <div className="text-[13px] font-medium text-ink">Theme</div>
-                <div className="text-[12px] text-ink-muted">
+                <div className="type-label font-medium text-ink">Theme</div>
+                <div className="type-meta text-ink-muted">
                   Syncs with native macOS window vibrancy and menu bar popover.
                 </div>
               </div>
@@ -198,20 +201,28 @@ export function SettingsView() {
                       role="radio"
                       aria-checked={selected}
                       onClick={() => void setThemeMode(opt.id)}
-                      className={`inline-flex items-center gap-1.5 rounded-[5px] px-2.5 py-1 text-[12px] transition-colors ${
-                        selected
-                          ? 'bg-active font-medium text-ink'
-                          : 'text-ink-muted hover:text-ink'
+                      className={`relative inline-flex items-center gap-1.5 rounded-[5px] px-2.5 py-1 type-meta font-medium transition-colors ${
+                        selected ? 'text-ink' : 'text-ink-muted hover:text-ink'
                       }`}
                     >
-                      {opt.id === 'system' ? (
-                        <Monitor size={12} aria-hidden="true" />
-                      ) : opt.id === 'dark' ? (
-                        <Moon size={12} aria-hidden="true" />
-                      ) : (
-                        <Sun size={12} aria-hidden="true" />
+                      {selected && (
+                        <motion.span
+                          layoutId="settings-theme-pill"
+                          aria-hidden="true"
+                          transition={SPRING_PILL}
+                          className="absolute inset-0 rounded-[5px] bg-active shadow-xs"
+                        />
                       )}
-                      <span>{opt.label}</span>
+                      <span className="relative z-10 inline-flex items-center gap-1.5">
+                        {opt.id === 'system' ? (
+                          <Monitor size={12} aria-hidden="true" />
+                        ) : opt.id === 'dark' ? (
+                          <Moon size={12} aria-hidden="true" />
+                        ) : (
+                          <Sun size={12} aria-hidden="true" />
+                        )}
+                        <span>{opt.label}</span>
+                      </span>
                     </button>
                   );
                 })}
@@ -221,12 +232,12 @@ export function SettingsView() {
 
           {/* Desktop & System */}
           <section aria-label="App and macOS integration" className="space-y-2.5">
-            <h2 className="text-[13px] font-medium text-ink-secondary">Desktop &amp; CLI</h2>
-            <div className="divide-y divide-line-subtle rounded-[10px] border border-line bg-surface">
+            <h2 className="type-label font-medium text-ink-secondary">Desktop &amp; CLI</h2>
+            <div className="overflow-hidden divide-y divide-line-subtle rounded-[10px] border border-line bg-surface">
               <div className="flex items-center justify-between gap-4 px-4 py-3">
                 <div>
-                  <div className="text-[13px] font-medium text-ink">Open at login</div>
-                  <div className="text-[12px] text-ink-muted">
+                  <div className="type-label font-medium text-ink">Open at login</div>
+                  <div className="type-meta text-ink-muted">
                     {settings?.open_at_login_supported
                       ? 'Start Hemogoblin quietly in the menu bar when you sign in.'
                       : 'Install Hemogoblin in Applications to enable Open at Login.'}
@@ -242,10 +253,10 @@ export function SettingsView() {
 
               <div className="flex items-center justify-between gap-4 px-4 py-3">
                 <div>
-                  <div className="text-[13px] font-medium text-ink">
+                  <div className="type-label font-medium text-ink">
                     Hide Dock icon when window is closed
                   </div>
-                  <div className="text-[12px] text-ink-muted">
+                  <div className="type-meta text-ink-muted">
                     Keep running in the menu bar without occupying Dock space.
                   </div>
                 </div>
@@ -259,8 +270,8 @@ export function SettingsView() {
               {bootstrap && !bootstrap.is_in_applications && bootstrap.platform === 'macos' && (
                 <div className="flex items-center justify-between gap-4 px-4 py-3">
                   <div>
-                    <div className="text-[13px] font-medium text-ink">Move to Applications</div>
-                    <div className="text-[12px] text-ink-muted">
+                    <div className="type-label font-medium text-ink">Move to Applications</div>
+                    <div className="type-meta text-ink-muted">
                       Running outside /Applications. Move it so CLI symlinks and updates stay stable.
                     </div>
                   </div>
@@ -277,8 +288,8 @@ export function SettingsView() {
 
               <div className="flex items-center justify-between gap-4 px-4 py-3">
                 <div className="min-w-0">
-                  <div className="text-[13px] font-medium text-ink">CLI command</div>
-                  <div className="truncate font-mono text-[11.5px] text-ink-muted">
+                  <div className="type-label font-medium text-ink">CLI command</div>
+                  <div className="truncate font-mono type-caption text-ink-muted">
                     {bootstrap?.cli_installed
                       ? bootstrap.cli_symlink_path ?? '~/.local/bin/hemogoblin'
                       : 'Install hemogoblin into ~/.local/bin for stdio clients and terminal use'}
@@ -297,8 +308,8 @@ export function SettingsView() {
 
               <div className="flex items-center justify-between gap-4 px-4 py-3">
                 <div className="min-w-0">
-                  <div className="text-[13px] font-medium text-ink">Configuration file</div>
-                  <div className="truncate font-mono text-[11.5px] text-ink-muted">
+                  <div className="type-label font-medium text-ink">Configuration file</div>
+                  <div className="truncate font-mono type-caption text-ink-muted">
                     {bootstrap?.config_path ?? '~/.config/hemogoblin/hemogoblin.toml'}
                   </div>
                 </div>
@@ -315,8 +326,8 @@ export function SettingsView() {
 
               <div className="flex items-center justify-between gap-4 px-4 py-3">
                 <div>
-                  <div className="text-[13px] font-medium text-ink">Software updates</div>
-                  <div className="text-[12px] text-ink-muted">
+                  <div className="type-label font-medium text-ink">Software updates</div>
+                  <div className="type-meta text-ink-muted">
                     {updateNote ?? `Installed version v${bootstrap?.version ?? '0.3.0'}.`}
                   </div>
                 </div>
@@ -339,17 +350,17 @@ export function SettingsView() {
 
           {/* Gateway & Routing */}
           <section aria-label="Gateway and routing" className="space-y-2.5">
-            <h2 className="text-[13px] font-medium text-ink-secondary">Gateway &amp; routing</h2>
-            <div className="divide-y divide-line-subtle rounded-[10px] border border-line bg-surface">
+            <h2 className="type-label font-medium text-ink-secondary">Gateway &amp; routing</h2>
+            <div className="overflow-hidden divide-y divide-line-subtle rounded-[10px] border border-line bg-surface">
               <div className="flex items-center justify-between gap-4 px-4 py-3">
                 <div>
                   <label
                     htmlFor="settings-default-profile"
-                    className="text-[13px] font-medium text-ink"
+                    className="type-label font-medium text-ink"
                   >
                     Default profile
                   </label>
-                  <div className="text-[12px] text-ink-muted">
+                  <div className="type-meta text-ink-muted">
                     Used by clients connecting to {settings?.endpoint ?? '/mcp'} without a profile
                     path.
                   </div>
@@ -358,7 +369,7 @@ export function SettingsView() {
                   id="settings-default-profile"
                   value={settings?.default_profile ?? 'default'}
                   onChange={(ev) => void patchSettings({ default_profile: ev.target.value })}
-                  className="h-8 rounded-[6px] border border-line bg-elevated px-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
+                  className="h-8 rounded-[7px] border border-line bg-[var(--input-bg)] px-2.5 type-meta text-ink transition-colors hover:border-line-strong focus:border-accent/70 focus:ring-[3px] focus:ring-accent/15 focus:outline-none"
                 >
                   {profiles.map((p) => (
                     <option key={p.name} value={p.name}>
@@ -372,13 +383,14 @@ export function SettingsView() {
                 <div>
                   <label
                     htmlFor="settings-host"
-                    className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                    className="mb-1 block type-meta font-medium text-ink-secondary"
                   >
                     Gateway host
                   </label>
-                  <input
+                  <TextField
                     id="settings-host"
-                    type="text"
+                    size="md"
+                    mono
                     value={hostDraft}
                     aria-invalid={hostError !== null}
                     aria-describedby={hostError ? 'settings-host-err' : undefined}
@@ -390,12 +402,10 @@ export function SettingsView() {
                         commitHost();
                       }
                     }}
-                    className={`h-8 w-full rounded-[6px] border bg-elevated px-2.5 font-mono text-[12px] text-ink focus:outline-none ${
-                      hostError ? 'border-err-dot' : 'border-line focus:border-line-strong'
-                    }`}
+                    containerClassName={hostError ? 'border-err-dot' : undefined}
                   />
                   {hostError && (
-                    <p id="settings-host-err" className="mt-1 text-[11.5px] text-err">
+                    <p id="settings-host-err" className="mt-1 type-caption text-err">
                       {hostError}
                     </p>
                   )}
@@ -404,13 +414,14 @@ export function SettingsView() {
                 <div>
                   <label
                     htmlFor="settings-port"
-                    className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                    className="mb-1 block type-meta font-medium text-ink-secondary"
                   >
                     Port
                   </label>
-                  <input
+                  <TextField
                     id="settings-port"
-                    type="text"
+                    size="md"
+                    mono
                     inputMode="numeric"
                     value={portDraft}
                     aria-invalid={portCheck.error !== null}
@@ -423,12 +434,11 @@ export function SettingsView() {
                         commitPort();
                       }
                     }}
-                    className={`h-8 w-full rounded-[6px] border bg-elevated px-2.5 font-mono text-[12px] tabular-nums text-ink focus:outline-none ${
-                      portCheck.error ? 'border-err-dot' : 'border-line focus:border-line-strong'
-                    }`}
+                    className="tabular-nums"
+                    containerClassName={portCheck.error ? 'border-err-dot' : undefined}
                   />
                   {portCheck.error && (
-                    <p id="settings-port-err" className="mt-1 text-[11.5px] text-err">
+                    <p id="settings-port-err" className="mt-1 type-caption text-err">
                       {portCheck.error}
                     </p>
                   )}
@@ -437,13 +447,14 @@ export function SettingsView() {
                 <div>
                   <label
                     htmlFor="settings-separator"
-                    className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                    className="mb-1 block type-meta font-medium text-ink-secondary"
                   >
                     Tool separator
                   </label>
-                  <input
+                  <TextField
                     id="settings-separator"
-                    type="text"
+                    size="md"
+                    mono
                     value={sepDraft}
                     aria-invalid={sepError !== null}
                     aria-describedby={sepError ? 'settings-sep-err' : undefined}
@@ -455,12 +466,10 @@ export function SettingsView() {
                         commitSeparator();
                       }
                     }}
-                    className={`h-8 w-full rounded-[6px] border bg-elevated px-2.5 font-mono text-[12px] text-ink focus:outline-none ${
-                      sepError ? 'border-err-dot' : 'border-line focus:border-line-strong'
-                    }`}
+                    containerClassName={sepError ? 'border-err-dot' : undefined}
                   />
                   {sepError && (
-                    <p id="settings-sep-err" className="mt-1 text-[11.5px] text-err">
+                    <p id="settings-sep-err" className="mt-1 type-caption text-err">
                       {sepError}
                     </p>
                   )}
@@ -468,7 +477,7 @@ export function SettingsView() {
               </div>
 
               {bootstrap?.gateway.restart_required && (
-                <div className="bg-warn-bg/60 px-4 py-2.5 text-[12px] text-warn">
+                <div className="bg-warn-bg/60 px-4 py-2.5 type-meta text-warn">
                   Restart Hemogoblin to bind the updated host or port. Existing sessions stay active
                   until restart.
                 </div>
@@ -476,8 +485,8 @@ export function SettingsView() {
 
               <div className="flex items-center justify-between gap-4 px-4 py-3">
                 <div>
-                  <div className="text-[13px] font-medium text-ink">Hot-reload configuration</div>
-                  <div className="text-[12px] text-ink-muted">
+                  <div className="type-label font-medium text-ink">Hot-reload configuration</div>
+                  <div className="type-meta text-ink-muted">
                     Watch hemogoblin.toml for external edits and sync changes automatically.
                   </div>
                 </div>
@@ -490,10 +499,10 @@ export function SettingsView() {
 
               <div className="flex items-center justify-between gap-4 px-4 py-3">
                 <div>
-                  <div className="text-[13px] font-medium text-ink">
+                  <div className="type-label font-medium text-ink">
                     Require bearer token on loopback
                   </div>
-                  <div className="text-[12px] text-ink-muted">
+                  <div className="type-meta text-ink-muted">
                     Enforce Authorization Bearer authentication even for local 127.0.0.1 MCP clients.
                   </div>
                 </div>
@@ -506,8 +515,8 @@ export function SettingsView() {
 
               <div className="flex items-center justify-between gap-4 px-4 py-3">
                 <div>
-                  <div className="text-[13px] font-medium text-ink">Debug tracing</div>
-                  <div className="text-[12px] text-ink-muted">
+                  <div className="type-label font-medium text-ink">Debug tracing</div>
+                  <div className="type-meta text-ink-muted">
                     Record per-operation latency histograms and redacted events in Diagnostics.
                   </div>
                 </div>
@@ -520,7 +529,7 @@ export function SettingsView() {
             </div>
           </section>
 
-          <footer className="flex items-center justify-between pt-1 pb-6 text-[12px] text-ink-muted">
+          <footer className="flex items-center justify-between pt-1 pb-6 type-meta text-ink-muted">
             <span>Hemogoblin MCP Gateway</span>
             <button
               type="button"

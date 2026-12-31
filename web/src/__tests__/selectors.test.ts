@@ -6,6 +6,7 @@ import {
   filterActivityEntries,
   filterAndSortTools,
   filterConnectionGroups,
+  groupClients,
   resolveSelectedActivityEntry,
 } from '../lib/selectors';
 
@@ -128,5 +129,34 @@ describe('Selectors: Connections grouping, Tools, Activity fallback, and Command
     expect(items.some((i) => i.action.kind === 'disable_unused_tools')).toBe(true);
     expect(items.some((i) => i.action.kind === 'open_diagnostics')).toBe(true);
     expect(items.some((i) => i.action.kind === 'rename_connection')).toBe(true);
+  });
+
+  test('groupClients partitions connected, available, and other apps with stable ordering', async () => {
+    const rpc = createRpcClient(createMockRawTransport());
+    const { clients } = await rpc.call('list_clients', {});
+    const grouped = groupClients(clients);
+
+    expect(grouped.connectedCount).toBe(grouped.connected.length);
+    expect(grouped.availableCount).toBe(grouped.available.length);
+    expect(grouped.connected.length + grouped.available.length + grouped.other.length).toBe(
+      clients.length,
+    );
+    expect(grouped.connected.every((c) => c.status === 'connected' || c.status === 'mixed')).toBe(
+      true,
+    );
+    expect(grouped.available.every((c) => c.status === 'standalone' || c.status === 'empty')).toBe(
+      true,
+    );
+    expect(grouped.other.every((c) => c.status === 'not_found')).toBe(true);
+    expect(grouped.mixedCount).toBe(
+      grouped.connected.filter((c) => c.status === 'mixed').length,
+    );
+    expect(grouped.liveCount).toBe(
+      grouped.connected.filter((c) => c.live_sessions.length > 0).length,
+    );
+    // Live sessions sort ahead of idle connected apps.
+    if (grouped.liveCount > 0) {
+      expect(grouped.connected[0]!.live_sessions.length).toBeGreaterThan(0);
+    }
   });
 });

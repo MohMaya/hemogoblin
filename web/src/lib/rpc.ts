@@ -21,6 +21,9 @@ declare global {
         hemo?: {
           postMessage?: (payload: string) => Promise<unknown>;
         };
+        hemoWindow?: {
+          postMessage?: (payload: string) => Promise<unknown>;
+        };
       };
     };
     __hemoEmit?: (rawEvent: unknown) => void;

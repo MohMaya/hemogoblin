@@ -66,6 +66,7 @@ export interface AppStoreValue {
   readonly commandPaletteOpen: boolean;
   readonly diagnosticsOpen: boolean;
   readonly connectClientSlug: ClientSlug | null;
+  readonly anyOverlayOpen: boolean;
   readonly toasts: readonly ToastItem[];
 
   readonly setActiveTab: (tab: NavTab) => void;
@@ -511,11 +512,9 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
         }
       }
 
-      if (ev.key === 'Escape') {
+      if (ev.key === 'Escape' && !ev.defaultPrevented) {
         if (commandPaletteOpen) {
           setCommandPaletteOpen(false);
-        } else if (addModalOpen) {
-          setAddModalOpen(false);
         } else if (connectClientSlug !== null) {
           setConnectClientSlug(null);
         } else if (diagnosticsOpen) {
@@ -529,7 +528,6 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
     bootstrap?.can_undo,
     triggerUndo,
     commandPaletteOpen,
-    addModalOpen,
     connectClientSlug,
     diagnosticsOpen,
   ]);
@@ -561,6 +559,11 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
       commandPaletteOpen,
       diagnosticsOpen,
       connectClientSlug,
+      anyOverlayOpen:
+        commandPaletteOpen ||
+        addModalOpen ||
+        connectClientSlug !== null ||
+        diagnosticsOpen,
       toasts,
       setActiveTab,
       openConnection,

@@ -5,10 +5,12 @@ import {
   Clock,
   ExternalLink,
   RotateCw,
-  Search,
   Trash2,
 } from 'lucide-react';
+import { motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { SPRING_PILL } from '../lib/motion';
+import { hasBlockingOverlay, stepLinearIndex } from '../lib/keyboardNav';
 import {
   displayConnectionTitle,
   formatBytes,
@@ -27,6 +29,7 @@ import { useAppStore } from '../lib/store';
 import type { ActivityEntry } from '../types/protocol';
 import { Button } from '../components/ui/Button';
 import { JsonView } from '../components/ui/JsonView';
+import { SearchField } from '../components/ui/TextField';
 
 function statusBadge(status: ActivityEntry['status']): {
   readonly label: string;
@@ -63,6 +66,7 @@ export function ActivityView() {
     activityErrorCount,
     toolsData,
     openConnection,
+    anyOverlayOpen,
     refreshAll,
     refreshActivity,
     showToast,
@@ -75,6 +79,7 @@ export function ActivityView() {
   const [replaying, setReplaying] = useState(false);
   const [clearing, setClearing] = useState(false);
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const itemRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
 
   const filteredEntries = useMemo(
     () => filterActivityEntries(activityEntries, filter, search),
@@ -87,8 +92,21 @@ export function ActivityView() {
     [filteredEntries, selectedSeq],
   );
 
+  const stepActivitySelection = (delta: -1 | 1) => {
+    if (filteredEntries.length === 0) return;
+    const curIdx = selectedEntry
+      ? filteredEntries.findIndex((e) => e.seq === selectedEntry.seq)
+      : -1;
+    const next = filteredEntries[stepLinearIndex(curIdx, delta, filteredEntries.length)];
+    if (next) {
+      setSelectedSeq(next.seq);
+      itemRefs.current.get(next.seq)?.scrollIntoView({ block: 'nearest' });
+    }
+  };
+
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (hasBlockingOverlay(anyOverlayOpen)) return;
       if (isEditableEventTarget(ev.target)) return;
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       if (ev.key === '/') {
@@ -97,22 +115,17 @@ export function ActivityView() {
         return;
       }
       if (filteredEntries.length === 0) return;
-      const curIdx = selectedEntry
-        ? filteredEntries.findIndex((e) => e.seq === selectedEntry.seq)
-        : -1;
       if (ev.key === 'ArrowDown' || ev.key === 'j' || ev.key === 'J') {
         ev.preventDefault();
-        const next = filteredEntries[Math.min(filteredEntries.length - 1, curIdx + 1)];
-        if (next) setSelectedSeq(next.seq);
+        stepActivitySelection(1);
       } else if (ev.key === 'ArrowUp' || ev.key === 'k' || ev.key === 'K') {
         ev.preventDefault();
-        const prev = filteredEntries[Math.max(0, curIdx - 1)];
-        if (prev) setSelectedSeq(prev.seq);
+        stepActivitySelection(-1);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [filteredEntries, selectedEntry]);
+  }, [anyOverlayOpen, filteredEntries, selectedEntry]);
 
   const handleClear = async () => {
     setClearing(true);
@@ -187,8 +200,8 @@ export function ActivityView() {
         className="hemo-drag-region flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line-subtle px-6"
       >
         <div className="hemo-no-drag flex items-baseline gap-2.5">
-          <h1 className="text-[15px] font-semibold tracking-[-0.015em] text-ink">Activity</h1>
-          <span className="text-[12.5px] text-ink-muted tabular-nums">
+          <h1 className="type-section text-ink">Activity</h1>
+          <span className="type-meta text-ink-muted tabular-nums">
             {pluralize(activityEntries.length, 'call')}
             {activityErrorCount > 0 ? ` · ${pluralize(activityErrorCount, 'error')}` : ''}
           </span>
@@ -205,26 +218,40 @@ export function ActivityView() {
               role="tab"
               aria-selected={filter === 'all'}
               onClick={() => setFilter('all')}
-              className={`rounded-[5px] px-2.5 py-1 text-[12px] transition-colors ${
-                filter === 'all'
-                  ? 'bg-elevated font-medium text-ink shadow-xs'
-                  : 'text-ink-muted hover:text-ink'
+              className={`relative rounded-[5px] px-2.5 py-1 type-meta font-medium transition-colors ${
+                filter === 'all' ? 'text-ink' : 'text-ink-muted hover:text-ink'
               }`}
             >
-              All
+              {filter === 'all' && (
+                <motion.span
+                  layoutId="activity-filter-pill"
+                  aria-hidden="true"
+                  transition={SPRING_PILL}
+                  className="absolute inset-0 rounded-[5px] bg-elevated shadow-xs"
+                />
+              )}
+              <span className="relative z-10">All</span>
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={filter === 'errors'}
               onClick={() => setFilter('errors')}
-              className={`rounded-[5px] px-2.5 py-1 text-[12px] tabular-nums transition-colors ${
-                filter === 'errors'
-                  ? 'bg-elevated font-medium text-ink shadow-xs'
-                  : 'text-ink-muted hover:text-ink'
+              className={`relative rounded-[5px] px-2.5 py-1 type-meta font-medium tabular-nums transition-colors ${
+                filter === 'errors' ? 'text-ink' : 'text-ink-muted hover:text-ink'
               }`}
             >
-              Errors{activityErrorCount > 0 ? ` (${activityErrorCount})` : ''}
+              {filter === 'errors' && (
+                <motion.span
+                  layoutId="activity-filter-pill"
+                  aria-hidden="true"
+                  transition={SPRING_PILL}
+                  className="absolute inset-0 rounded-[5px] bg-elevated shadow-xs"
+                />
+              )}
+              <span className="relative z-10">
+                Errors{activityErrorCount > 0 ? ` (${activityErrorCount})` : ''}
+              </span>
             </button>
           </div>
 
@@ -244,27 +271,33 @@ export function ActivityView() {
         {/* LEFT FEED */}
         <div className="flex w-[340px] shrink-0 flex-col border-r border-line-subtle bg-surface/40">
           <div className="border-b border-line-subtle p-2.5">
-            <div className="relative">
-              <Search
-                size={13}
-                aria-hidden="true"
-                className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-muted"
-              />
-              <input
-                ref={searchRef}
-                type="search"
-                value={search}
-                onChange={(ev) => setSearch(ev.target.value)}
-                placeholder="Search target, client, payload, error… (/)"
-                aria-label="Search activity feed"
-                className="h-7 w-full rounded-[6px] border border-line bg-elevated pl-7 pr-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
-              />
-            </div>
+            <SearchField
+              ref={searchRef}
+              size="md"
+              value={search}
+              onChange={(ev) => setSearch(ev.target.value)}
+              onClear={() => setSearch('')}
+              onKeyDown={(ev) => {
+                if (ev.key === 'ArrowDown') {
+                  ev.preventDefault();
+                  stepActivitySelection(1);
+                } else if (ev.key === 'ArrowUp') {
+                  ev.preventDefault();
+                  stepActivitySelection(-1);
+                } else if (ev.key === 'Enter') {
+                  ev.preventDefault();
+                  ev.currentTarget.blur();
+                }
+              }}
+              placeholder="Search target, client, payload…"
+              shortcut="/"
+              aria-label="Search activity feed"
+            />
           </div>
 
           <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5" role="listbox" aria-label="Activity entries">
             {filteredEntries.length === 0 ? (
-              <div className="px-4 py-12 text-center text-[12.5px] text-ink-muted">
+              <div className="px-4 py-12 text-center type-meta text-ink-muted">
                 {activityEntries.length === 0
                   ? 'Tool calls from your AI apps will appear here in real time.'
                   : 'No calls match the current filter.'}
@@ -281,6 +314,10 @@ export function ActivityView() {
                 return (
                   <button
                     key={entry.seq}
+                    ref={(el) => {
+                      if (el) itemRefs.current.set(entry.seq, el);
+                      else itemRefs.current.delete(entry.seq);
+                    }}
                     type="button"
                     role="option"
                     aria-selected={selected}
@@ -297,15 +334,15 @@ export function ActivityView() {
                           aria-hidden="true"
                           className={`h-[7px] w-[7px] shrink-0 rounded-full ${badge.dotClass}`}
                         />
-                        <span className="truncate text-[12.5px] font-medium text-ink">
+                        <span className="truncate type-meta font-medium text-ink">
                           {connTitle} — {shortTarget}
                         </span>
                       </div>
-                      <span className="shrink-0 text-[11.5px] text-ink-muted tabular-nums">
+                      <span className="shrink-0 type-caption text-ink-muted tabular-nums">
                         {formatLatencyUs(entry.latency_us)}
                       </span>
                     </div>
-                    <div className="mt-1 flex items-center justify-between gap-2 pl-3.5 text-[11.5px] text-ink-muted tabular-nums">
+                    <div className="mt-1 flex items-center justify-between gap-2 pl-3.5 type-caption text-ink-muted tabular-nums">
                       <span className="truncate">
                         {entry.client_name ?? entry.transport.toUpperCase()} · {entry.method}
                       </span>
@@ -320,14 +357,14 @@ export function ActivityView() {
 
         {/* RIGHT DETAIL PANE */}
         {selectedEntry ? (
-          <div className="flex-1 overflow-y-auto px-6 py-5">
+          <div className="hemo-dot-canvas flex-1 overflow-y-auto px-6 py-5">
             <div className="mx-auto max-w-[780px] space-y-4">
               {/* Top call summary + actions */}
               <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line-subtle pb-4">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <span
-                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium ${statusBadge(selectedEntry.status).pillClass}`}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 type-caption font-medium ${statusBadge(selectedEntry.status).pillClass}`}
                     >
                       {selectedEntry.status === 'ok' ? (
                         <CheckCircle2 size={12} aria-hidden="true" />
@@ -338,12 +375,12 @@ export function ActivityView() {
                       )}
                       <span>{statusBadge(selectedEntry.status).label}</span>
                     </span>
-                    <h2 className="font-mono text-[14px] font-semibold text-ink">
+                    <h2 className="font-mono type-section text-ink">
                       {selectedEntry.target}
                     </h2>
                   </div>
 
-                  <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[12px] text-ink-muted tabular-nums">
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2 type-meta text-ink-muted tabular-nums">
                     <span>
                       {displayConnectionTitle(selectedEntry.server_name, selectedEntry.account_label)}
                     </span>
@@ -401,7 +438,7 @@ export function ActivityView() {
               {selectedEntry.error_message && (
                 <div
                   role="alert"
-                  className="flex items-start gap-2.5 rounded-[8px] border border-line bg-err-bg/65 px-4 py-3 text-[12.5px] text-err"
+                  className="flex items-start gap-2.5 rounded-[8px] border border-line bg-err-bg/65 px-4 py-3 type-meta text-err"
                 >
                   <AlertCircle size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
                   <div className="min-w-0 leading-relaxed">{selectedEntry.error_message}</div>
@@ -426,7 +463,7 @@ export function ActivityView() {
             </div>
           </div>
         ) : (
-          <div className="flex flex-1 items-center justify-center p-8 text-[13px] text-ink-muted">
+          <div className="flex flex-1 items-center justify-center p-8 type-label text-ink-muted">
             {activityEntries.length === 0
               ? 'No activity recorded yet.'
               : 'Select a call to inspect its request and response.'}

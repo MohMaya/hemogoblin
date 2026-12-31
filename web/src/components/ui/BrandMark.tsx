@@ -1,26 +1,100 @@
 import {
   Activity,
-  Bot,
-  Cloud,
-  Code2,
-  CreditCard,
-  Database,
-  FileCode2,
-  FileText,
+  Brain,
   FolderOpen,
-  GitBranch,
   Globe,
-  HardDrive,
-  Layers,
-  MessageSquare,
-  Search,
   Server,
-  ShieldAlert,
-  Sparkles,
   Terminal,
-  Wrench,
 } from 'lucide-react';
+import {
+  siAnthropic,
+  siAtlassian,
+  siBrave,
+  siClaude,
+  siClaudecode,
+  siCloudflare,
+  siCursor,
+  siDatadog,
+  siFigma,
+  siGithub,
+  siGitlab,
+  siGoogledrive,
+  siGooglegemini,
+  siJira,
+  siLinear,
+  siNotion,
+  siOpencode,
+  siPostgresql,
+  siSentry,
+  siSqlite,
+  siStripe,
+  siSupabase,
+  siUpstash,
+  siWindsurf,
+  siZedindustries,
+} from 'simple-icons';
 import type { ClientSlug } from '../../types/protocol';
+
+// Official 24x24 SVG paths sourced from simple-icons@11.15.0 for brands removed in v16.
+const OPENAI_PATH =
+  'M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z';
+
+const PLAYWRIGHT_PATH =
+  'M23.996 7.462c-.056.837-.257 2.135-.716 3.85-.995 3.715-4.27 10.874-10.42 9.227-6.15-1.65-5.407-9.487-4.412-13.201.46-1.716.934-2.94 1.305-3.694.42-.853.846-.289 1.815.523.684.573 2.41 1.791 5.011 2.488 2.601.697 4.706.506 5.583.352 1.245-.219 1.897-.494 1.834.455Zm-9.807 3.863s-.127-1.819-1.773-2.286c-1.644-.467-2.613 1.04-2.613 1.04Zm4.058 4.539-7.769-2.172s.446 2.306 3.338 3.153c2.862.836 4.43-.98 4.43-.981Zm2.701-2.51s-.13-1.818-1.773-2.286c-1.644-.469-2.612 1.038-2.612 1.038ZM8.57 18.23c-4.749 1.279-7.261-4.224-8.021-7.08C.197 9.831.044 8.832.003 8.188c-.047-.73.455-.52 1.415-.354.677.118 2.3.261 4.308-.28a11.28 11.28 0 0 0 2.41-.956c-.058.197-.114.4-.17.61-.433 1.618-.827 4.055-.632 6.426-1.976.732-2.267 2.423-2.267 2.423l2.524-.715c.227 1.002.6 1.987 1.15 2.838a5.914 5.914 0 0 1-.171.049Zm-4.188-6.298c1.265-.333 1.363-1.631 1.363-1.631l-3.374.888s.745 1.076 2.01.743Z';
+
+const VSCODE_PATH =
+  'M23.15 2.587L18.21.21a1.494 1.494 0 0 0-1.705.29l-9.46 8.63-4.12-3.128a.999.999 0 0 0-1.276.057L.327 7.261A1 1 0 0 0 .326 8.74L3.899 12 .326 15.26a1 1 0 0 0 .001 1.479L1.65 17.94a.999.999 0 0 0 1.276.057l4.12-3.128 9.46 8.63a1.492 1.492 0 0 0 1.704.29l4.942-2.377A1.5 1.5 0 0 0 24 20.06V3.939a1.5 1.5 0 0 0-.85-1.352zm-5.146 14.861L10.826 12l7.178-5.448v10.896z';
+
+function SimpleIconSvg(props: {
+  readonly path: string;
+  readonly size: number;
+  readonly color?: string;
+  readonly className?: string;
+}) {
+  return (
+    <svg
+      width={props.size}
+      height={props.size}
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      aria-hidden="true"
+      style={props.color ? { color: props.color } : undefined}
+      className={props.className ?? 'shrink-0 text-ink'}
+    >
+      <path d={props.path} />
+    </svg>
+  );
+}
+
+function SlackMark(props: { readonly size: number }) {
+  return (
+    <svg
+      width={props.size}
+      height={props.size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      <path
+        fill="#E01E5A"
+        d="M5.042 15.165a2.528 2.528 0 0 1-2.52 2.523A2.528 2.528 0 0 1 0 15.165a2.527 2.527 0 0 1 2.522-2.52h2.52v2.52zM6.313 15.165a2.527 2.527 0 0 1 2.521-2.52 2.527 2.527 0 0 1 2.521 2.52v6.313A2.528 2.528 0 0 1 8.834 24a2.528 2.528 0 0 1-2.521-2.522v-6.313z"
+      />
+      <path
+        fill="#36C5F0"
+        d="M8.834 5.042a2.528 2.528 0 0 1-2.521-2.52A2.528 2.528 0 0 1 8.834 0a2.528 2.528 0 0 1 2.521 2.522v2.52H8.834zM8.834 6.313a2.528 2.528 0 0 1 2.521 2.521 2.528 2.528 0 0 1-2.521 2.521H2.522A2.528 2.528 0 0 1 0 8.834a2.528 2.528 0 0 1 2.522-2.521h6.312z"
+      />
+      <path
+        fill="#2EB67D"
+        d="M18.956 8.834a2.528 2.528 0 0 1 2.522-2.521A2.528 2.528 0 0 1 24 8.834a2.528 2.528 0 0 1-2.522 2.521h-2.522V8.834zM17.688 8.834a2.528 2.528 0 0 1-2.523 2.521 2.527 2.527 0 0 1-2.52-2.521V2.522A2.527 2.527 0 0 1 15.165 0a2.528 2.528 0 0 1 2.523 2.522v6.312z"
+      />
+      <path
+        fill="#ECB22E"
+        d="M15.165 18.956a2.528 2.528 0 0 1 2.523 2.522A2.528 2.528 0 0 1 15.165 24a2.527 2.527 0 0 1-2.52-2.522v-2.522h2.52zM15.165 17.688a2.527 2.527 0 0 1-2.52-2.523 2.526 2.526 0 0 1 2.52-2.52h6.313A2.527 2.527 0 0 1 24 15.165a2.528 2.528 0 0 1-2.522 2.523h-6.313z"
+      />
+    </svg>
+  );
+}
 
 export function BrandMark(props: { readonly size?: number; readonly className?: string }) {
   const size = props.size ?? 20;
@@ -78,49 +152,63 @@ export function IntegrationIcon(props: {
   const s = props.slug.toLowerCase();
   const cls = 'shrink-0 text-ink-secondary';
 
-  if (s.includes('linear')) return <Layers size={size} className={cls} aria-hidden="true" />;
-  if (s.includes('github') || s.includes('gitlab')) return <GitBranch size={size} className={cls} aria-hidden="true" />;
-  if (s.includes('notion') || s.includes('context7') || s.includes('drive'))
-    return <FileText size={size} className={cls} aria-hidden="true" />;
-  if (s.includes('slack')) return <MessageSquare size={size} className={cls} aria-hidden="true" />;
-  if (s.includes('figma')) return <Sparkles size={size} className={cls} aria-hidden="true" />;
-  if (s.includes('sentry') || s.includes('datadog'))
-    return <ShieldAlert size={size} className={cls} aria-hidden="true" />;
-  if (s.includes('stripe')) return <CreditCard size={size} className={cls} aria-hidden="true" />;
-  if (s.includes('supabase') || s.includes('postgres') || s.includes('sqlite'))
-    return <Database size={size} className={cls} aria-hidden="true" />;
-  if (s.includes('cloudflare')) return <Cloud size={size} className={cls} aria-hidden="true" />;
-  if (s.includes('filesystem') || s === 'fs')
+  if (s.includes('linear')) return <SimpleIconSvg path={siLinear.path} size={size} color="#5E6AD2" />;
+  if (s.includes('github')) return <SimpleIconSvg path={siGithub.path} size={size} />;
+  if (s.includes('gitlab')) return <SimpleIconSvg path={siGitlab.path} size={size} color="#FC6D26" />;
+  if (s.includes('notion')) return <SimpleIconSvg path={siNotion.path} size={size} />;
+  if (s.includes('slack')) return <SlackMark size={size} />;
+  if (s.includes('figma')) return <SimpleIconSvg path={siFigma.path} size={size} color="#F24E1E" />;
+  if (s.includes('sentry')) return <SimpleIconSvg path={siSentry.path} size={size} color="#7553FF" />;
+  if (s.includes('stripe')) return <SimpleIconSvg path={siStripe.path} size={size} color="#635BFF" />;
+  if (s.includes('supabase')) return <SimpleIconSvg path={siSupabase.path} size={size} color="#24B47E" />;
+  if (s.includes('cloudflare')) return <SimpleIconSvg path={siCloudflare.path} size={size} color="#F38020" />;
+  if (s.includes('context7') || s.includes('upstash')) {
+    return <SimpleIconSvg path={siUpstash.path} size={size} color="#00B37E" />;
+  }
+  if (s.includes('postgres')) return <SimpleIconSvg path={siPostgresql.path} size={size} color="#3B82C4" />;
+  if (s.includes('sqlite')) return <SimpleIconSvg path={siSqlite.path} size={size} color="#0F80CC" />;
+  if (s.includes('playwright')) return <SimpleIconSvg path={PLAYWRIGHT_PATH} size={size} color="#2EAD33" />;
+  if (s.includes('brave')) return <SimpleIconSvg path={siBrave.path} size={size} color="#FB542B" />;
+  if (s.includes('jira')) return <SimpleIconSvg path={siJira.path} size={size} color="#2684FF" />;
+  if (s.includes('atlassian')) return <SimpleIconSvg path={siAtlassian.path} size={size} color="#2684FF" />;
+  if (s.includes('google-drive') || s.includes('gdrive') || s.includes('drive')) {
+    return <SimpleIconSvg path={siGoogledrive.path} size={size} color="#4285F4" />;
+  }
+  if (s.includes('datadog')) return <SimpleIconSvg path={siDatadog.path} size={size} color="#8E5CC4" />;
+  if (s.includes('claude')) return <SimpleIconSvg path={siClaude.path} size={size} color="#D97757" />;
+  if (s.includes('anthropic')) return <SimpleIconSvg path={siAnthropic.path} size={size} color="#D97757" />;
+  if (s.includes('gemini')) return <SimpleIconSvg path={siGooglegemini.path} size={size} color="#4285F4" />;
+  if (s.includes('filesystem') || s === 'fs') {
     return <FolderOpen size={size} className={cls} aria-hidden="true" />;
-  if (s.includes('playwright') || s.includes('fetch'))
-    return <Globe size={size} className={cls} aria-hidden="true" />;
-  if (s.includes('memory')) return <HardDrive size={size} className={cls} aria-hidden="true" />;
-  if (s.includes('brave') || s.includes('search'))
-    return <Search size={size} className={cls} aria-hidden="true" />;
-  if (s.includes('atlassian') || s.includes('jira'))
-    return <Activity size={size} className={cls} aria-hidden="true" />;
+  }
+  if (s.includes('memory')) return <Brain size={size} className={cls} aria-hidden="true" />;
+  if (s.includes('fetch')) return <Globe size={size} className={cls} aria-hidden="true" />;
+  if (s.includes('search')) return <Activity size={size} className={cls} aria-hidden="true" />;
   if (props.transportKind === 'stdio') return <Terminal size={size} className={cls} aria-hidden="true" />;
   if (props.transportKind === 'http') return <Globe size={size} className={cls} aria-hidden="true" />;
   return <Server size={size} className={cls} aria-hidden="true" />;
 }
 
 export function ClientIcon(props: { readonly slug: ClientSlug; readonly size?: number }) {
-  const size = props.size ?? 15;
-  const cls = 'shrink-0 text-ink-secondary';
+  const size = props.size ?? 16;
   switch (props.slug) {
-    case 'opencode':
-    case 'claude-code':
-    case 'codex':
-      return <Terminal size={size} className={cls} aria-hidden="true" />;
     case 'claude-desktop':
-      return <Bot size={size} className={cls} aria-hidden="true" />;
+      return <SimpleIconSvg path={siClaude.path} size={size} color="#D97757" />;
+    case 'claude-code':
+      return <SimpleIconSvg path={siClaudecode.path} size={size} color="#D97757" />;
     case 'cursor':
-    case 'windsurf':
-      return <Code2 size={size} className={cls} aria-hidden="true" />;
+      return <SimpleIconSvg path={siCursor.path} size={size} />;
+    case 'codex':
+      return <SimpleIconSvg path={OPENAI_PATH} size={size} />;
+    case 'opencode':
+      return <SimpleIconSvg path={siOpencode.path} size={size} />;
     case 'vscode':
+      return <SimpleIconSvg path={VSCODE_PATH} size={size} color="#1F9CF0" />;
+    case 'windsurf':
+      return <SimpleIconSvg path={siWindsurf.path} size={size} color="#09B6A2" />;
     case 'zed':
-      return <FileCode2 size={size} className={cls} aria-hidden="true" />;
+      return <SimpleIconSvg path={siZedindustries.path} size={size} color="#2B72FF" />;
     case 'antigravity':
-      return <Wrench size={size} className={cls} aria-hidden="true" />;
+      return <SimpleIconSvg path={siGooglegemini.path} size={size} color="#4285F4" />;
   }
 }
