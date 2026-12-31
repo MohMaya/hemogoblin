@@ -155,6 +155,8 @@ pub struct GatewayState {
     pub tool_hashes_path: Option<str> = .None
     pub tool_hashes_loaded: bool = false
     pub tool_hashes_dirty: bool = false
+    pub login_shell_path: Option<str> = .None
+    pub login_shell_path_resolved: bool = false
     pub connecting: bool = false
     pub listener_error: Option<str> = .None
     pub retrying_port: Option<u16> = .None
@@ -233,6 +235,7 @@ pub linear struct GatewayEngine {
     pub oauth_threads: std.sync.Shared<std.sync.Mutex<Vec<std.sys.Thread<()>>>>
     pub debug_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
     pub wake_hub: Option<std.sync.Shared<std.sync.Mutex<WakeHub>>> = .None
+    pub oauth_refresh_gate: Option<OAuthRefreshGate> = .None
 }
 
 /// Clones the `RouteTable` for lock-free reads and UI snapshots.
@@ -915,6 +918,7 @@ pub fn GatewayEngine.new(move config: GatewayConfig, config_path: Option<str>) -
         oauth_threads: std.sync.Shared.new_mutex(move othreads)
         debug_flag: .Some(std.sync.Shared.new_atomic(dbg_on))
         wake_hub: .Some(std.sync.Shared.new_mutex(move hub))
+        oauth_refresh_gate: .Some(OAuthRefreshGate.new())
     }
 }
 
@@ -928,6 +932,10 @@ pub fn GatewayEngine.share(eng: GatewayEngine) -> GatewayEngine {
         .Some(h) => .Some(h.share())
         .None => .None
     }
+    let gate_copy: Option<OAuthRefreshGate> = match eng.oauth_refresh_gate {
+        .Some(g) => .Some(g.share())
+        .None => .None
+    }
     GatewayEngine {
         state: eng.state.share()
         stdio_pool: eng.stdio_pool.share()
@@ -936,6 +944,29 @@ pub fn GatewayEngine.share(eng: GatewayEngine) -> GatewayEngine {
         oauth_threads: eng.oauth_threads.share()
         debug_flag: move dbg_copy
         wake_hub: move wake_copy
+        oauth_refresh_gate: move gate_copy
+    }
+}
+
+/// Resolves and caches the user's login-shell `PATH` once per engine so stdio spawns never fork `$SHELL -ilc` repeatedly.
+pub fn GatewayEngine.cached_login_shell_path(
+    eng: GatewayEngine,
+    timeout_ms: u32 = 1500u32,
+) -> Option<str> needs { DaemonIpcSys } {
+    let (already, existing) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        (st.login_shell_path_resolved, st.login_shell_path.clone())
+    }
+    if already {
+        return existing
+    }
+    let resolved = resolve_login_shell_path(timeout_ms)
+    let next: Option<str> = if resolved.trim().is_empty() { .None } else { .Some(resolved) }
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if !st.login_shell_path_resolved {
+            st.login_shell_path_resolved = true
+            st.login_shell_path = next.clone()
+        }
+        st.login_shell_path.clone()
     }
 }
 
@@ -958,7 +989,7 @@ pub fn GatewayEngine.should_stop(eng: GatewayEngine) -> bool {
 
 /// Releases one reference to `GatewayEngine` (shutting down stdio children only via `shutdown_all`).
 pub fn GatewayEngine.release(move eng: GatewayEngine) {
-    let GatewayEngine { state, stdio_pool, stop_flag, auth_gens, oauth_threads, debug_flag, wake_hub } = move eng
+    let GatewayEngine { state, stdio_pool, stop_flag, auth_gens, oauth_threads, debug_flag, wake_hub, oauth_refresh_gate } = move eng
     std.sync.Shared.release_mutex(move state)
     std.sync.Shared.release_mutex_with(move stdio_pool) { move pool =>
         Vec.drain_with(move pool) { move slot => shutdown_stdio_slot(move slot) }
@@ -973,6 +1004,9 @@ pub fn GatewayEngine.release(move eng: GatewayEngine) {
     }
     if move wake_hub is .Some(h) {
         std.sync.Shared.release_mutex_with(move h) { move wh => eng_release_wake_hub(move wh) }
+    }
+    if move oauth_refresh_gate is .Some(g) {
+        g.release()
     }
 }
 

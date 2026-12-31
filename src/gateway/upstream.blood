@@ -291,21 +291,56 @@ priv fn up_push_path_unique(mut dirs: Vec<str>, mut seen: Map<str, bool>, candid
     }
 }
 
+priv fn up_is_minimal_system_path(path: str) -> bool {
+    for seg in path.split(":") {
+        let s = seg.trim()
+        if s.is_empty() { continue }
+        if s != "/usr/bin"
+            && s != "/bin"
+            && s != "/usr/sbin"
+            && s != "/sbin"
+            && s != "/Library/Apple/usr/bin"
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn up_merge_colon_path(mut dirs: Vec<str>, mut seen: Map<str, bool>, raw_path: str) {
+    for seg in raw_path.split(":") {
+        let s = seg.trim()
+        if !s.is_empty() && !seen.contains(s) {
+            seen.insert(s.clone(), true)
+            dirs.push(s.clone())
+        }
+    }
+}
+
 /// Resolves child `PATH` without requiring an exact literal macOS Finder `PATH`.
-/// Preserves explicit per-server `env["PATH"]` verbatim; otherwise preserves user search order
-/// and appends standard Homebrew, local, and version-manager shim directories without duplicates.
-priv fn connector_path(env: Map<str, str>, parent: Map<str, str>) -> str {
+/// Preserves explicit per-server `env["PATH"]` verbatim; merges cached login-shell `PATH`
+/// (prioritizing it ahead of minimal Finder/launchd system PATHs so mise/nvm/fnm/volta/bun/uvx/homebrew
+/// win cleanly, while preserving rich terminal/venv PATHs first) plus standard shim fallbacks without duplicates.
+priv fn connector_path(
+    env: Map<str, str>,
+    parent: Map<str, str>,
+    login_shell_path: Option<str> = .None,
+) -> str {
     if env.get_view("PATH") is .Some(custom) {
         return expand_env_vars_with(custom, parent)
     }
     let inherited = parent.get("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin"
     let dirs: Vec<str> = []
     let seen: Map<str, bool> = Map.new()
-    for seg in inherited.split(":") {
-        let s = seg.trim()
-        if !s.is_empty() && !seen.contains(s) {
-            seen.insert(s.clone(), true)
-            dirs.push(s.clone())
+    if up_is_minimal_system_path(inherited) {
+        if login_shell_path is .Some(lpath) {
+            up_merge_colon_path(mut dirs, mut seen, lpath)
+        }
+        up_merge_colon_path(mut dirs, mut seen, inherited)
+    } else {
+        up_merge_colon_path(mut dirs, mut seen, inherited)
+        if login_shell_path is .Some(lpath) {
+            up_merge_colon_path(mut dirs, mut seen, lpath)
         }
     }
     let extras: Vec<str> = [
@@ -366,6 +401,29 @@ priv fn command_location(program: str, path: str, cwd: str) -> str needs { Proce
     }
 }
 
+/// Returns true when resolving the cached login-shell `PATH` is warranted:
+/// - Never when the server explicitly overrides `env["PATH"]`.
+/// - Always when `parent_env["PATH"]` is a minimal macOS Finder/launchd system PATH.
+/// - Also when `command` cannot be located in `parent_env["PATH"]` plus static shim fallbacks.
+pub fn should_probe_login_shell_path(
+    command: str,
+    cwd: Option<str>,
+    env: Map<str, str>,
+    parent_env: Map<str, str>,
+) -> bool needs { ProcessMetricsSys } {
+    if env.contains("PATH") {
+        return false
+    }
+    let inherited = parent_env.get("PATH") ?? ""
+    if up_is_minimal_system_path(inherited) {
+        return true
+    }
+    let fast_path = connector_path(env, parent_env, .None)
+    let expanded_cwd = expand_tilde_with(expand_env_vars_with(cwd ?? "", parent_env), parent_env)
+    let expanded_cmd = expand_tilde_with(expand_env_vars_with(command, parent_env), parent_env)
+    (try command_location(expanded_cmd, fast_path, expanded_cwd)).is_err()
+}
+
 /// Resolve the program before spawning, expanding `${VAR}` and `~/...`, and isolating
 /// child environment variables to the safe allowlist plus explicit per-server `env`.
 pub fn build_stdio_command_with_env(
@@ -374,8 +432,9 @@ pub fn build_stdio_command_with_env(
     cwd: Option<str>,
     env: Map<str, str>,
     parent_env: Map<str, str>,
+    login_shell_path: Option<str> = .None,
 ) -> std.sys.Command needs { ProcessMetricsSys } fails { UpstreamError } {
-    let path = connector_path(env, parent_env)
+    let path = connector_path(env, parent_env, login_shell_path)
     let expanded_cwd = expand_tilde_with(expand_env_vars_with(cwd ?? "", parent_env), parent_env)
     let expanded_cmd = expand_tilde_with(expand_env_vars_with(command, parent_env), parent_env)
     let location = command_location(expanded_cmd, path, expanded_cwd)?
@@ -859,11 +918,12 @@ priv fn open_stdio_upstream_with_mode(
     max_message_bytes: u64,
     parent_env: Map<str, str>,
     mode: mcp.client.ProtocolMode,
+    login_shell_path: Option<str> = .None,
 ) -> (mcp.process.Child, mcp.client.Client, UpstreamDiscovery)
     needs { std.sys.Process, std.sys.Clock, ProcessMetricsSys }
     fails { mcp.client.Error, UpstreamError }
 {
-    let cmd = build_stdio_command_with_env(command, args, cwd, env, parent_env)?
+    let cmd = build_stdio_command_with_env(command, args, cwd, env, parent_env, login_shell_path)?
     let client_cfg = mcp.client.Client.Config.new("hemogoblin", VERSION.clone())
     client_cfg.max_message_bytes = max_message_bytes
     client_cfg.mode = mode
@@ -891,17 +951,18 @@ pub fn open_stdio_upstream_with_env(
     call_timeout_ms: u64,
     max_message_bytes: u64,
     parent_env: Map<str, str>,
+    login_shell_path: Option<str> = .None,
 ) -> (mcp.process.Child, mcp.client.Client, UpstreamDiscovery)
     needs { std.sys.Process, std.sys.Clock, ProcessMetricsSys }
     fails { UpstreamError }
 {
     try {
-        open_stdio_upstream_with_mode(command, args, cwd, env, startup_timeout_ms, call_timeout_ms, max_message_bytes, parent_env, .Auto)?
+        open_stdio_upstream_with_mode(command, args, cwd, env, startup_timeout_ms, call_timeout_ms, max_message_bytes, parent_env, .Auto, login_shell_path)?
     } catch {
         mcp.client.Error { kind, message, .. } => {
             if kind is .VersionMismatch { .. } {
                 try {
-                    open_stdio_upstream_with_mode(command, args, cwd, env, startup_timeout_ms, call_timeout_ms, max_message_bytes, parent_env, .Legacy)?
+                    open_stdio_upstream_with_mode(command, args, cwd, env, startup_timeout_ms, call_timeout_ms, max_message_bytes, parent_env, .Legacy, login_shell_path)?
                 } catch {
                     mcp.client.Error { message: msg2, .. } => fail UpstreamError { message: "failed to connect stdio server '$command': $msg2" }
                     ue2 => fail ue2

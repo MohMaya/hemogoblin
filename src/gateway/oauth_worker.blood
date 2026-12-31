@@ -190,7 +190,7 @@ priv fn run_oauth_worker(
     parent_env: Map<str, str>,
     resolved_store: str,
     open_browser: bool,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     let srv_opt: Option<ServerConfig> = .None
     let www_opt: Option<str> = .None
     let prev_rec: Option<StoredOAuthRecord> = .None
@@ -331,7 +331,7 @@ pub fn GatewayEngine.start_oauth_login(
     eng: GatewayEngine,
     server_id: str,
     open_browser: bool = true,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     let my_gen: u64 = std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
         let next = (match gm.get_view(server_id) { .Some(v) => v + 1u64, .None => 1u64 })
         gm.insert(server_id.clone(), next)
@@ -353,12 +353,17 @@ pub fn GatewayEngine.start_oauth_login(
     }
     // Give the worker an isolated empty oauth_threads handle so joining cannot self-deadlock.
     let empty_othreads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let gate_copy: Option<OAuthRefreshGate> = match eng.oauth_refresh_gate {
+        .Some(g) => .Some(g.share())
+        .None => .None
+    }
     let w_eng = GatewayEngine {
         state: eng.state.share()
         stdio_pool: eng.stdio_pool.share()
         stop_flag: eng.stop_flag.share()
         auth_gens: eng.auth_gens.share()
         oauth_threads: std.sync.Shared.new_mutex(move empty_othreads)
+        oauth_refresh_gate: move gate_copy
     }
     let sid = server_id.clone()
     let env_snap = snapshot_env()

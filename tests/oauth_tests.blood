@@ -354,6 +354,7 @@ test "build_http_client_config_with_env supports Legacy protocol mode and HTTP c
         http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         ProcessMetricsSys,
+        DaemonIpcSys,
     } {
         let listener = http.listen_on(http.LOOPBACK, 0u16)?
         let port = std.sys.Net.local_port(listener) ?? 0u16

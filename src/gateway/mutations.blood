@@ -6,7 +6,7 @@ pub fn GatewayEngine.apply_config_with_env(
     eng: GatewayEngine,
     move new_cfg: GatewayConfig,
     parent_env: Map<str, str>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } fails { ConfigError } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
     eng.replace_config(move new_cfg, parent_env, false)?
 }
 
@@ -15,7 +15,7 @@ priv fn GatewayEngine.replace_config(
     move new_cfg: GatewayConfig,
     parent_env: Map<str, str>,
     persist: bool,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } fails { ConfigError } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
     validate_config(new_cfg)?
     let dbg_on = new_cfg.gateway.debug || eng.is_debug_enabled()
     let sp = DebugSpan.begin(dbg_on)
@@ -189,7 +189,7 @@ priv fn GatewayEngine.replace_config(
 pub fn GatewayEngine.apply_config(
     eng: GatewayEngine,
     move new_cfg: GatewayConfig,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } fails { ConfigError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
     eng.replace_config(move new_cfg, snapshot_env(), true)?
 }
 
@@ -199,7 +199,7 @@ pub fn GatewayEngine.reload_from_disk_with_env(
     eng: GatewayEngine,
     path: str,
     parent_env: Map<str, str>,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     let dbg_on = eng.is_debug_enabled()
     let sp = DebugSpan.begin(dbg_on)
     let loaded = try load_config(path)
@@ -237,7 +237,7 @@ pub fn GatewayEngine.reload_from_disk_with_env(
 pub fn GatewayEngine.reload_from_disk(
     eng: GatewayEngine,
     path: str,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     eng.reload_from_disk_with_env(path, snapshot_env())
 }
 
@@ -253,7 +253,7 @@ priv fn GatewayState.persisted_config(st: GatewayState, cfg: GatewayConfig) -> G
 }
 
 /// All desktop edits must reach disk before we publish them to the running gateway.
-priv fn GatewayState.save_candidate(st: GatewayState, cfg: GatewayConfig) needs { std.sys.Fs } fails { ConfigError } {
+priv fn GatewayState.save_candidate(st: GatewayState, cfg: GatewayConfig) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
     if st.config_path is .Some(path) {
         if st.last_reload_error.is_some() {
             fail ConfigError { message: "Fix the config file and reload before saving changes." }
@@ -266,11 +266,11 @@ priv fn GatewayState.save_candidate(st: GatewayState, cfg: GatewayConfig) needs 
                 fail ConfigError { message: "The config changed on disk. Reload it before saving." }
             }
         }
-        save_config(path, st.persisted_config(cfg))?
+        save_config_private_tracked(path, st.persisted_config(cfg))?
     }
 }
 
-priv fn GatewayState.commit_metadata(mut st: GatewayState, move cfg: GatewayConfig) needs { std.sys.Fs } fails { ConfigError } {
+priv fn GatewayState.commit_metadata(mut st: GatewayState, move cfg: GatewayConfig) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
     let built = build_route_table_with_state(cfg, st.inventories, st.approved_tool_hashes, st.tool_usage) ?? fail ConfigError { message: "Could not update the tool list." }
     st.save_candidate(cfg)?
     st.config = cfg
@@ -288,7 +288,7 @@ pub struct CommandRepair {
 pub fn GatewayEngine.repair_command(
     eng: GatewayEngine,
     repair: CommandRepair,
-) needs { std.sys.Fs, std.sys.Env, ProcessMetricsSys } fails { ConfigError } {
+) needs { std.sys.Fs, std.sys.Env, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
     let parent = snapshot_env()
     let .Stdio { args, cwd, env, .. } = repair.original else {
         fail ConfigError { message: "Select a local command first." }
@@ -297,7 +297,17 @@ pub fn GatewayEngine.repair_command(
     if command.is_empty() || command.contains("\n") || command.contains("\r") {
         fail ConfigError { message: "Enter one program name or path." }
     }
-    let _ = build_stdio_command_with_env(command, args.view_of(), cwd, env, parent) ?? fail ConfigError { message: COMMAND_UNAVAILABLE.clone() }
+    let (already_cached, cached_path) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        (st.login_shell_path_resolved, st.login_shell_path.clone())
+    }
+    let login_path: Option<str> = if already_cached {
+        cached_path
+    } else if should_probe_login_shell_path(command, cwd, env, parent) {
+        eng.cached_login_shell_path()
+    } else {
+        .None
+    }
+    let _ = build_stdio_command_with_env(command, args.view_of(), cwd, env, parent, login_path) ?? fail ConfigError { message: COMMAND_UNAVAILABLE.clone() }
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         let changed = "This server changed. Select it again to review the current command."
         if !st.desktop_worker || !(st.statuses.get_view(repair.id) is .Some(.Error { missing_command: true, .. })) {
@@ -325,7 +335,7 @@ pub fn GatewayEngine.set_server_enabled(
     eng: GatewayEngine,
     server_id: str,
     enabled: bool,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } fails { ConfigError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
     let scheduled = false
     let found = false
     std.sync.Shared.with_mutex(eng.state) { mut st =>
@@ -380,7 +390,7 @@ pub fn GatewayEngine.set_server_tools_bulk(
     eng: GatewayEngine,
     server_id: str,
     enabled: bool,
-) needs { std.sys.Fs } fails { ConfigError } {
+) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         let candidate = st.config.clone_val()
         let found = false
@@ -421,7 +431,7 @@ pub fn GatewayEngine.set_server_tools_bulk(
 pub fn GatewayEngine.set_tool_enabled(
     eng: GatewayEngine,
     change: ToolChange,
-) needs { std.sys.Fs } fails { ConfigError } {
+) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         let .Some(route) = st.routes.tools.get_view(change.public_name) else {
             fail ConfigError { message: "This tool is no longer available." }
@@ -461,7 +471,7 @@ pub fn GatewayEngine.set_tool_enabled(
 pub fn GatewayEngine.add_server(
     eng: GatewayEngine,
     move srv: ServerConfig,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } fails { ConfigError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
     let candidate = std.sync.Shared.with_mutex(eng.state) { mut st =>
         let c = st.config.clone_val()
         c.servers.push(move srv)
@@ -474,7 +484,7 @@ pub fn GatewayEngine.add_server(
 pub fn GatewayEngine.delete_server(
     eng: GatewayEngine,
     server_id: str,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } fails { ConfigError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
     let candidate = std.sync.Shared.with_mutex(eng.state) { mut st =>
         if st.desktop_worker && st.statuses.get_view(server_id) is .Some(.Starting) {
             fail ConfigError { message: "Wait for this server to finish connecting." }
@@ -570,7 +580,7 @@ pub fn GatewayEngine.add_server_account(
     account_label: str,
     custom_prefix: Option<str>,
     open_browser: bool = true,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } fails { ConfigError } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
     let new_id = std.sync.Shared.with_mutex(eng.state) { mut st =>
         let srv = st.config.new_account(base_server_id, account_label, custom_prefix)?
         let new_id = srv.id.clone()
@@ -596,7 +606,7 @@ pub fn GatewayEngine.update_settings(
     separator: str,
     hot_reload: bool,
     theme: ThemeMode,
-) needs { std.sys.Fs } fails { ConfigError } {
+) needs { std.sys.Fs, ProcessMetricsSys, DaemonIpcSys } fails { ConfigError } {
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         let candidate = st.config.clone_val()
         candidate.gateway.separator = separator.clone()

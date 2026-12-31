@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -239,6 +240,36 @@ done_reading:
     return len;
 }
 
+static pthread_mutex_t g_hemo_login_path_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool g_hemo_login_path_cached = false;
+static char g_hemo_login_path_buf[16384];
+static size_t g_hemo_login_path_len = 0;
+
+static size_t hemo_get_cached_login_shell_path(char *dst, size_t dst_cap, uint32_t timeout_ms) {
+    if (timeout_ms == 0 || dst_cap < 2) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_hemo_login_path_mu);
+    if (!g_hemo_login_path_cached) {
+        g_hemo_login_path_len = hemo_probe_login_shell_path(
+            g_hemo_login_path_buf,
+            sizeof(g_hemo_login_path_buf),
+            timeout_ms
+        );
+        g_hemo_login_path_cached = true;
+    }
+    size_t len = g_hemo_login_path_len;
+    if (len >= dst_cap) {
+        len = dst_cap - 1;
+    }
+    if (len > 0) {
+        memcpy(dst, g_hemo_login_path_buf, len);
+    }
+    dst[len] = '\0';
+    pthread_mutex_unlock(&g_hemo_login_path_mu);
+    return len;
+}
+
 // Resolves the user's login-shell PATH (with `timeout_ms` timeout; pass 0 to skip shell probe)
 // and merges standard macOS/Linux developer tool directories without duplicates.
 // Returns the number of bytes written to `out` (0 on invalid buffer).
@@ -250,10 +281,10 @@ uint64_t hemo_resolve_login_shell_path(uint8_t *out, uint64_t capacity, uint32_t
     size_t acc_len = 0;
     acc[0] = '\0';
 
-    // 1. Login-shell PATH (if requested via timeout_ms > 0).
+    // 1. Login-shell PATH (cached once per process when timeout_ms > 0).
     if (timeout_ms > 0) {
         char shell_path[16384];
-        size_t slen = hemo_probe_login_shell_path(shell_path, sizeof(shell_path), timeout_ms);
+        size_t slen = hemo_get_cached_login_shell_path(shell_path, sizeof(shell_path), timeout_ms);
         if (slen > 0) {
             hemo_path_merge_colon_list(acc, &acc_len, cap, shell_path, slen);
         }

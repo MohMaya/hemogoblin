@@ -26,7 +26,7 @@ priv fn pump_stdio_input(sink: std.sync.Sink<mcp.stdio.Input>, stop: std.sync.Sh
 }
 
 pub fn serve_watched_stdio(eng: GatewayEngine, path: str) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     let inbox = mcp.stdio.Inbox.new() catch {
         e => {
             std.sys.Stdio.eprintln("hemogoblin stdio: ${e.message}")
@@ -84,7 +84,7 @@ pub fn serve_watched_stdio(eng: GatewayEngine, path: str) -> u8
 pub fn serve_gateway_stdio(
     eng: GatewayEngine,
     move inbox: Option<mcp.stdio.Inbox> = .None,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, ProcessMetricsSys } {
     defer { if move inbox is .Some(queue) { queue.release() } }
     let init_res = std.sync.Shared.with_mutex(eng.state) { mut st =>
         let sess_cfg = mcp.Session.Config.new("hemogoblin", VERSION.clone())

@@ -1432,6 +1432,14 @@ pub fn OAuthRefreshGate.share(g: OAuthRefreshGate) -> OAuthRefreshGate {
     OAuthRefreshGate { in_flight: g.in_flight.share() }
 }
 
+pub fn OAuthRefreshGate.share_raw(g: OAuthRefreshGate) -> std.sync.Shared<std.sync.Mutex<Map<str, bool>>> {
+    g.in_flight.share()
+}
+
+pub fn OAuthRefreshGate.from_raw(move raw: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>) -> OAuthRefreshGate {
+    OAuthRefreshGate { in_flight: move raw }
+}
+
 pub fn OAuthRefreshGate.release(move g: OAuthRefreshGate) {
     let OAuthRefreshGate { in_flight } = move g
     std.sync.Shared.release_mutex(move in_flight)

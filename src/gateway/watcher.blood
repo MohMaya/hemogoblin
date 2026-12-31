@@ -112,8 +112,21 @@ pub fn GatewayConfig.needs_worker(cfg: GatewayConfig) -> bool {
     false
 }
 
+priv fn watch_is_tracked_self_write(eng: GatewayEngine, config_path: str) -> bool needs { std.sys.Fs, DaemonIpcSys } {
+    let has_err = std.sync.Shared.with_mutex(eng.state) { mut st => st.last_reload_error.is_some() }
+    if has_err { return false }
+    let bytes = match try std.sys.Fs.read(config_path) {
+        .Ok(b) => b
+        .Err(_) => return false
+    }
+    let norm = std.path.normalize(config_path)
+    let pb: [u8] = norm
+    let h = std.hash.fnv1a(bytes.view_of())
+    DaemonIpcSys.consume_self_write(pb, h, 5_000u64) == 1i32
+}
+
 priv fn GatewayEngine.drain_and_notify(eng: GatewayEngine, env: Map<str, str>, wake: Option<mcp.stdio.Waker>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     let pending = std.sync.Shared.with_mutex(eng.state) { mut st =>
         if !st.http_retries.is_empty() { st.queue_due_discovery(std.perf.now_ns()) }
         !st.pending_connections.is_empty()
@@ -130,7 +143,7 @@ pub fn watch_config_loop(
     config_path: str,
     parent_env: Map<str, str>,
     wake: Option<mcp.stdio.Waker>,
-) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     let dir = match try std.path.parent(config_path) {
         .Ok(d) if !d.is_empty() => d
         _ => "."
@@ -182,7 +195,7 @@ pub fn watch_config_loop(
                 classify_watch_batch(batch_paths.view_of(), config_path, initial_dbg_log)
             }
             if hit && (std.sync.Shared.with_mutex(eng.state) { mut st => st.config.gateway.hot_reload }) {
-                if is_noop_config_self_write(eng, config_path) {
+                if watch_is_tracked_self_write(eng, config_path) || is_noop_config_self_write(eng, config_path) {
                     if dbg_on {
                         eng.record_debug("watch", "watch.self_write_suppressed", config_path, "ok", sp.finish(), "unchanged")
                     }
@@ -209,7 +222,7 @@ pub fn run_watch_worker(
     config_path: str,
     parent_env: Map<str, str>,
     move wake: Option<mcp.stdio.Waker> = .None,
-) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } {
+) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     defer { if move wake is .Some(waker) { waker.release() } }
     provide {
         tls.awslc.Live,

@@ -17,9 +17,42 @@ pub enum GatewayStream {
 
 /// Optional security pre-check hook invoked before streaming/offloaded MCP requests.
 /// Returns `.Some(response)` to short-circuit and reject the request.
-@derive(Copy)
 pub struct StreamSecurityHook {
-    pub check: Option<fn(http.Request, str) -> Option<http.Response>> = .None
+    pub policy: Option<HttpSecurityPolicy> = .None
+}
+
+/// Constructs a `StreamSecurityHook` backed by `validate_http_security` for `policy`.
+pub fn StreamSecurityHook.for_policy(policy: HttpSecurityPolicy) -> StreamSecurityHook {
+    StreamSecurityHook {
+        policy: .Some(policy.clone())
+    }
+}
+
+/// Evaluates `hook` against an inbound `http.Request` via `validate_http_security`,
+/// returning `.Some(response)` if rejected.
+pub fn StreamSecurityHook.check_request(hook: StreamSecurityHook, req: http.Request) -> Option<http.Response> {
+    if hook.policy is .Some(pol) {
+        return validate_http_security(req, pol)
+    }
+    .None
+}
+
+priv fn strm_handle_http(
+    bridge: std.sync.Shared<std.sync.Mutex<HttpBridgeState>>,
+    req: http.Request,
+) -> Result<mcp.http.Outcome, Option<mcp.http.Error>> needs { std.sys.Clock, std.sys.Random } {
+    std.sync.Shared.with_mutex(bridge) { mut br =>
+        try {
+            let outcome = br.mcp_server.handle_http(req)?
+            if !outcome.closed_streams.is_empty() {
+                br.notify_streams = true
+            }
+            Result.Ok<mcp.http.Outcome, Option<mcp.http.Error>>(move outcome)
+        } catch {
+            mcp.http.Error { kind, message } => Result.Err<mcp.http.Outcome, Option<mcp.http.Error>>(Option.Some(mcp.http.Error { kind, message }))
+            std.os.Errno { .. } => Result.Err<mcp.http.Outcome, Option<mcp.http.Error>>(Option.None)
+        }
+    }
 }
 
 priv fn strm_accepts_sse(req: http.Request) -> bool {
@@ -302,7 +335,7 @@ priv fn strm_worker_loop(
     let DispatchWorkerBoot { eng: we, bridge: wbr, rx: wrx, waker: ww, in_flight: wif, cancels: wcs, progress_queues: wpqs } = move b
     provide {
         tls.awslc.Live,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        SafeHttpClientFetch,
     } {
         loop {
             let next_job = wrx.with { c => try c.recv() }
@@ -563,7 +596,7 @@ pub layer GatewayStreamsAsync(
     bridge: std.sync.Shared<std.sync.Mutex<HttpBridgeState>>,
     dispatch_tx: std.sync.Sink<DispatchJob>,
     cancels: std.sync.Shared<std.sync.Mutex<Vec<CancelEntry>>>,
-    security_check: Option<fn(http.Request, str) -> Option<http.Response>>,
+    security_check: StreamSecurityHook,
 ): http.StreamApp needs { http.App, std.sys.Net, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn check_head(req: http.Request) -> http.HeadVerdict { http.HeadVerdict.for_head(req.head) }
@@ -595,11 +628,9 @@ pub layer GatewayStreamsAsync(
             http.write_response(mut tx, move response, date, close, mode)
             return .Respond
         }
-        if security_check is .Some(guard_fn) {
-            if guard_fn(req, path_str) is .Some(rejected) {
-                http.write_response(mut tx, rejected.clone(), date, close, .Full)
-                return .Respond
-            }
+        if security_check.check_request(req) is .Some(rejected) {
+            http.write_response(mut tx, move rejected, date, close, .Full)
+            return .Respond
         }
 
         let dbg_copy: Option<std.sync.Shared<std.sync.Atomic<bool>>> = match eng_debug {
@@ -625,16 +656,21 @@ pub layer GatewayStreamsAsync(
         // GET /mcp SSE listen stream
         if req.route_id == 2u32 && req.method() is .Get {
             let _ = eng.sync_http_catalog(bridge, dbg_on)
-            let outcome_opt: Option<mcp.http.Outcome> = std.sync.Shared.with_mutex(bridge) { mut br =>
-                let outcome = br.mcp_server.handle_http(req) ?? return .None
-                if !outcome.closed_streams.is_empty() { br.notify_streams = true }
-                .Some(move outcome)
+            let outcome = match strm_handle_http(bridge, req) {
+                .Ok(o) => move o
+                .Err(.Some(mcp_err)) => {
+                    if dbg_on { eng.record_debug("http", "http.request", path_str, "error", req_sp.finish(), mcp_err.message) }
+                    eng.release()
+                    http.write_response(mut tx, map_mcp_http_error_response(mcp_err), date, close, .Full)
+                    return .Respond
+                }
+                .Err(.None) => {
+                    eng.release()
+                    http.write_response(mut tx, http.Response.status(500u16), date, close, .Full)
+                    return .Respond
+                }
             }
             eng.release()
-            let .Some(outcome) = move outcome_opt else {
-                http.write_response(mut tx, http.Response.status(500u16), date, close, .Full)
-                return .Respond
-            }
             if outcome.response.body is .Sse { stream_id, initial } {
                 let initial_copy = initial.clone()
                 std.sync.Shared.with_mutex(bridge) { mut br =>
@@ -652,18 +688,19 @@ pub layer GatewayStreamsAsync(
 
         // DELETE /mcp session teardown
         if req.route_id == 3u32 && req.method() is .Delete {
-            let outcome_opt: Option<mcp.http.Outcome> = std.sync.Shared.with_mutex(bridge) { mut br =>
-                let outcome = br.mcp_server.handle_http(req) ?? return .None
-                if !outcome.closed_streams.is_empty() { br.notify_streams = true }
-                .Some(move outcome)
-            }
-            match move outcome_opt {
-                .None => {
+            match strm_handle_http(bridge, req) {
+                .Err(.Some(mcp_err)) => {
+                    if dbg_on { eng.record_debug("http", "http.request", path_str, "error", req_sp.finish(), mcp_err.message) }
+                    eng.release()
+                    http.write_response(mut tx, map_mcp_http_error_response(mcp_err), date, close, .Full)
+                    return .Respond
+                }
+                .Err(.None) => {
                     eng.release()
                     http.write_response(mut tx, http.Response.status(500u16), date, close, .Full)
                     return .Respond
                 }
-                .Some(outcome) => {
+                .Ok(outcome) => {
                     if outcome.session_id is .Some(sid) {
                         eng.remove_client_session(sid)
                     }
@@ -691,17 +728,19 @@ pub layer GatewayStreamsAsync(
         let _ = eng.sync_http_catalog(bridge, dbg_on)
         let req_session_hdr = req.header("mcp-session-id")
         let accepts_sse = strm_accepts_sse(req)
-        let out_res = std.sync.Shared.with_mutex(bridge) { mut br =>
-            let r: Option<mcp.http.Outcome> = try br.mcp_server.handle_http(req)
-            if r is .Some(outcome) && !outcome.closed_streams.is_empty() {
-                br.notify_streams = true
+        let outcome = match strm_handle_http(bridge, req) {
+            .Ok(o) => move o
+            .Err(.Some(mcp_err)) => {
+                if dbg_on { eng.record_debug("http", "http.request", path_str, "error", req_sp.finish(), mcp_err.message) }
+                eng.release()
+                http.write_response(mut tx, map_mcp_http_error_response(mcp_err), date, close, .Full)
+                return .Respond
             }
-            r
-        }
-        let .Some(outcome) = move out_res else {
-            eng.release()
-            http.write_response(mut tx, http.Response.status(500u16), date, close, .Full)
-            return .Respond
+            .Err(.None) => {
+                eng.release()
+                http.write_response(mut tx, http.Response.status(500u16), date, close, .Full)
+                return .Respond
+            }
         }
 
         let mcp.http.Outcome { response, event, stream_id, session_id, .. } = move outcome
@@ -997,7 +1036,7 @@ pub fn serve_gateway_streams_async(
     opts: http.ServeOptions,
     workers: u64 = 8u64,
     max_queue: u64 = 64u64,
-    security_check: Option<fn(http.Request, str) -> Option<http.Response>> = .None,
+    security_check: StreamSecurityHook = StreamSecurityHook {},
 ) needs { http.App, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } fails { std.sys.IoError, http.RouteConflict } {
     std.sys.Net.set_nonblocking(listener, true)?
     let raw = listener.borrow().raw_fd()

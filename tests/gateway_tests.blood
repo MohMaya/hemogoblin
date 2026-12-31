@@ -40,7 +40,7 @@ priv fn make_test_inv(tool_names: [str], res_uri: str, prompt_name: str) -> Serv
 }
 
 test "gateway routes tools, resources, prompts, filters live, and records traffic" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
         let cfg = GatewayConfig {}
         cfg.servers.push(ServerConfig {
             id: "alpha"
@@ -102,7 +102,7 @@ test "gateway routes tools, resources, prompts, filters live, and records traffi
 }
 
 test "gateway reload_from_disk applies valid TOML and preserves last-good config on bad TOML" {
-    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-reload-")?
         defer { let _ = try tmp.close() }
         let cfg_path = tmp.join("hemogoblin.toml")?
@@ -134,7 +134,7 @@ test "gateway reload_from_disk applies valid TOML and preserves last-good config
 }
 
 test "gateway connects to a real upstream stdio MCP subprocess and routes tools/call" {
-    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-stdio-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("mock_mcp.py")?
@@ -247,7 +247,7 @@ for line in sys.stdin:
 }
 
 test "gateway connect_all connects multiple upstream stdio servers concurrently" {
-    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-par-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("mock_mcp.py")?
@@ -325,7 +325,7 @@ for line in sys.stdin:
 }
 
 test "Account save failure leaves the running gateway unchanged" {
-    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, ProcessMetricsSys, DaemonIpcSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-account-")?
         defer { let _ = try tmp.close() }
         let file = tmp.join("file")?
@@ -351,7 +351,7 @@ test "Account save failure leaves the running gateway unchanged" {
 }
 
 test "Desktop edits persist on first run and cannot replace a malformed file" {
-    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-first-")?
         defer { let _ = try tmp.close() }
         let path = tmp.join("settings/config.toml")?
@@ -380,7 +380,7 @@ test "Desktop edits persist on first run and cannot replace a malformed file" {
 }
 
 test "Launch overrides survive reloads without leaking into desktop saves" {
-    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-options-")?
         defer { let _ = try tmp.close() }
         let path = tmp.join("config.toml")?
@@ -395,6 +395,8 @@ test "Launch overrides survive reloads without leaking into desktop saves" {
             st.saved_settings = .Some(original)
         }
         eng.update_settings("__", true, .Light)?
+        let saved_st = std.sys.Fs.lstat(path)?
+        assert (saved_st.mode & 0o777u16) == 0o600u16
         let disk = load_config(path)?
         assert disk.gateway.theme == .Light
         assert disk.gateway.port == 7420u16 && !disk.gateway.debug && disk.gateway.debug_log.is_none()
@@ -411,7 +413,7 @@ test "Launch overrides survive reloads without leaking into desktop saves" {
 }
 
 test "A tool switch restores duplicate exclusions on just one account and survives restart" {
-    provide { std.sys.Host, std.sys.Threads.Live, ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, ProcessMetricsSys, DaemonIpcSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-tool-switch-")?
         defer { let _ = try tmp.close() }
         let path = tmp.join("accounts.toml")?
@@ -467,7 +469,7 @@ test "A tool switch restores duplicate exclusions on just one account and surviv
 }
 
 test "A conflicting edit rolls back the tool switch and leaves both accounts untouched" {
-    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-switch-conflict-")?
         defer { let _ = try tmp.close() }
         let path = tmp.join("config.toml")?
@@ -508,7 +510,7 @@ test "A conflicting edit rolls back the tool switch and leaves both accounts unt
 }
 
 test "Repair a missing command without losing the server or starting an unreviewed replacement" {
-    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-repair-")?
         defer { let _ = try tmp.close() }
         let path = tmp.join("accounts.toml")?
@@ -593,7 +595,7 @@ test "Discovery retry respects permission errors, rate limits and execution stat
 }
 
 test "set_server_enabled(false) immediately clears phantom tools and saved_tokens from RouteTable" {
-    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
         let cfg = GatewayConfig {}
         cfg.servers.push(ServerConfig {
             id: "alpha"
@@ -682,6 +684,35 @@ test "build_stdio_command_with_env isolates parent_env secrets, expands tilde, a
         assert saw_explicit
         assert saw_homebrew_path
         assert !leaked_secret
+
+        // Cached login-shell PATH merges ahead of minimal Finder PATH without requiring DaemonIpcSys in unit tests.
+        let login_cmd = build_stdio_command_with_env(
+            "~/bin/mytool",
+            [],
+            .Some("~/bin"),
+            srv_env,
+            parent,
+            .Some("$fake_home/.mise/shims:$fake_home/.nvm/versions/node/v22/bin:/opt/homebrew/bin"),
+        )?
+        let assert .Some(login_entries) = login_cmd.env
+        let merged_ok = false
+        for e in login_entries {
+            if e.starts_with("PATH=$fake_home/.mise/shims:$fake_home/.nvm/versions/node/v22/bin:/opt/homebrew/bin:") {
+                merged_ok = true
+            }
+        }
+        assert merged_ok
+
+        // Verify Finder minimal PATH triggers login-shell probe, explicit env["PATH"] skips it,
+        // and rich PATH skips probe when command is already executable.
+        assert should_probe_login_shell_path("python3", .None, Map.new(), parent)
+        let custom_env: Map<str, str> = Map.new()
+        custom_env.insert("PATH", fake_bin.clone())
+        assert !should_probe_login_shell_path("mytool", .None, custom_env, parent)
+        let rich_parent = clone_str_map(parent)
+        rich_parent.insert("PATH", "$fake_bin:/usr/bin:/bin")
+        assert !should_probe_login_shell_path("mytool", .None, Map.new(), rich_parent)
+        assert should_probe_login_shell_path("nonexistent-mise-bin-xyz", .None, Map.new(), rich_parent)
     }
 }
 

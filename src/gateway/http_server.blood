@@ -524,7 +524,7 @@ pub layer GatewayHttpApp(
     bridge: std.sync.Shared<std.sync.Mutex<HttpBridgeState>>,
     endpoint: str,
     security: HttpSecurityPolicy,
-): http.App needs { std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } {
+): http.App needs { std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client, ProcessMetricsSys } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 10u32)?
         b.add(.Get, "/api/status", 11u32)?
@@ -732,7 +732,7 @@ pub fn serve_gateway_http(
     desktop: bool = false,
     require_auth_override: bool = false,
     explicit_bearer_token: Option<str> = .None,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client, ProcessMetricsSys } fails { std.sys.IoError, http.RouteConflict, mcp.Error, mcp.http.Error } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } fails { std.sys.IoError, http.RouteConflict, mcp.Error, mcp.http.Error } {
     let (cfg, cfg_path, cat, rev) = std.sync.Shared.with_mutex(eng.state) { mut st =>
         let cat = take_catalog(mut st)?
         (st.config.clone_val(), st.config_path.clone(), move cat, st.catalog_revision)
@@ -775,6 +775,7 @@ pub fn serve_gateway_http(
 
     let security = validate_bind_security(cfg.gateway.host, actual_port, token_opt, require_auth)?
     let mcp_http_cfg = gateway_mcp_http_config(cfg, actual_port)
+    mcp_http_cfg.session.instructions = eng.aggregated_instructions()
     let mcp_srv = mcp.http.Server.new(move mcp_http_cfg, move cat)?
     let http_cfg = mcp_srv.http_config()
 
@@ -821,12 +822,11 @@ pub fn serve_gateway_http(
         drain_ms: 500u64
     }
     eng.refresh_rss()
+    let stream_sec = StreamSecurityHook.for_policy(security)
     provide {
         GatewayHttpApp(app_state, app_pool, app_stop, app_gens, app_oauth_threads, app_bridge, endpoint, security)
     } {
-        provide { GatewayStreams(app_state, app_bridge) } {
-            serve_gateway_streams(eng, bridge, listener, opts)?
-        }
+        serve_gateway_streams_async(eng, bridge, listener, opts, 8u64, 64u64, stream_sec)?
     }
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         st.listening = false
@@ -837,7 +837,7 @@ pub fn serve_gateway_http(
 /// Thread entry helper for the HTTP gateway server; provides stateful TLS and per-target SSRF-safe HTTP client layers inside the worker frame.
 pub fn run_http_worker(
     eng: GatewayEngine,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } {
     provide {
         tls.awslc.Live,
         SafeHttpClientFetch,

@@ -115,7 +115,7 @@ priv fn e2e_extract_header(raw_http: str, header_name_lower: str) -> Option<str>
     .None
 }
 
-priv fn e2e_dispatch_tool_in_thread(move e: GatewayEngine, tool_name: str, args_raw: str) -> str needs { std.sys.Clock } {
+priv fn e2e_dispatch_tool_in_thread(move e: GatewayEngine, tool_name: str, args_raw: str) -> str needs { std.sys.Fs, std.sys.Clock, ProcessMetricsSys } {
     provide { http.Client.Stub(http.ClientStubConfig {}) } {
         let r = e.dispatch_tool_call(.Http, tool_name, args_raw)
         let txt = if r.is_error() {
@@ -131,7 +131,7 @@ priv fn e2e_dispatch_tool_in_thread(move e: GatewayEngine, tool_name: str, args_
     }
 }
 
-priv fn e2e_connect_in_thread(move e: GatewayEngine, server_id: str, env_snap: Map<str, str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } {
+priv fn e2e_connect_in_thread(move e: GatewayEngine, server_id: str, env_snap: Map<str, str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     provide { http.Client.Stub(http.ClientStubConfig {}) } {
         e.connect_server_with_env(server_id, env_snap)
     }
@@ -144,6 +144,7 @@ priv fn e2e_run_async_http_worker(
     move fd: std.os.Fd,
     hcfg: http.Config,
     ep: str,
+    bound_port: u16,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } {
     defer {
         std.sys.Net.close_quiet(move fd)
@@ -173,14 +174,22 @@ priv fn e2e_run_async_http_worker(
         tick_ms: .Some(100u64)
         drain_ms: 200u64
     }
+    let e2e_sec = HttpSecurityPolicy {
+        bind_host: "127.0.0.1"
+        bound_port
+        loopback_only: true
+        require_auth: false
+        bearer_token: .None
+    }
+    let stream_sec = StreamSecurityHook.for_policy(e2e_sec)
     provide {
         tls.awslc.Live,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
         provide {
-            GatewayHttpApp(app_state, app_pool, app_stop, app_gens, app_oauth, app_bridge, ep)
+            GatewayHttpApp(app_state, app_pool, app_stop, app_gens, app_oauth, app_bridge, ep, e2e_sec)
         } {
-            let _: Option<()> = try serve_gateway_streams_async(e, br, fd, opts, 4u64, 32u64)
+            let _: Option<()> = try serve_gateway_streams_async(e, br, fd, opts, 4u64, 32u64, stream_sec)
         }
     }
 }
@@ -193,14 +202,20 @@ priv fn e2e_start_async_http_server(
         let cat = take_catalog(mut st)?
         (st.config.clone_val(), move cat, st.catalog_revision)
     }
-    let mcp_cfg = gateway_mcp_http_config(cfg)
-    mcp_cfg.session_ttl_ns = session_ttl_ns
-    mcp_cfg.session.instructions = eng.aggregated_instructions()
-    let mcp_srv = mcp.http.Server.new(move mcp_cfg, move cat)?
-    let http_cfg = mcp_srv.http_config()
-    let endpoint = cfg.gateway.endpoint.clone()
     let listener = http.listen_on(0x7F000001u32, 0u16)?
     let port = std.sys.Net.local_port(listener) ?? 0u16
+    let mcp_cfg = gateway_mcp_http_config(cfg, port)
+    mcp_cfg.session_ttl_ns = session_ttl_ns
+    mcp_cfg.session.instructions = eng.aggregated_instructions()
+    let mcp_srv = match try mcp.http.Server.new(move mcp_cfg, move cat) {
+        .Ok(srv) => move srv
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+    let http_cfg = mcp_srv.http_config()
+    let endpoint = cfg.gateway.endpoint.clone()
 
     let bridge = std.sync.Shared.new_mutex(HttpBridgeState {
         mcp_server: move mcp_srv
@@ -208,14 +223,14 @@ priv fn e2e_start_async_http_server(
         endpoint: endpoint.clone()
     })
     let e_worker = eng.share()
-    let spawned = std.sys.Thread.spawn((move e_worker, move bridge, move listener, http_cfg, endpoint)) { move args =>
-        let (e, br, fd, hcfg, ep) = move args
-        e2e_run_async_http_worker(move e, move br, move fd, hcfg, ep)
+    let spawned = std.sys.Thread.spawn((move e_worker, move bridge, move listener, http_cfg, endpoint, port)) { move args =>
+        let (e, br, fd, hcfg, ep, bp) = move args
+        e2e_run_async_http_worker(move e, move br, move fd, hcfg, ep, bp)
     }
     match move spawned {
         .Ok(thr) => (port, move thr)
         .Err(err) => {
-            let std.sys.Thread.SpawnError { arg: (e, br, fd, _, _), .. } = move err
+            let std.sys.Thread.SpawnError { arg: (e, br, fd, _, _, _), .. } = move err
             std.sys.Net.close_quiet(move fd)
             std.sync.Shared.release_mutex(move br)
             e.release()
@@ -225,7 +240,7 @@ priv fn e2e_start_async_http_server(
 }
 
 test "E2E HTTP Streamable MCP: initialize, ClientSession, async tools/call SSE, GET list_changed, DELETE, and POST-only eviction" {
-    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
         let cfg = GatewayConfig {}
         cfg.servers.push(ServerConfig {
             id: "alpha"
@@ -322,7 +337,7 @@ test "E2E HTTP Streamable MCP: initialize, ClientSession, async tools/call SSE, 
 }
 
 test "E2E non-blocking HTTP dispatch keeps /health responsive during slow upstream tool call" {
-    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-nonblock-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("slow_mcp.py")?
@@ -436,7 +451,7 @@ test "E2E downstream stdio gateway mode processes initialize, tools/list, and to
 }
 
 test "E2E concurrent stdio calls queue cleanly on StdioActorHandle without not-connected failures" {
-    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-conc-stdio-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("conc_mcp.py")?
@@ -539,6 +554,7 @@ test "E2E HTTP upstream: 401 OAuth refresh retry, 404 SessionExpired re-init, in
         http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         ProcessMetricsSys,
+        DaemonIpcSys,
     } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-http-up-")?
         defer { let _ = try tmp.close() }
@@ -772,7 +788,7 @@ srv.serve_forever()
 }
 
 test "E2E stale stdio connect guard never resurrects deleted server or leaks orphan slot" {
-    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-stale-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("slow_init.py")?
@@ -840,7 +856,7 @@ for line in sys.stdin:
 }
 
 test "E2E rug-pull schema drift detection, approve_tool_schema persistence, and capability-aware pagination" {
-    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-rugpull-")?
         defer { let _ = try tmp.close() }
         let cfg_path = tmp.join("hemogoblin.toml")?
@@ -963,7 +979,7 @@ for line in sys.stdin:
 }
 
 test "E2E idle and mid-call stdio SIGKILL recovery, restarts counter, crash-loop circuit breaker, and fast shutdown" {
-    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-crash-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("crashable_mcp.py")?
@@ -1087,7 +1103,7 @@ for line in sys.stdin:
 }
 
 test "E2E capability-aware discovery skips unsupported resources/prompts without stalling tools-only servers" {
-    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
         let tmp = std.r#test.TempDir.with_prefix("hemo-cap-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("tools_only.py")?
@@ -1132,7 +1148,7 @@ for line in sys.stdin:
 }
 
 test "E2E HTTP cold-start Discovery wait holds resources/templates/list until ready without double execution" {
-    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
         let cfg = GatewayConfig {}
         cfg.servers.push(ServerConfig {
             id: "alpha"

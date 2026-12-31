@@ -348,7 +348,7 @@ priv fn sec_raw_http_exchange(addr: std.sys.SocketAddr, raw_req: str) -> str nee
 priv fn sec_run_http_server_worker(
     eng: GatewayEngine,
     port_override: Option<u16>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } {
     provide {
         tls.awslc.Live,
         SafeHttpClientFetch,
@@ -415,6 +415,16 @@ test "Live HTTP gateway blocks DNS rebinding & CSRF on /api/*, enforces bearer a
         let auth_ctrl = if port > 0u16 && !tok.is_empty() {
             sec_raw_http_exchange(v4, "GET /api/control/status HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: Bearer $tok\r\nConnection: close\r\n\r\n")
         } else { "" }
+        let mcp_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"SecTest","version":"1"}}}"#
+        let bad_mcp_host = if port > 0u16 {
+            sec_raw_http_exchange(v4, "POST /mcp HTTP/1.1\r\nHost: rebind.evil.com\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${mcp_body.len()}\r\nConnection: close\r\n\r\n$mcp_body")
+        } else { "" }
+        let bad_mcp_sfs = if port > 0u16 {
+            sec_raw_http_exchange(v4, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${mcp_body.len()}\r\nConnection: close\r\n\r\n$mcp_body")
+        } else { "" }
+        let ok_mcp = if port > 0u16 {
+            sec_raw_http_exchange(v4, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${mcp_body.len()}\r\nConnection: close\r\n\r\n$mcp_body")
+        } else { "" }
 
         eng.request_stop()
         match move thr {
@@ -433,6 +443,9 @@ test "Live HTTP gateway blocks DNS rebinding & CSRF on /api/*, enforces bearer a
         assert bad_sfs.starts_with("HTTP/1.1 403")
         assert unauth_ctrl.starts_with("HTTP/1.1 401")
         assert auth_ctrl.starts_with("HTTP/1.1 200")
+        assert bad_mcp_host.starts_with("HTTP/1.1 403")
+        assert bad_mcp_sfs.starts_with("HTTP/1.1 403")
+        assert ok_mcp.starts_with("HTTP/1.1 200")
 
         // Verify IPv6 ::1 listener works cleanly too.
         let cfg6 = GatewayConfig.default()

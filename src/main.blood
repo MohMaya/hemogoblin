@@ -411,7 +411,7 @@ priv fn cli_serve_unix_mcp_session(
     active_stdio: std.sync.Shared<std.sync.Atomic<u64>>,
     daemon_cleaned_up: std.sync.Shared<std.sync.Atomic<bool>>,
     auto_daemon: bool,
-) needs { std.sys.Fs, std.sys.Clock, http.Client, DaemonIpcSys } {
+) needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys, DaemonIpcSys } {
     let _ = active_stdio.with { a => a.fetch_add(1u64, .AcqRel) }
     let init_res = std.sync.Shared.with_mutex(eng.state) { mut st =>
         let sess_cfg = mcp.Session.Config.new("hemogoblin", VERSION.clone())
@@ -575,7 +575,7 @@ priv fn cli_reload_oauth_with_env(
     eng: GatewayEngine,
     oauth_store_path: str,
     env_snap: Map<str, str>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     let records = load_oauth_store(oauth_store_path)
     let now_s = now_unix_secs()
     let http_ids: Vec<str> = std.sync.Shared.with_mutex(eng.state) { mut st =>
@@ -1169,7 +1169,7 @@ priv fn cmd_auth(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, s
     }
 }
 
-priv fn cmd_inspect(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Stdio, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+priv fn cmd_inspect(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Stdio, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     let cfg_path = parsed.config ?? resolve_default_config_path()
     let load_sp = DebugSpan.begin(parsed.debug || cli_env_truthy("HEMOGOBLIN_DEBUG"))
     let .Some(cfg) = load_or_default_config(cfg_path) else { return 1u8 }

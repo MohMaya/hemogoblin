@@ -93,27 +93,29 @@ priv fn attempt_http_connect(
 }
 
 priv fn refresh_oauth_token_scoped(
+    eng: GatewayEngine,
+    store_path: str,
+    server_id: str,
     rec: StoredOAuthRecord,
-) -> StoredOAuthRecord needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys } fails { OAuthError } {
-    if is_loopback_http_endpoint(rec.endpoint_url) {
-        provide {
-            tls.awslc.Live,
-            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-        } {
-            refresh_oauth_token(rec)?
-        }
+) -> StoredOAuthRecord needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } fails { OAuthError } {
+    let cfg = if is_loopback_http_endpoint(rec.endpoint_url) {
+        http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     } else {
         // Enforce HTTPS and block DNS-resolved private/loopback/link-local IPs at dial time.
-        provide {
-            tls.awslc.Live,
-            http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }),
-        } {
-            refresh_oauth_token(rec)?
+        http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
+    }
+    provide {
+        tls.awslc.Live,
+        http.ClientFetch(cfg),
+    } {
+        match eng.oauth_refresh_gate {
+            .Some(gate) => refresh_oauth_token_singleflight(gate, store_path, server_id, rec)?
+            .None => refresh_oauth_token_locked(store_path, server_id, rec)?
         }
     }
 }
 
-/// Deduplicated OAuth token refresh + atomic generation-checked persistence helper for connect flows.
+/// Deduplicated singleflight + cross-process locked OAuth token refresh helper for connect flows.
 priv fn conn_refresh_oauth_checked(
     eng: GatewayEngine,
     server_id: str,
@@ -124,7 +126,10 @@ priv fn conn_refresh_oauth_checked(
 ) -> Option<StoredOAuthRecord>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys }
 {
-    let .Ok(refreshed) = try refresh_oauth_token_scoped(rec) else { return .None }
+    if auth_gen_of(eng, server_id) != my_gen {
+        return .None
+    }
+    let .Ok(refreshed) = try refresh_oauth_token_scoped(eng, store_path, server_id, rec) else { return .None }
     let still_valid = std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
         let cur_gen = match gm.get_view(server_id) { .Some(v) => v, .None => 0u64 }
         if cur_gen != my_gen {
@@ -142,17 +147,6 @@ priv fn conn_refresh_oauth_checked(
     }
     if !still_valid {
         return .None
-    }
-    if !store_path.is_empty() {
-        if (try upsert_oauth_record(store_path, server_id, refreshed.clone_val())) is .Err(e) {
-            eng.record_debug("oauth", "oauth.persist", server_id, "error", DebugSample {}, e.message)
-        }
-        if auth_gen_of(eng, server_id) != my_gen {
-            if (try delete_oauth_record_if_token_matches(store_path, server_id, refreshed.access_token)) is .Err(e) {
-                eng.record_debug("oauth", "oauth.rollback", server_id, "error", DebugSample {}, e.message)
-            }
-            return .None
-        }
     }
     .Some(refreshed)
 }
@@ -201,7 +195,7 @@ pub fn GatewayEngine.connect_server_with_env(
     server_id: str,
     parent_env: Map<str, str>,
     explicit_start: bool = false,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     if eng.should_stop() {
         return
     }
@@ -307,9 +301,19 @@ pub fn GatewayEngine.connect_server_with_env(
     match srv.transport {
         .Stdio { command, args, cwd, env } => {
             let expected_transport = srv.transport.clone_val()
+            let (already_cached, cached_path) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+                (st.login_shell_path_resolved, st.login_shell_path.clone())
+            }
+            let login_path: Option<str> = if already_cached {
+                cached_path
+            } else if should_probe_login_shell_path(command, cwd, env, parent_env) {
+                eng.cached_login_shell_path()
+            } else {
+                .None
+            }
             let res: Result<Option<(u64, UpstreamDiscovery, LiveStdioSlot)>, UpstreamError> = try {
                 let (child, client, disc) = open_stdio_upstream_with_env(
-                    command, args.view_of(), cwd, env, startup_ms, call_ms, max_bytes, parent_env
+                    command, args.view_of(), cwd, env, startup_ms, call_ms, max_bytes, parent_env, login_path
                 )?
                 // Pre-check before spawning actor thread so deleted/disabled/replaced servers never resurrect.
                 let allocated_cid: Option<u64> = std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
@@ -629,7 +633,7 @@ pub fn GatewayEngine.connect_server_with_env(
 pub fn GatewayEngine.connect_server(
     eng: GatewayEngine,
     server_id: str,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     if !queue_connection(eng, server_id) {
         eng.connect_server_with_env(server_id, snapshot_env())
     }
@@ -638,14 +642,14 @@ pub fn GatewayEngine.connect_server(
 /// Connects all enabled servers in the gateway config (concurrently when more than one server is enabled).
 pub fn GatewayEngine.connect_all(
     eng: GatewayEngine,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     eng.connect_all_with_env(snapshot_env())
 }
 
 pub fn GatewayEngine.connect_all_with_env(
     eng: GatewayEngine,
     env_snap: Map<str, str>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     let ids: Vec<str> = []
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         for s in st.config.servers {
@@ -662,7 +666,7 @@ priv fn GatewayEngine.connect_batch(
     env_snap: Map<str, str>,
     ids: Vec<str>,
     explicit_start: bool,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     if eng.should_stop() {
         return
     }
@@ -672,6 +676,27 @@ priv fn GatewayEngine.connect_batch(
             eng.connect_server_with_env(id, env_snap, explicit_start)
         }
         return
+    }
+    // Warm cached login-shell PATH once before parallel stdio connects when needed (e.g. Finder launch).
+    let needs_login_probe = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if st.login_shell_path_resolved {
+            false
+        } else {
+            for s in st.config.servers {
+                if ids.contains(s.id) {
+                    if s.transport is .Stdio { command, cwd, env, .. } {
+                        if should_probe_login_shell_path(command, cwd, env, env_snap) {
+                            break true
+                        }
+                    }
+                }
+            } else {
+                false
+            }
+        }
+    }
+    if needs_login_probe {
+        let _ = eng.cached_login_shell_path()
     }
     let st_ref = eng.state.share()
     defer std.sync.Shared.release_mutex(move st_ref)
@@ -700,6 +725,14 @@ priv fn GatewayEngine.connect_batch(
         })
     }
     defer std.sync.Shared.release_mutex_with(move wake_ref) { move wh => eng_release_wake_hub(move wh) }
+    let gate_raw = match eng.oauth_refresh_gate {
+        .Some(g) => g.share_raw()
+        .None => {
+            let m: Map<str, bool> = Map.new()
+            std.sync.Shared.new_mutex(move m)
+        }
+    }
+    defer std.sync.Shared.release_mutex(move gate_raw)
     scope {
         let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         for i in 0..ids.len() {
@@ -712,6 +745,7 @@ priv fn GatewayEngine.connect_batch(
                     oauth_threads: othreads_ref.share()
                     debug_flag: .Some(dbg_ref.share())
                     wake_hub: .Some(wake_ref.share())
+                    oauth_refresh_gate: .Some(OAuthRefreshGate.from_raw(gate_raw.share()))
                 }
                 if !ce.should_stop() {
                     ce.connect_server_with_env(ids[i].clone(), env_snap.clone(), explicit_start)
@@ -728,7 +762,7 @@ priv fn GatewayEngine.connect_batch(
 pub fn GatewayEngine.drain_connections(
     eng: GatewayEngine,
     env: Map<str, str>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     let ids: Vec<str> = []
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         // A file reload can remove a server between enqueue and this batch.

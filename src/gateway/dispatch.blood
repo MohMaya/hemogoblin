@@ -107,18 +107,20 @@ priv fn disp_mark_needs_auth(
     }
 }
 
-/// Per-server singleflight OAuth refresh deduplicating concurrent 401/expiring calls.
-/// Respects strict `auth_gens -> state` lock order and queues atomic disk persistence.
+/// Per-server singleflight + cross-process locked OAuth refresh deduplicating concurrent 401/expiring calls.
+/// Respects strict `auth_gens -> state` lock order and serializes rotated tokens across threads and processes
+/// via `refresh_oauth_token_singleflight` (`OAuthRefreshGate` + `0600` `oauth-tokens.json.lock`).
 priv fn disp_singleflight_oauth_refresh(
     eng: GatewayEngine,
     server_id: str,
     failed_access_token: Option<str>,
-) -> Result<str, str> needs { std.sys.Clock, http.Client } {
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys } {
     let my_gen = auth_gen_of(eng, server_id)
     let start_ns = std.sys.Clock.now()
     let wait_budget_ns: u64 = 15_000_000_000u64
 
     let leader_rec: Option<StoredOAuthRecord> = .None
+    let leader_store_path = ""
     let leader_epoch: u64 = 0u64
 
     loop {
@@ -143,7 +145,7 @@ priv fn disp_singleflight_oauth_refresh(
                 action = 2i32
                 return
             }
-            if rec.refresh_token.is_none() {
+            if rec.refresh_token.is_none() && st.oauth_store_path.trim().is_empty() {
                 action = 3i32
                 fast_err = "Sign in again to reconnect (no refresh token available)"
                 return
@@ -152,6 +154,7 @@ priv fn disp_singleflight_oauth_refresh(
             leader_epoch = st.oauth_refresh_epoch
             st.oauth_refreshing.insert(server_id.clone(), leader_epoch)
             leader_rec = .Some(rec.clone_val())
+            leader_store_path = st.oauth_store_path.clone()
             action = 4i32
         }
         if action == 1i32 {
@@ -173,7 +176,10 @@ priv fn disp_singleflight_oauth_refresh(
     let .Some(rec) = leader_rec else {
         return .Err("Sign in required")
     }
-    let refresh_res = try refresh_oauth_token(rec.clone_val())
+    let refresh_res = match eng.oauth_refresh_gate {
+        .Some(gate) => try refresh_oauth_token_singleflight(gate, leader_store_path, server_id, rec.clone_val())
+        .None => try refresh_oauth_token_locked(leader_store_path, server_id, rec.clone_val())
+    }
     match move refresh_res {
         .Ok(refreshed) => {
             let new_tok = refreshed.access_token.clone()
@@ -185,7 +191,9 @@ priv fn disp_singleflight_oauth_refresh(
                         return .None
                     }
                     st.oauth_records.insert(server_id.clone(), refreshed.clone_val())
-                    st.pending_oauth_saves.push((server_id.clone(), refreshed.clone_val()))
+                    if leader_store_path.trim().is_empty() && !st.oauth_store_path.trim().is_empty() {
+                        st.pending_oauth_saves.push((server_id.clone(), refreshed.clone_val()))
+                    }
                     let acc: Option<str> = match st.auth.get_view(server_id) { .Some(a) => a.account_label.clone(), .None => .None }
                     st.auth.insert(server_id.clone(), ServerAuthInfo {
                         kind: .OAuth
@@ -223,7 +231,7 @@ priv fn disp_prepare_http_auth(
     server_id: str,
     connection: u64,
     mut hc: mcp.http.Client,
-) -> Result<Option<str>, UpstreamError> needs { std.sys.Clock, http.Client } {
+) -> Result<Option<str>, UpstreamError> needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys } {
     let rec_opt: Option<StoredOAuthRecord> = std.sync.Shared.with_mutex(eng.state) { mut st =>
         match st.oauth_records.get_view(server_id) {
             .Some(r) => .Some(r.clone_val())
@@ -642,7 +650,7 @@ pub fn GatewayEngine.dispatch_tool_call_checked(
     client_name: Option<str> = .None,
     move progress_tx: Option<std.sync.Sink<mcp.Progress>> = .None,
     move cancel_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
-) -> mcp.Tool.Result needs { std.sys.Clock, http.Client } fails { UpstreamError } {
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys } fails { UpstreamError } {
     defer {
         if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
         if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
@@ -881,7 +889,7 @@ pub fn GatewayEngine.dispatch_tool_call(
     public_name: str,
     arguments_raw: str,
     client_name: Option<str> = .None,
-) -> mcp.Tool.Result needs { std.sys.Clock, http.Client } {
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys } {
     match try eng.dispatch_tool_call_checked(transport, public_name, arguments_raw, client_name) {
         .Ok(res) => res
         .Err(ue) => {
@@ -899,7 +907,7 @@ pub fn GatewayEngine.invoke_tool_playground(
     eng: GatewayEngine,
     public_name: str,
     arguments_raw: str,
-) -> mcp.Tool.Result needs { std.sys.Clock, http.Client } {
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys } {
     eng.dispatch_tool_call(.Http, public_name, arguments_raw, .Some("playground"))
 }
 
@@ -911,7 +919,7 @@ pub fn GatewayEngine.dispatch_read_resource_ctrl(
     client_name: Option<str> = .None,
     move progress_tx: Option<std.sync.Sink<mcp.Progress>> = .None,
     move cancel_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
-) -> Vec<mcp.Resource.Contents> needs { std.sys.Clock, http.Client } fails { UpstreamError } {
+) -> Vec<mcp.Resource.Contents> needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys } fails { UpstreamError } {
     defer {
         if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
         if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
@@ -1071,7 +1079,7 @@ pub fn GatewayEngine.dispatch_read_resource(
     transport: ClientTransport,
     uri: str,
     client_name: Option<str> = .None,
-) -> Vec<mcp.Resource.Contents> needs { std.sys.Clock, http.Client } fails { UpstreamError } {
+) -> Vec<mcp.Resource.Contents> needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys } fails { UpstreamError } {
     eng.dispatch_read_resource_ctrl(transport, uri, client_name)?
 }
 
@@ -1084,7 +1092,7 @@ pub fn GatewayEngine.dispatch_get_prompt_ctrl(
     client_name: Option<str> = .None,
     move progress_tx: Option<std.sync.Sink<mcp.Progress>> = .None,
     move cancel_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
-) -> mcp.Prompt.Result needs { std.sys.Clock, http.Client } fails { UpstreamError } {
+) -> mcp.Prompt.Result needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys } fails { UpstreamError } {
     defer {
         if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
         if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
@@ -1255,6 +1263,6 @@ pub fn GatewayEngine.dispatch_get_prompt(
     public_name: str,
     arguments: [(str, str)],
     client_name: Option<str> = .None,
-) -> mcp.Prompt.Result needs { std.sys.Clock, http.Client } fails { UpstreamError } {
+) -> mcp.Prompt.Result needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys } fails { UpstreamError } {
     eng.dispatch_get_prompt_ctrl(transport, public_name, arguments, client_name)?
 }

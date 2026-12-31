@@ -4,7 +4,7 @@ namespace hemogoblin
 pub fn flush_ui_actions(
     mut s: UiState,
     eng: GatewayEngine,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     if !s.pending_actions.is_empty() {
         let dbg_on = s.snapshot.debug_enabled || eng.is_debug_enabled()
         let sp = DebugSpan.begin(dbg_on)
@@ -143,7 +143,7 @@ pub fn flush_ui_actions(
     }
 }
 
-priv fn start_desktop_servers(worker: GatewayEngine, env: Map<str, str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } {
+priv fn start_desktop_servers(worker: GatewayEngine, env: Map<str, str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     provide {
         std.tasks.PoolTasks,
         tls.awslc.Live,
@@ -229,7 +229,7 @@ priv fn GatewayEngine.menu_update(eng: GatewayEngine, prior_state: i32, prior_to
 pub fn run_desktop_ui(
     eng: GatewayEngine,
     config_path: Option<str>,
-) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         st.connecting = true
     }
