@@ -1,78 +1,84 @@
 # Contributing to Hemogoblin
 
-Thanks for your interest in contributing to Hemogoblin. Bug reports, docs improvements, importer additions, and focused PRs are all welcome.
+Thanks for contributing to Hemogoblin. Bug reports, docs improvements, connector fixes, and focused pull requests are all welcome.
+
+Before opening a PR, skim [`docs/standards.md`](docs/standards.md) for the exact backend, TypeScript, design-system, keyboard, and performance contracts enforced across the repository.
 
 ## Prerequisites
 
-- **macOS on Apple Silicon (Primary):** macOS 15+ (`arm64`), Xcode Command Line Tools 16.3+, and **[Blood `v0.0.28`](https://github.com/anomalyco/blood/releases/tag/v0.0.28)** installed in `~/.blood/bin` (`curl -fsSL https://blood-lang.org/install.sh | sh`).
-- **Linux `x86_64` (Secondary):** Blood `v0.0.28` + Clang **19+** (for example `clang-20` on Ubuntu 24.04; Blood's `pkg/ui/linux/shaders_wgsl.h` uses C23 `#embed`). Set `export BLOOD_CC=clang-20`. Headless builds and tests work without desktop dev headers; install Wayland/XCB, Vulkan (`wgpu`), HarfBuzz, and FreeType development headers to run the native GPU window.
+- **macOS on Apple Silicon (Primary):** macOS 15+ (`arm64`), Xcode Command Line Tools 16.3+, **[Blood `v0.0.28`](https://github.com/anomalyco/blood/releases/tag/v0.0.28)** in `~/.blood/bin`, and **[Bun](https://bun.sh/)** (for the `web/` React 19 UI bundle).
+- **Linux `x86_64` (Secondary):** Blood `v0.0.28`, **Clang 19+** (e.g. `clang-20` on Ubuntu 24.04; set `export BLOOD_CC=clang-20`), and Bun for the opt-in `--web` UI. No desktop or GPU development headers are required.
 
 ## Local Workflow
 
-Apple Silicon macOS (recommended):
+### macOS Apple Silicon (Primary)
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
 
-./scripts/build-macos.sh        # fetch, check, test, build arm64 release, package target/Hemogoblin.app
-# Or use Makefile shortcuts:
-make check
-make lint
-make test
-make dev                        # fast dev build (target/hemogoblin-dev)
-make debug                      # run UI + gateway with --debug and target/debug-trace.jsonl
-make debug-profile              # inspect GET /api/debug/profile
-make bench                      # run Blood hot-path microbenchmarks
-make profile                    # run Blood allocation/line profiler on --help
+# Frontend typecheck, design-system lint (20 tests), unit tests (71 tests), and build
+cd web && bun install --frozen-lockfile && bun run lint && bun test && bun run build && cd ..
+
+# Blood check, test (146 tests), arm64 release build, and packaged target/Hemogoblin.app
+./scripts/build-macos.sh
 ```
 
-Linux `x86_64`:
+Useful `Makefile` shortcuts:
+
+```bash
+make check          # blood check
+make lint           # blood lint
+make test           # blood test --show-output
+make web-lint       # web typecheck + design-system lint gate
+make web-test       # web unit & contrast tests
+make web-build      # build web/dist/
+make dev            # fast dev binary (target/hemogoblin-dev)
+make app            # release binary + target/Hemogoblin.app
+make debug          # launch UI + gateway with --debug + target/debug-trace.jsonl
+make debug-profile  # pretty-print GET /api/debug/profile
+make bench          # run all 7 Blood hot-path benchmarks (-O3)
+make profile        # run Blood allocation/line profiler on --help
+make smoke          # run smoke.py, smoke_oauth.py, and smoke_reconnect.py
+make dmg            # build and verify target/local/Hemogoblin.dmg
+```
+
+### Linux `x86_64` (Secondary)
 
 ```bash
 export BLOOD_CC=clang-20
+cd web && bun install --frozen-lockfile && bun run lint && bun test && bun run build && cd ..
 blood pkg fetch && blood check && blood test --show-output && blood build --release -o target/hemogoblin
 ```
 
-Quick smoke checks against the built binary:
+## Architecture Overview
+
+See [`docs/architecture.md`](docs/architecture.md) for the full diagram and module map:
+
+| Directory | Responsibility |
+| --- | --- |
+| `src/main.blood` | CLI entrypoint (`ui`, `serve`, `stdio`, `status`, `doctor`, `logs`, `restart`, `clients`, `import`, `auth`, `inspect`, `init`, `install-cli`) |
+| `src/config/` | `config.blood`, `importer.blood`, `client_sync.blood` (9-client discovery & comment-preserving sync) |
+| `src/gateway/` | Modular MCP gateway engine (`engine`, `dispatch`, `router`, `profiles`, `catalog`, `control_api`, `http_server`, `streams`, `stdio_server`, `upstream`, `connect`, `mutations`, `oauth`, `oauth_worker`, `telemetry`, `debug`, `watcher`) |
+| `native/` | Native macOS `WKWebView`/`NSPopover`/AppKit/Keychain shell (`*.m`) + cross-platform C23 helpers (`daemon_ipc.c`, `executable.c`, `private_file.c`) |
+| `web/` | Strict TypeScript / React 19 / Vite 8 / Tailwind CSS v4 frontend + 15 Bun test files |
+| `tests/` | 146 Blood unit, security, integration, and E2E tests + 7 hot-path benchmarks (`bench_hotpaths.blood`) |
+| `scripts/` | `build-macos.sh`, `sign-and-notarize.sh`, `archive-macos.py`, and Python smoke suites |
+| `docs/` | `architecture.md`, `standards.md`, `performance.md`, `cli-and-config.md`, and real Retina screenshots under `docs/assets/` |
+
+## Signing & Distribution
+
+Public macOS releases require a Developer ID Application identity and an `xcrun notarytool` keychain profile:
 
 ```bash
-./target/hemogoblin --version
-./target/hemogoblin --help
-./target/hemogoblin init --out /tmp/hemo.toml --overwrite
-./target/hemogoblin inspect --config /tmp/hemo.toml
+export DEVELOPER_ID_APPLICATION="Developer ID Application: Your Org (TEAMID)"
+export NOTARY_KEYCHAIN_PROFILE="hemogoblin-notary"
+./scripts/sign-and-notarize.sh
 ```
 
-## Architecture
+## Pull Request Checklist
 
-Hemogoblin separates source modules, tests, examples, and documentation cleanly:
-
-| Path | Responsibility |
-| --- | --- |
-| `src/main.blood` | CLI entrypoint (`ui`, `serve`, `stdio`, `import`, `inspect`, `init`) |
-| `src/config/config.blood` | TOML/JSON parsing, atomic persistence, validation, diffing, `${VAR}` expansion |
-| `src/config/importer.blood` | JSONC comment/comma stripping + OpenCode (`opencode.jsonc`/`opencode.json`), Claude Desktop, Cursor, VS Code, and Antigravity config parsers & discovery |
-| `src/gateway/router.blood` | Glob filtering, namespacing, collision disambiguation, token estimation, `mcp.Catalog` compilation |
-| `src/gateway/telemetry.blood` | Bounded redacted traffic ring, `p50`/`p95` latency percentiles, Darwin `proc_pid_rusage` / Linux `/proc` RSS reader |
-| `src/gateway/debug.blood` | Opt-in `DebugSpan` timing/alloc/copy instrumentation, redacted NDJSON trace ring, op profiler, `/api/debug/*` JSON builders |
-| `src/gateway/upstream.blood` | Pooled `stdio` subprocess actor threads + HTTP client configuration and discovery |
-| `src/gateway/gateway.blood` | `GatewayEngine`, Streamable HTTP server (`/mcp`, `/health`, `/api/status`, `/api/debug/*`), `stdio` runner, `pkg/watch` hot reload |
-| `src/ui/` | Native `anomalyco/hex`-inspired desktop UI (`pkg/ui`: `theme`, `state`, `sidebar`, `panes`, `inspector`, `modals`, `app`) |
-| `scripts/build-macos.sh` | Primary Apple Silicon build, test, `target/Hemogoblin.app` bundler & ad-hoc signer |
-| `tests/*_tests.blood` | Unit, debug, integration (including live Python `stdio` MCP subprocess), and headless `ui.FakeShell` tests |
-| `tests/bench_hotpaths.blood` | Blood `blood bench` hot-path microbenchmarks (`glob_match`, `redact_preview`, `route_table_build`, `strip_jsonc`, `ui_draw_overview`) |
-| `examples/` | Sample configuration (`hemogoblin.example.toml`) |
-
-## Engineering Conventions
-
-- **No unaudited TLS/crypto:** keep `crypto.awslc` and `tls.awslc` (AWS-LC) as the sole crypto/TLS providers.
-- **Keep `stdio` stdout clean:** when running `hemogoblin stdio`, logs and diagnostics must go exclusively to `stderr` so JSON-RPC framing on `stdout` is never corrupted.
-- **Verify signatures against Blood directly:** use `blood map --sig <pkg>` and `blood show --docs <sym>` rather than guessing APIs across Blood releases.
-- **Redact secrets everywhere:** never log or expose raw bearer tokens or secret headers in the traffic inspector, UI previews, or tests.
-- **Keep changes tested:** add focused unit tests in the matching `tests/*_tests.blood` file and ensure `blood check` and `blood test --show-output` pass.
-- **No build artifacts or secrets:** never commit `target/`, `.blood/`, `hemogoblin.toml`, or temporary scratch files.
-
-## Pull Requests
-
-1. Keep PRs focused on a single bug fix, feature, or documentation improvement.
-2. Describe the motivation, behavioral change, and exact verification commands run.
-3. For UI changes, verify both Dark and Light themes in `tests/ui_tests.blood` (and describe desktop rendering verification if tested on a Wayland/X11/macOS display).
+1. Work on a feature branch (`sc/<description>`) focused on one clear change.
+2. Verify all relevant checks pass (`blood check && blood test`, plus `cd web && bun run lint && bun test && bun run build` when touching `web/`).
+3. Include before/after evidence (command output, benchmark numbers, or real screenshots) in the PR body.
+4. Keep `web/src/` strictly zero `any` and zero `as ` casts, and keep `hemogoblin stdio` `stdout` pure JSON-RPC.
+5. Never commit `target/`, `.blood/`, `web/dist/`, `hemogoblin.toml`, `oauth-tokens.json`, `docs/work/`, or secrets.
