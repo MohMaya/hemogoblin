@@ -442,7 +442,7 @@ export function ToolsView() {
               <div className="text-[11px] text-ink-muted tabular-nums leading-tight">
                 {isDynamic
                   ? `~${dynamicMetaTokens} tok (saving ${formatTokens(Math.max(0, totalActiveTokens - dynamicMetaTokens))})`
-                  : `search_tools + call_tool (~${dynamicMetaTokens} tok)`}
+                  : `hemo_search_tools + hemo_call_tool (~${dynamicMetaTokens} tok)`}
               </div>
             </div>
             <ToggleSwitch
@@ -481,7 +481,7 @@ export function ToolsView() {
               {capStatus.severity !== 'healthy' && (
                 <AlertTriangle size={12} aria-hidden="true" />
               )}
-              <span>{capStatus.message}</span>
+              <span>{capStatus.message.replace(/\.$/, '')}</span>
             </span>
           </div>
 

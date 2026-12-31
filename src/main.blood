@@ -617,6 +617,8 @@ priv fn cli_handle_ipc_connection(
     active_stdio: std.sync.Shared<std.sync.Atomic<u64>>,
     daemon_cleaned_up: std.sync.Shared<std.sync.Atomic<bool>>,
     auto_daemon: bool,
+    native_ui: bool,
+    web_token: Option<str>,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
     let raw = std.buf.filled<u8>(16384u64, 0u8)
     let buf = std.buf.slice_u8_mut(mut raw, 0u64, 16384u64)
@@ -674,17 +676,44 @@ priv fn cli_handle_ipc_connection(
             DaemonIpcSys.close_fd(client_fd)
         }
         "focus_window" => {
-            eng.record_debug("ipc", "ipc.focus_window", "ui", "ok", DebugSample {}, "focus requested")
-            if std.os.target() is .MacOs {
-                let _ = WebViewSys.open()
+            if native_ui && (std.os.target() is .MacOs) {
+                if eng.should_stop() || WebViewSys.quit_requested() != 0i32 {
+                    let _ = cli_write_line(client_fd, "{\"ok\":false,\"error\":\"shutting_down\"}")
+                } else {
+                    eng.record_debug("ipc", "ipc.focus_window", "ui", "ok", DebugSample {}, "focus requested")
+                    let _ = WebViewSys.open()
+                    let _ = cli_write_line(client_fd, "{\"ok\":true}")
+                }
+            } else {
+                eng.record_debug("ipc", "ipc.focus_window", "ui", "ok", DebugSample {}, "headless daemon running")
+                let resp = std.bytes.Bytes.new()
+                resp.push_str("{\"ok\":false,\"error\":\"headless_daemon_running\"")
+                if web_token is .Some(tok) && !tok.is_empty() {
+                    let (listening, host, port) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+                        (
+                            st.listening,
+                            gateway_client_host(st.config.gateway.host),
+                            if st.bound_port > 0u16 { st.bound_port } else { st.config.gateway.port },
+                        )
+                    }
+                    if listening && port > 0u16 {
+                        resp.push_str(",\"web_url\":")
+                        std.json.push_str(mut resp, "http://$host:$port/?token=$tok")
+                    }
+                }
+                resp.push_byte('}')
+                let _ = cli_write_line(client_fd, resp.to_str() ?? "{\"ok\":false,\"error\":\"headless_daemon_running\"}")
             }
-            let _ = cli_write_line(client_fd, "{\"ok\":true}")
             DaemonIpcSys.close_fd(client_fd)
         }
         "shutdown" => {
             let _ = cli_write_line(client_fd, "{\"ok\":true}")
             DaemonIpcSys.close_fd(client_fd)
             eng.request_stop()
+            eng.notify_change()
+            if native_ui && (std.os.target() is .MacOs) {
+                WebViewSys.stop()
+            }
         }
         "mcp_stdio" => {
             let req_cfg: Option<str> = match root.get("config_path") {
@@ -738,12 +767,14 @@ priv fn cli_handle_ipc_connection_worker(
     active_stdio: std.sync.Shared<std.sync.Atomic<u64>>,
     daemon_cleaned_up: std.sync.Shared<std.sync.Atomic<bool>>,
     auto_daemon: bool,
+    native_ui: bool,
+    web_token: Option<str>,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
     provide {
         tls.awslc.Live,
         SafeHttpClientFetch,
     } {
-        cli_handle_ipc_connection(eng, client_fd, cfg_path, sock_path, oauth_store_path, env_snap, active_stdio, daemon_cleaned_up, auto_daemon)
+        cli_handle_ipc_connection(eng, client_fd, cfg_path, sock_path, oauth_store_path, env_snap, active_stdio, daemon_cleaned_up, auto_daemon, native_ui, web_token)
     }
 }
 
@@ -758,11 +789,17 @@ priv fn cli_run_daemon_ipc_server(
     active_stdio: std.sync.Shared<std.sync.Atomic<u64>>,
     daemon_cleaned_up: std.sync.Shared<std.sync.Atomic<bool>>,
     auto_daemon: bool,
+    native_ui: bool,
+    web_token: Option<str>,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
     let client_threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     while !eng.should_stop() {
         if DaemonIpcSys.stop_signal_received() != 0i32 {
             eng.request_stop()
+            eng.notify_change()
+            if native_ui && (std.os.target() is .MacOs) {
+                WebViewSys.stop()
+            }
             break
         }
         let cfd = DaemonIpcSys.accept_unix(listen_fd, 100i32)
@@ -797,9 +834,9 @@ priv fn cli_run_daemon_ipc_server(
         let c_eng = eng.share()
         let c_active = active_stdio.share()
         let c_cleaned = daemon_cleaned_up.share()
-        let spawned = std.sys.Thread.spawn((move c_eng, cfd, cfg_path.clone(), sock_path.clone(), oauth_store_path.clone(), clone_str_map(env_snap), move c_active, move c_cleaned, auto_daemon)) { move tup =>
-            let (e, fd, cp, sp, osp, env_m, act, cln, auto_d) = move tup
-            cli_handle_ipc_connection_worker(e, fd, cp, sp, osp, env_m, act, cln, auto_d)
+        let spawned = std.sys.Thread.spawn((move c_eng, cfd, cfg_path.clone(), sock_path.clone(), oauth_store_path.clone(), clone_str_map(env_snap), move c_active, move c_cleaned, auto_daemon, native_ui, web_token.clone())) { move tup =>
+            let (e, fd, cp, sp, osp, env_m, act, cln, auto_d, nat_ui, w_tok) = move tup
+            cli_handle_ipc_connection_worker(e, fd, cp, sp, osp, env_m, act, cln, auto_d, nat_ui, w_tok)
             e.release()
             std.sync.Shared.release_atomic(move act)
             std.sync.Shared.release_atomic(move cln)
@@ -807,7 +844,7 @@ priv fn cli_run_daemon_ipc_server(
         match move spawned {
             .Ok(t) => client_threads.push_linear(move t)
             .Err(err) => {
-                let std.sys.Thread.SpawnError { arg: (e, fd, _, _, _, _, act, cln, _), .. } = move err
+                let std.sys.Thread.SpawnError { arg: (e, fd, _, _, _, _, act, cln, _, _, _), .. } = move err
                 DaemonIpcSys.close_fd(fd)
                 e.release()
                 std.sync.Shared.release_atomic(move act)
@@ -1977,13 +2014,14 @@ priv fn cmd_serve(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
 
     let oauth_store = default_oauth_store_path()
     let ipc_env = snapshot_env()
+    let serve_web_tok: Option<str> = if parsed.web { .Some(generate_ephemeral_control_token()) } else { .None }
     let ipc_thread: Option<std.sys.Thread<()>> = if ipc_listen_fd >= 0i32 {
         let ie = eng.share()
         let ia = active_stdio.share()
         let ic = daemon_cleaned_up.share()
-        let t = std.sys.Thread.spawn((move ie, ipc_listen_fd, cfg_path.clone(), sock_path.clone(), oauth_store, ipc_env, move ia, move ic, parsed.auto_daemon)) { move tup =>
-            let (e, lfd, cp, sp, osp, env_m, act, cln, auto_d) = move tup
-            cli_run_daemon_ipc_server(e, lfd, cp, sp, osp, env_m, act, cln, auto_d)
+        let t = std.sys.Thread.spawn((move ie, ipc_listen_fd, cfg_path.clone(), sock_path.clone(), oauth_store, ipc_env, move ia, move ic, parsed.auto_daemon, serve_web_tok.clone())) { move tup =>
+            let (e, lfd, cp, sp, osp, env_m, act, cln, auto_d, w_tok) = move tup
+            cli_run_daemon_ipc_server(e, lfd, cp, sp, osp, env_m, act, cln, auto_d, false, w_tok)
             e.release()
             std.sync.Shared.release_atomic(move act)
             std.sync.Shared.release_atomic(move cln)
@@ -1991,7 +2029,7 @@ priv fn cmd_serve(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
         match move t {
             .Ok(thr) => .Some(move thr)
             .Err(err) => {
-                let std.sys.Thread.SpawnError { arg: (e, lfd, _, _, _, _, act, cln, _), .. } = move err
+                let std.sys.Thread.SpawnError { arg: (e, lfd, _, _, _, _, act, cln, _, _), .. } = move err
                 DaemonIpcSys.close_fd(lfd)
                 e.release()
                 std.sync.Shared.release_atomic(move act)
@@ -2045,12 +2083,13 @@ priv fn cmd_serve(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
     std.sys.Stdio.eprintln("hemogoblin v$VERSION starting on $ep_url (RSS: ${format_rss_kb(read_process_rss_kb(.None))})")
     let rc: u8 = try {
         if parsed.web {
-            let web_tok = generate_ephemeral_control_token()
-            let web_rt = ControlRuntime.from_env(cli_self_executable(), false)
+            let web_tok = serve_web_tok ?? generate_ephemeral_control_token()
+            let self_exe = cli_self_executable()
+            let web_rt = ControlRuntime.from_env(self_exe, false)
             let web_cfg = WebControlConfig {
                 enabled: true
                 token: web_tok
-                dist_dir: "web/dist"
+                dist_dir: resolve_web_dist_dir(self_exe)
                 runtime: web_rt
             }
             serve_gateway_http_web(eng, web_cfg, .None, false, parsed.require_auth, explicit_tok)?
@@ -2292,7 +2331,27 @@ priv fn cmd_ui(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std
     let lb: [u8] = lock_path
     let lock_fd = DaemonIpcSys.try_acquire_lock(lb)
     if lock_fd == -2i32 {
-        let _ = cli_ipc_send_command(sock_path, "{\"cmd\":\"focus_window\"}", 1000i32)
+        if cli_ipc_send_command(sock_path, "{\"cmd\":\"focus_window\"}", 1000i32) is .Some(reply) {
+            if (try std.json.Doc.parse(reply)) is .Ok(doc) {
+                let root = doc.root()
+                let focused = match root.get("ok") { .Some(v) => v.as_bool() ?? false, .None => false }
+                if !focused {
+                    let web_url_opt: Option<str> = match root.get("web_url") {
+                        .Some(v) => v.as_str()
+                        .None => .None
+                    }
+                    if web_url_opt is .Some(url) && !url.is_empty() {
+                        let _ = try std.sys.Stdio.write_out("Hemogoblin Web UI: $url\n")
+                    } else {
+                        let err_msg = match root.get("error") {
+                            .Some(v) => v.as_str() ?? "headless_daemon_running"
+                            .None => "headless_daemon_running"
+                        }
+                        std.sys.Stdio.eprintln("hemogoblin ui: cannot focus window ($err_msg)")
+                    }
+                }
+            }
+        }
         return 0u8
     }
 
@@ -2336,6 +2395,9 @@ priv fn cmd_ui(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std
     }
 
     // Bind `daemon.sock` so `hemogoblin stdio`, `status`, `auth login`, and second-instance focus work with Desktop UI!
+    let use_web_mode = parsed.web || !(std.os.target() is .MacOs)
+    let native_ui_active = !use_web_mode
+    let ui_web_tok: Option<str> = if use_web_mode { .Some(generate_ephemeral_control_token()) } else { .None }
     let sb: [u8] = sock_path
     let ipc_listen_fd = DaemonIpcSys.listen_unix(sb)
     let active_stdio = std.sync.Shared.new_atomic(0u64)
@@ -2346,9 +2408,9 @@ priv fn cmd_ui(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std
         let ie = eng.share()
         let ia = active_stdio.share()
         let ic = daemon_cleaned_up.share()
-        let t = std.sys.Thread.spawn((move ie, ipc_listen_fd, cfg_path.clone(), sock_path.clone(), ui_oauth_store, ui_ipc_env, move ia, move ic)) { move tup =>
-            let (e, lfd, cp, sp, osp, env_m, act, cln) = move tup
-            cli_run_daemon_ipc_server(e, lfd, cp, sp, osp, env_m, act, cln, false)
+        let t = std.sys.Thread.spawn((move ie, ipc_listen_fd, cfg_path.clone(), sock_path.clone(), ui_oauth_store, ui_ipc_env, move ia, move ic, native_ui_active, ui_web_tok.clone())) { move tup =>
+            let (e, lfd, cp, sp, osp, env_m, act, cln, nat_ui, w_tok) = move tup
+            cli_run_daemon_ipc_server(e, lfd, cp, sp, osp, env_m, act, cln, false, nat_ui, w_tok)
             e.release()
             std.sync.Shared.release_atomic(move act)
             std.sync.Shared.release_atomic(move cln)
@@ -2356,7 +2418,7 @@ priv fn cmd_ui(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std
         match move t {
             .Ok(thr) => .Some(move thr)
             .Err(err) => {
-                let std.sys.Thread.SpawnError { arg: (e, lfd, _, _, _, _, act, cln), .. } = move err
+                let std.sys.Thread.SpawnError { arg: (e, lfd, _, _, _, _, act, cln, _, _), .. } = move err
                 DaemonIpcSys.close_fd(lfd)
                 e.release()
                 std.sync.Shared.release_atomic(move act)
@@ -2368,7 +2430,6 @@ priv fn cmd_ui(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std
         .None
     }
 
-    let use_web_mode = parsed.web || !(std.os.target() is .MacOs)
     let rc: u8 = if use_web_mode {
         eng.enable_desktop_worker()
         eng.load_tool_hashes()
@@ -2388,12 +2449,13 @@ priv fn cmd_ui(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std
                 .None
             }
         }
-        let web_tok = generate_ephemeral_control_token()
-        let web_rt = ControlRuntime.from_env(cli_self_executable(), false)
+        let web_tok = ui_web_tok ?? generate_ephemeral_control_token()
+        let self_exe = cli_self_executable()
+        let web_rt = ControlRuntime.from_env(self_exe, false)
         let web_cfg = WebControlConfig {
             enabled: true
             token: web_tok
-            dist_dir: "web/dist"
+            dist_dir: resolve_web_dist_dir(self_exe)
             runtime: web_rt
         }
         let web_rc: u8 = try {

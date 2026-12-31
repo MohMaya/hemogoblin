@@ -458,6 +458,36 @@ pub fn generate_ephemeral_control_token() -> str needs { std.sys.Random } {
     }
 }
 
+/// Resolves the static web UI asset directory relative to `exe_path`:
+/// `<exe_dir>/../Resources/web` -> `<exe_dir>/web/dist` -> `./web/dist`.
+pub fn resolve_web_dist_dir(exe_path: str) -> str needs { std.sys.Fs } {
+    let resolved_exe = if !exe_path.is_empty() {
+        std.sys.Fs.resolve(exe_path) ?? exe_path.clone()
+    } else {
+        ""
+    }
+    if !resolved_exe.is_empty() && (try std.path.parent(resolved_exe)) is .Ok(exe_dir) && !exe_dir.is_empty() {
+        // 1. Inside macOS .app bundle: <exe_dir>/../Resources/web
+        let app_res_web = match try std.path.parent(exe_dir) {
+            .Ok(contents_dir) if !contents_dir.is_empty() => std.path.join(contents_dir, "Resources/web")
+            _ => std.path.normalize(std.path.join(exe_dir, "../Resources/web"))
+        }
+        if std.sys.Fs.exists(std.path.join(app_res_web, "index.html")) ?? false {
+            return std.sys.Fs.resolve(app_res_web) ?? app_res_web
+        }
+        // 2. Sibling web/dist next to executable
+        let sibling_dist = std.path.join(exe_dir, "web/dist")
+        if std.sys.Fs.exists(std.path.join(sibling_dist, "index.html")) ?? false {
+            return std.sys.Fs.resolve(sibling_dist) ?? sibling_dist
+        }
+    }
+    // 3. Development checkout fallback: ./web/dist
+    if std.sys.Fs.exists("web/dist/index.html") ?? false {
+        return std.sys.Fs.resolve("web/dist") ?? "web/dist"
+    }
+    "web/dist"
+}
+
 priv fn httpweb_extract_query_param(query_bytes: [u8], key: str) -> Option<str> {
     let q = std.text.from_utf8_slice(query_bytes) ?? return .None
     if q.is_empty() { return .None }

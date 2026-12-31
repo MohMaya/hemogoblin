@@ -552,13 +552,13 @@ pub fn compute_client_cap_warnings(active_tools: u64, mode: ProfileMode) -> Vec<
         "healthy"
     }
     let cursor_msg = if mode == .Dynamic {
-        "Dynamic discovery exposes 2 meta-tools ($active_tools searchable) — well within Cursor’s 40-tool sweet spot."
+        "Dynamic discovery exposes 2 meta-tools ($active_tools searchable) — well within Cursor’s 40-tool sweet spot"
     } else if exposed > 40u64 {
-        "$exposed tools exceed Cursor’s 40-tool sweet spot. Disable unused tools or switch this profile to Dynamic discovery."
+        "$exposed tools exceed Cursor’s 40-tool sweet spot — disable unused tools or switch to Dynamic discovery"
     } else if exposed >= 32u64 {
-        "$exposed / 40 tools — approaching Cursor’s 40-tool sweet spot."
+        "$exposed / 40 tools — approaching Cursor’s 40-tool sweet spot"
     } else {
-        "$exposed / 40 tools — healthy for Cursor."
+        "$exposed / 40 tools — healthy for Cursor"
     }
     out.push(ClientCapWarning {
         client_slug: "cursor"
@@ -578,13 +578,13 @@ pub fn compute_client_cap_warnings(active_tools: u64, mode: ProfileMode) -> Vec<
         "healthy"
     }
     let ws_msg = if mode == .Dynamic {
-        "Dynamic discovery exposes 2 meta-tools — healthy for Windsurf."
+        "Dynamic discovery exposes 2 meta-tools — healthy for Windsurf"
     } else if exposed > 100u64 {
-        "$exposed tools exceed Windsurf’s 100-tool limit. Switch to Dynamic discovery or prune tools."
+        "$exposed tools exceed Windsurf’s 100-tool limit — switch to Dynamic discovery or prune tools"
     } else if exposed >= 80u64 {
-        "$exposed / 100 tools — approaching Windsurf’s 100-tool limit."
+        "$exposed / 100 tools — approaching Windsurf’s 100-tool limit"
     } else {
-        "$exposed / 100 tools — healthy for Windsurf."
+        "$exposed / 100 tools — healthy for Windsurf"
     }
     out.push(ClientCapWarning {
         client_slug: "windsurf"
@@ -604,13 +604,13 @@ pub fn compute_client_cap_warnings(active_tools: u64, mode: ProfileMode) -> Vec<
         "healthy"
     }
     let cx_msg = if mode == .Dynamic {
-        "Dynamic discovery exposes 2 meta-tools — healthy for Codex."
+        "Dynamic discovery exposes 2 meta-tools — healthy for Codex"
     } else if exposed > 128u64 {
-        "$exposed tools exceed the 128-tool model cap. Switch to Dynamic discovery or prune tools."
+        "$exposed tools exceed the 128-tool model cap — switch to Dynamic discovery or prune tools"
     } else if exposed >= 100u64 {
-        "$exposed / 128 tools — approaching the 128-tool model cap."
+        "$exposed / 128 tools — approaching the 128-tool model cap"
     } else {
-        "$exposed / 128 tools — healthy for Codex."
+        "$exposed / 128 tools — healthy for Codex"
     }
     out.push(ClientCapWarning {
         client_slug: "codex"

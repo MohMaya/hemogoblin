@@ -26,6 +26,30 @@ describe('RPC runtime decoders', () => {
       ok: false,
       error: { code: 'validation_error', message: 'Invalid port', field: 'port' },
     });
+
+    const timeoutEnv = decodeRpcEnvelope(
+      {
+        ok: false,
+        error: { code: 'timeout', message: 'Control RPC timed out.', field: null },
+      },
+      decodeString,
+    );
+    expect(timeoutEnv).toEqual({
+      ok: false,
+      error: { code: 'timeout', message: 'Control RPC timed out.', field: null },
+    });
+
+    const unavailEnv = decodeRpcEnvelope(
+      {
+        ok: false,
+        error: { code: 'unavailable', message: 'Control RPC worker is not running.', field: null },
+      },
+      decodeString,
+    );
+    expect(unavailEnv).toEqual({
+      ok: false,
+      error: { code: 'unavailable', message: 'Control RPC worker is not running.', field: null },
+    });
   });
 
   test('rejects malformed envelopes and unknown error codes with exact path', () => {

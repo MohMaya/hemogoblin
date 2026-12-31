@@ -102,7 +102,7 @@ export function formatClientStatus(status: ClientStatus): string {
   }
 }
 
-export function formatServerStatus(status: ServerStatusKind): string {
+export function formatServerStatus(status: ServerStatusKind, enabled: boolean = true): string {
   switch (status) {
     case 'connected':
       return 'Connected';
@@ -115,7 +115,7 @@ export function formatServerStatus(status: ServerStatusKind): string {
     case 'error':
       return 'Needs attention';
     case 'stopped':
-      return 'Paused';
+      return enabled ? 'Stopped' : 'Paused';
   }
 }
 

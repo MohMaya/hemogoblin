@@ -993,3 +993,141 @@ test "native helper RPCs validate URL schemes, create CLI symlinks safely, and h
         assert jget(jget(unk.root(), "error")?, "code")?.as_str() == .Some("not_found")
     }
 }
+
+test "implicit default profile, status labels, attention titles, cap badges, and web dist lookup" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-wave4")?
+        defer dir.close_quiet()
+
+        // Config with [profiles.compact] and NO [profiles.default].
+        let cfg = GatewayConfig {}
+        cfg.servers.push(ServerConfig {
+            id: "notes"
+            name: "Local Notes"
+            enabled: true
+            transport: .Http { url: "https://notes.example.com/mcp" }
+        })
+        cfg.servers.push(ServerConfig {
+            id: "stopped_enabled"
+            name: "Linear"
+            account: .Some("Personal")
+            enabled: true
+            transport: .Http { url: "https://mcp.linear.app/mcp" }
+        })
+        cfg.servers.push(ServerConfig {
+            id: "paused_disabled"
+            name: "Linear"
+            account: .Some("Archive")
+            enabled: false
+            transport: .Http { url: "https://mcp.linear.app/mcp" }
+        })
+        cfg.servers.push(ServerConfig {
+            id: "broken_cli"
+            name: "Broken CLI"
+            enabled: true
+            transport: .Stdio { command: "/nonexistent/mcp-bin" }
+        })
+        cfg.profiles.push(ProfileConfig {
+            name: "compact"
+            display_name: "Compact"
+            mode: .Dynamic
+            servers: ["notes"]
+        })
+        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        save_config(cfg_path, cfg)?
+        let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
+        defer eng.release()
+        let rt = test_make_runtime(dir.path())
+
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.statuses.insert("notes", .Connected)
+            st.statuses.insert("stopped_enabled", .Stopped)
+            st.statuses.insert("paused_disabled", .Stopped)
+            st.statuses.insert("broken_cli", .Error { message: "Command not found or not executable.", missing_command: true })
+            st.inventories.insert("notes", ServerInventory {
+                tools: [
+                    test_make_tool("read_note", "Read note by ID", .Some(true)),
+                    test_make_tool("list_notes", "List notes", .Some(true)),
+                ]
+            })
+            let built = build_route_table_with_state(st.config, st.inventories, st.approved_tool_hashes, st.tool_usage)?
+            st.routes = built.routes
+        }
+
+        // 1. list_tools({ profile: "default" }) succeeds even with [profiles.compact] and no [profiles.default]!
+        let def_tools_raw = test_ctrl_raw(eng, rt, "list_tools", r#"{"profile":"default"}"#)
+        let def_tools_doc = std.json.Doc.parse(def_tools_raw)?
+        assert jget(def_tools_doc.root(), "ok")?.as_bool() == .Some(true)
+        let def_res = jget(def_tools_doc.root(), "result")?
+        assert jget(def_res, "profile")?.as_str() == .Some("default")
+        assert jget(def_res, "tools")?.len() == 2u64
+
+        // Client cap warning badge has no trailing period.
+        let cap0_msg = jget(jat(jget(def_res, "client_cap_warnings")?, 0u64)?, "message")?.as_str() ?? ""
+        assert !cap0_msg.is_empty()
+        assert !cap0_msg.ends_with(".")
+
+        // Unknown profile still returns not_found.
+        let bad_prof_raw = test_ctrl_raw(eng, rt, "list_tools", r#"{"profile":"does_not_exist"}"#)
+        let bad_prof_doc = std.json.Doc.parse(bad_prof_raw)?
+        assert jget(bad_prof_doc.root(), "ok")?.as_bool() == .Some(false)
+        assert jget(jget(bad_prof_doc.root(), "error")?, "code")?.as_str() == .Some("not_found")
+
+        // 2. get_bootstrap computes real active_tools for implicit default and formats AttentionItem title cleanly.
+        let boot_raw = test_ctrl_raw(eng, rt, "get_bootstrap")
+        let boot_doc = std.json.Doc.parse(boot_raw)?
+        let bres = jget(boot_doc.root(), "result")?
+        assert jget(bres, "default_profile")?.as_str() == .Some("default")
+        let profs = jget(bres, "profiles")?
+        assert profs.len() == 2u64
+        let p0 = jat(profs, 0u64)?
+        assert jget(p0, "name")?.as_str() == .Some("default")
+        assert jget(p0, "is_implicit")?.as_bool() == .Some(true)
+        assert jget(p0, "active_tools")?.as_u64() == .Some(2u64)
+
+        let attn = jget(bres, "attention_items")?
+        assert attn.len() == 1u64
+        assert jget(jat(attn, 0u64)?, "title")?.as_str() == .Some("Broken CLI · Command not found")
+
+        // 3. list_connections differentiates enabled+stopped ("Stopped") from disabled+stopped ("Paused").
+        let conn_raw = test_ctrl_raw(eng, rt, "list_connections")
+        let conn_doc = std.json.Doc.parse(conn_raw)?
+        let groups = jget(jget(conn_doc.root(), "result")?, "groups")?
+        let saw_stopped = false
+        let saw_paused = false
+        for gi in 0..groups.len() {
+            let accs = jget(jat(groups, gi)?, "accounts")?
+            for ai in 0..accs.len() {
+                let a = jat(accs, ai)?
+                let aid = jget(a, "id")?.as_str() ?? ""
+                let sl = jget(a, "status_label")?.as_str() ?? ""
+                if aid == "stopped_enabled" {
+                    assert sl == "Stopped"
+                    saw_stopped = true
+                } else if aid == "paused_disabled" {
+                    assert sl == "Paused"
+                    saw_paused = true
+                }
+            }
+        }
+        assert saw_stopped && saw_paused
+
+        // 4. resolve_web_dist_dir checks <exe_dir>/../Resources/web then <exe_dir>/web/dist.
+        let app_macos = "${dir.path()}/Hemogoblin.app/Contents/MacOS"
+        let app_web = "${dir.path()}/Hemogoblin.app/Contents/Resources/web"
+        std.sys.Fs.make_dir_all(app_macos)?
+        std.sys.Fs.make_dir_all(app_web)?
+        std.sys.write_text("$app_macos/hemogoblin", "stub")?
+        std.sys.write_text("$app_web/index.html", "<html>bundle</html>")?
+        let resolved_bundle = resolve_web_dist_dir("$app_macos/hemogoblin")
+        assert resolved_bundle.ends_with("/Contents/Resources/web")
+
+        let sib_bin = "${dir.path()}/standalone"
+        let sib_web = "${dir.path()}/standalone/web/dist"
+        std.sys.Fs.make_dir_all(sib_web)?
+        std.sys.write_text("$sib_bin/hemogoblin", "stub")?
+        std.sys.write_text("$sib_web/index.html", "<html>sibling</html>")?
+        let resolved_sib = resolve_web_dist_dir("$sib_bin/hemogoblin")
+        assert resolved_sib.ends_with("/standalone/web/dist")
+    }
+}

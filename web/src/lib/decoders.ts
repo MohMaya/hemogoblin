@@ -180,6 +180,8 @@ const ERROR_CODES: readonly ErrorCode[] = [
   'internal_error',
   'unsupported',
   'cancelled',
+  'timeout',
+  'unavailable',
 ];
 
 const THEME_MODES: readonly ThemeMode[] = ['system', 'dark', 'light'];

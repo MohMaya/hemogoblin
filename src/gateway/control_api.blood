@@ -494,7 +494,7 @@ priv fn ctrl_collect_attention_items(snap: GatewaySnapshot) -> Vec<CtrlAttention
                             id: "auth:${srv.id}"
                             kind: "auth_expired"
                             server_id: .Some(srv.id.clone())
-                            title: "$label needs sign-in"
+                            title: "$label · Needs sign-in"
                             detail: message
                             suggested_fix: .Some(DiagnosticCause.AuthExpired.suggested_fix())
                             action: "sign_in"
@@ -520,7 +520,7 @@ priv fn ctrl_collect_attention_items(snap: GatewaySnapshot) -> Vec<CtrlAttention
                             id: "err:${srv.id}"
                             kind
                             server_id: .Some(srv.id.clone())
-                            title: if missing_command { "$label command not found" } else { "$label connection issue" }
+                            title: if missing_command { "$label · Command not found" } else { "$label · Connection issue" }
                             detail: message
                             suggested_fix: clean_fix
                             action
@@ -1945,10 +1945,14 @@ priv fn rpc_list_connections(eng: GatewayEngine) -> str {
                     buf.push_byte('}')
                 }
             }
+            let status_lbl = match st_val {
+                .Stopped if !s.enabled => "Paused"
+                _ => st_val.label()
+            }
             buf.push_str(",\"status\":")
             std.json.push_str(mut buf, ctrl_status_kind_str(st_val))
             buf.push_str(",\"status_label\":")
-            std.json.push_str(mut buf, st_val.label())
+            std.json.push_str(mut buf, status_lbl)
             buf.push_str(",\"status_message\":")
             ctrl_push_opt_str(mut buf, st_msg)
             buf.push_str(",\"missing_command\":")
@@ -3988,7 +3992,10 @@ priv fn ctrl_push_worker_loop(
         let _ = sub.recv_timeout(wait_ns)
         // Drain any coalesced wake bursts.
         while sub.try_recv() is .Ok(_) {}
-        if eng.should_stop() { break }
+        if eng.should_stop() {
+            WebViewSys.stop()
+            break
+        }
 
         let cur_rev = std.sync.Shared.with_mutex(eng.state) { mut st => st.revision + st.event_revision }
         if cur_rev == last_rev {
@@ -4055,6 +4062,9 @@ priv fn ctrl_push_worker_loop(
                 }
             }
         }
+    }
+    if eng.should_stop() {
+        WebViewSys.stop()
     }
     std.sync.Channel.release(move sub)
 }
@@ -4202,13 +4212,15 @@ pub fn run_desktop_webview_ui(
         }
     }
 
-    // Open main window unless launched quietly as a macOS Login Item.
-    if WebViewSys.was_login_launch() == 0i32 {
+    // Open main window unless launched quietly as a macOS Login Item or already stopping.
+    if !eng.should_stop() && WebViewSys.quit_requested() == 0i32 && WebViewSys.was_login_launch() == 0i32 {
         let _ = WebViewSys.open()
     }
 
     // Run AppKit main event loop until Cmd+Q / Quit / SIGTERM.
-    WebViewSys.run()
+    if !eng.should_stop() && WebViewSys.quit_requested() == 0i32 {
+        WebViewSys.run()
+    }
 
     // Clean ordered shutdown across all worker threads.
     eng.request_stop()

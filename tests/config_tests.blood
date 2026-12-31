@@ -353,6 +353,51 @@ servers = ["fs"]
     assert eff is .Some(p) && p.name == "default"
 }
 
+test "effective_profile synthesizes implicit default when named profiles exist without [profiles.default]" {
+    let raw = r#"
+[servers.linear]
+name = "Linear"
+transport = "http"
+url = "https://mcp.linear.app/mcp"
+
+[profiles.compact]
+display_name = "Compact"
+mode = "dynamic"
+servers = ["linear"]
+"#
+    let cfg = parse_toml(raw)?
+    assert cfg.profiles.len() == 1u64
+    assert cfg.default_profile.is_none()
+
+    // Explicit request for "default" must synthesize implicit default even when [profiles.compact] exists!
+    let eff_explicit = cfg.effective_profile(.Some("default"))
+    assert eff_explicit is .Some(p) && p.name == "default" && p.display_name == "Default" && p.mode == .Explicit
+
+    // Omitted profile also resolves to implicit default.
+    let eff_none = cfg.effective_profile(.None)
+    assert eff_none is .Some(p) && p.name == "default" && p.mode == .Explicit
+
+    // Named profile still resolves normally, and unknown profile still returns .None.
+    let eff_compact = cfg.effective_profile(.Some("compact"))
+    assert eff_compact is .Some(p) && p.name == "compact" && p.mode == .Dynamic
+    assert cfg.effective_profile(.Some("nonexistent")).is_none()
+
+    // Explicit default_profile = "default" with only [profiles.compact] also resolves.
+    cfg.default_profile = .Some("default")
+    validate_config(cfg)?
+    assert cfg.effective_profile(.None) is .Some(p) && p.name == "default" && p.mode == .Explicit
+    assert cfg.effective_profile(.Some("default")) is .Some(p) && p.name == "default" && p.mode == .Explicit
+
+    // When an explicit [profiles.default] DOES exist, it takes precedence over the implicit default.
+    cfg.profiles.push(ProfileConfig {
+        name: "default"
+        display_name: "Custom Default"
+        mode: .Dynamic
+        servers: ["linear"]
+    })
+    assert cfg.effective_profile(.Some("default")) is .Some(p) && p.display_name == "Custom Default" && p.mode == .Dynamic
+}
+
 test "save_config_private writes 0600 with .bak backup and 0600 lockfile" {
     provide { std.sys.Host, ProcessMetricsSys } {
         let dir = std.r#test.TempDir.with_prefix("hemo-cfg-priv")?

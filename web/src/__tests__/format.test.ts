@@ -5,6 +5,7 @@ import {
   formatBytes,
   formatLatencyUs,
   formatRelativeTime,
+  formatServerStatus,
   formatTokens,
   pluralize,
   prettyJson,
@@ -113,5 +114,13 @@ describe('Microcopy and formatting helpers', () => {
     expect(validateToolSeparator('')).not.toBeNull();
     expect(validateToolSeparator('a b')).not.toBeNull();
     expect(validateToolSeparator('a/b')).not.toBeNull();
+  });
+
+  test('formatServerStatus distinguishes enabled Stopped from disabled Paused', () => {
+    expect(formatServerStatus('stopped', true)).toBe('Stopped');
+    expect(formatServerStatus('stopped', false)).toBe('Paused');
+    expect(formatServerStatus('connected', true)).toBe('Connected');
+    expect(formatServerStatus('error', true)).toBe('Needs attention');
+    expect(formatServerStatus('needs_auth', true)).toBe('Sign in required');
   });
 });

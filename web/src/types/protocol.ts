@@ -7,7 +7,9 @@ export type ErrorCode =
   | 'io_error'
   | 'internal_error'
   | 'unsupported'
-  | 'cancelled';
+  | 'cancelled'
+  | 'timeout'
+  | 'unavailable';
 
 export interface RpcErrorPayload {
   readonly code: ErrorCode;

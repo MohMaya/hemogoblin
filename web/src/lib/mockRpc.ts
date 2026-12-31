@@ -1842,9 +1842,9 @@ export function createMockRpcTransport(): MockRpcHandle {
           severity: prof.mode === 'dynamic' ? 'healthy' : cursorSeverity,
           message:
             prof.mode === 'dynamic'
-              ? 'Dynamic discovery exposes 2 meta-tools (healthy for Cursor).'
+              ? 'Dynamic discovery exposes 2 meta-tools — healthy for Cursor'
               : cursorSeverity === 'exceeded'
-                ? `${activeTools} / 40 tools exceeds Cursor's 40-tool cap.`
+                ? `${activeTools} / 40 tools — exceeds Cursor's 40-tool cap`
                 : `${activeTools} / 40 tools · Healthy for Cursor`,
         },
       ],
@@ -1864,7 +1864,7 @@ export function createMockRpcTransport(): MockRpcHandle {
           kind: 'auth_expired',
           server_id: srv.id,
           tool_name: null,
-          title: `${srv.name}${srv.accountLabel ? ` · ${srv.accountLabel}` : ''} needs sign-in`,
+          title: `${srv.name}${srv.accountLabel ? ` · ${srv.accountLabel}` : ''} · Needs sign-in`,
           detail: srv.authLastError ?? 'OAuth session expired.',
           suggested_fix: srv.suggestedFix,
           action: 'sign_in',
@@ -1875,7 +1875,7 @@ export function createMockRpcTransport(): MockRpcHandle {
           kind: 'missing_command',
           server_id: srv.id,
           tool_name: null,
-          title: `${srv.name}${srv.accountLabel ? ` · ${srv.accountLabel}` : ''} command not found`,
+          title: `${srv.name}${srv.accountLabel ? ` · ${srv.accountLabel}` : ''} · Command not found`,
           detail: srv.diagnosticMessage ?? srv.statusMessage ?? 'Executable not found on PATH.',
           suggested_fix: srv.suggestedFix,
           action: 'fix_path',
@@ -1886,7 +1886,7 @@ export function createMockRpcTransport(): MockRpcHandle {
           kind: 'server_error',
           server_id: srv.id,
           tool_name: null,
-          title: `${srv.name} connection error`,
+          title: `${srv.name}${srv.accountLabel ? ` · ${srv.accountLabel}` : ''} · Connection issue`,
           detail: srv.statusMessage ?? 'Server exited unexpectedly.',
           suggested_fix: srv.suggestedFix,
           action: 'restart',
@@ -2018,7 +2018,9 @@ export function createMockRpcTransport(): MockRpcHandle {
               : srv.status === 'error'
                 ? 'Needs attention'
                 : srv.status === 'stopped'
-                  ? 'Paused'
+                  ? srv.enabled
+                    ? 'Stopped'
+                    : 'Paused'
                   : 'Starting',
         status_message: srv.statusMessage,
         missing_command: srv.missingCommand,

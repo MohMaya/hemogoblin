@@ -560,7 +560,9 @@ export function ConnectionsView() {
                               aria-hidden="true"
                               className={`h-[6px] w-[6px] shrink-0 rounded-full ${statusDotClass(acct.status)}`}
                             />
-                            <span className="truncate">{formatServerStatus(acct.status)}</span>
+                            <span className="truncate">
+                              {formatServerStatus(acct.status, acct.enabled)}
+                            </span>
                           </div>
                         </div>
                       </div>
@@ -615,7 +617,7 @@ export function ConnectionsView() {
                                 {rowLabel}
                               </div>
                               <div className="truncate text-[11px] text-ink-muted">
-                                {formatServerStatus(acct.status)}
+                                {formatServerStatus(acct.status, acct.enabled)}
                               </div>
                             </div>
                           </div>
@@ -671,7 +673,7 @@ export function ConnectionsView() {
                           aria-hidden="true"
                           className={`h-[6px] w-[6px] rounded-full ${statusDotClass(selectedAccount.status)}`}
                         />
-                        <span>{formatServerStatus(selectedAccount.status)}</span>
+                        <span>{formatServerStatus(selectedAccount.status, selectedAccount.enabled)}</span>
                       </span>
                       {savedNotice && (
                         <span className="inline-flex items-center gap-1 text-[11.5px] text-ok">
@@ -997,7 +999,7 @@ export function ConnectionsView() {
                                 </span>
                               </div>
                               <span className="text-[12px] text-ink-muted">
-                                {formatServerStatus(peer.status)}
+                                {formatServerStatus(peer.status, peer.enabled)}
                               </span>
                             </button>
                           ))}

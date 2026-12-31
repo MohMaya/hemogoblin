@@ -338,16 +338,12 @@ pub fn GatewayConfig.effective_profile(cfg: GatewayConfig, requested: Option<str
     }
     match target {
         .None => {
-            if cfg.profiles.is_empty() {
-                .Some(ProfileConfig { name: "default", display_name: "Default", mode: .Explicit })
-            } else {
-                for p in cfg.profiles {
-                    if p.name == "default" {
-                        return .Some(p.clone_val())
-                    }
+            for p in cfg.profiles {
+                if p.name == "default" {
+                    return .Some(p.clone_val())
                 }
-                .Some(ProfileConfig { name: "default", display_name: "Default", mode: .Explicit })
             }
+            .Some(ProfileConfig { name: "default", display_name: "Default", mode: .Explicit })
         }
         .Some(want) => {
             for p in cfg.profiles {
@@ -355,8 +351,17 @@ pub fn GatewayConfig.effective_profile(cfg: GatewayConfig, requested: Option<str
                     return .Some(p.clone_val())
                 }
             }
-            if want == "default" && cfg.profiles.is_empty() {
-                .Some(ProfileConfig { name: "default", display_name: "Default", mode: .Explicit })
+            let is_implicit_default = want == "default"
+                || (cfg.profiles.is_empty() && match cfg.default_profile {
+                    .Some(d) => d.trim() == want
+                    .None => false
+                })
+            if is_implicit_default {
+                .Some(ProfileConfig {
+                    name: want.clone()
+                    display_name: if want == "default" { "Default" } else { want.clone() }
+                    mode: .Explicit
+                })
             } else {
                 .None
             }
