@@ -1407,7 +1407,6 @@ pub fn safe_reactor_config() -> http.ClientReactorConfig {
 priv struct SafePooledReactor {
     core: Option<http.ClientReactorCore> = .None
     roots: Option<tls.TrustStore> = .None
-    roots_loaded: bool = false
 }
 
 priv fn safe_pooled_shutdown(move mtx: std.sync.Mutex<SafePooledReactor>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
@@ -1453,11 +1452,9 @@ priv fn safe_pooled_open_remote(
     let req_url = req.url.clone()
 
     let roots_opt: Option<tls.TrustStore> = std.sync.Mutex.with(rmtx) { mut st =>
-        if !st.roots_loaded {
-            st.roots_loaded = true
-            match try tls.TrustStore.system() {
-                .Ok(ts) => st.roots = .Some(ts)
-                .Err(_) => st.roots = .None
+        if st.roots.is_none() {
+            if (try tls.TrustStore.system()) is .Ok(ts) {
+                st.roots = .Some(ts)
             }
         }
         match st.roots {
@@ -1543,6 +1540,7 @@ priv fn safe_pooled_open_remote(
                             let poll_ns = std.sys.Clock.now()
                             let wait_ns = safe_pooled_poll_timeout_ns(core, poll_ns)
                             if (try core.poll_once(wait_ns)) is .Err(io_err) && !io_err.kind.is_interrupted() {
+                                let _ = core.submit_cancel(ticket, poll_ns)
                                 poll_err = .Some(http.ClientError.Request {
                                     method: req_method
                                     url: req_url.clone()
@@ -1678,6 +1676,7 @@ priv fn safe_pooled_close_remote(
             .Ok(.Closed) => .Ok(())
             .Ok(.Draining { ticket }) => {
                 let done = false
+                let poll_err: Option<http.ClientError> = .None
                 while !done {
                     let events = core.take_events()
                     let cur_ns = std.sys.Clock.now()
@@ -1695,11 +1694,19 @@ priv fn safe_pooled_close_remote(
                         let poll_ns = std.sys.Clock.now()
                         let wait_ns = safe_pooled_poll_timeout_ns(core, poll_ns)
                         if (try core.poll_once(wait_ns)) is .Err(io_err) && !io_err.kind.is_interrupted() {
+                            poll_err = .Some(http.ClientError.Request {
+                                method: .Get
+                                url: ""
+                                kind: .BodyRead { detail: "reactor close poll failed: $io_err" }
+                            })
                             done = true
                         }
                     }
                 }
-                .Ok(())
+                match poll_err {
+                    .Some(e) => .Err(e)
+                    .None => .Ok(())
+                }
             }
         }
         let prev_core = std.mem.replace<Option<http.ClientReactorCore>>(mut st.core, .Some(move core))
@@ -1795,7 +1802,13 @@ pub layer SafePooledHttpClient: http.Client needs { std.sys.Net, std.sys.Clock, 
     fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
         let _ = max_in_flight
         let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        let batch_bytes: u64 = 0u64
         for req in reqs {
+            let max_resp_bytes: u64 = if req.max_response_bytes > 0u64 {
+                req.max_response_bytes
+            } else {
+                http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES
+            }
             let res: Result<http.ClientResponse, http.ClientError> = try {
                 let req_method = req.method
                 let req_url = req.url.clone()
@@ -1850,6 +1863,31 @@ pub layer SafePooledHttpClient: http.Client needs { std.sys.Net, std.sys.Clock, 
                         match try safe_pooled_read_remote(rmtx, mut body, 65536u64) {
                             .Ok(chunk) => {
                                 if !chunk.data.is_empty() {
+                                    let next_len = buf.len().saturating_add(chunk.data.len())
+                                    if next_len > max_resp_bytes {
+                                        read_err = .Some(http.ClientError.Response {
+                                            method: req_method
+                                            url: req_url.clone()
+                                            status
+                                            headers: headers.clone()
+                                            body: []
+                                            kind: .BodyTooLarge { seen: next_len, max: max_resp_bytes }
+                                        })
+                                        break
+                                    }
+                                    let next_batch = batch_bytes.saturating_add(chunk.data.len())
+                                    if next_batch > http.CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES {
+                                        read_err = .Some(http.ClientError.Response {
+                                            method: req_method
+                                            url: req_url.clone()
+                                            status
+                                            headers: headers.clone()
+                                            body: []
+                                            kind: .BodyTooLarge { seen: next_batch, max: http.CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES }
+                                        })
+                                        break
+                                    }
+                                    batch_bytes = next_batch
                                     buf.append_move(move chunk.data)
                                 }
                                 if chunk.done { break }

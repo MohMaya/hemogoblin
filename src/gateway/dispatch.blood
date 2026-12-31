@@ -374,7 +374,8 @@ priv fn disp_connect_http_client_for_server(
     eng: GatewayEngine,
     server_id: str,
 ) -> Result<mcp.http.Client, UpstreamError> needs { std.sys.Clock, http.Client } {
-    let cfg_info: Option<(str, Map<str, str>, Option<str>, u64, u64, u64, Option<str>)> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+    let resolved_err: Option<str> = .None
+    let cfg_info: Option<(str, Map<str, str>, Option<str>, u64, u64, u64)> = std.sync.Shared.with_mutex(eng.state) { mut st =>
         let startup_ms = st.config.gateway.startup_timeout_ms
         let call_ms = st.config.gateway.call_timeout_ms
         let max_bytes = st.config.gateway.max_message_bytes
@@ -385,17 +386,40 @@ priv fn disp_connect_http_client_for_server(
                         .Some(r) if stored_record_matches_url(r, url) => .Some(r.access_token.clone())
                         _ => .None
                     }
-                    return .Some((url.clone(), clone_str_map(headers), bearer_env.clone(), startup_ms, call_ms, max_bytes, oauth_tok))
+                    if st.http_resolved_configs.get_view(server_id) is .Some(tmpl) {
+                        let bearer: Option<str> = match oauth_tok {
+                            .Some(tok) if !tok.is_empty() => .Some(tok)
+                            _ => tmpl.static_bearer.clone()
+                        }
+                        return .Some((tmpl.endpoint_url.clone(), clone_str_map(tmpl.headers), bearer, startup_ms, call_ms, max_bytes))
+                    }
+                    let needs_env = bearer_env.is_some() || url.contains(r"${")
+                    if !needs_env {
+                        for (_, hv) in headers.entries() {
+                            if hv.contains(r"${") {
+                                needs_env = true
+                                break
+                            }
+                        }
+                    }
+                    if needs_env && oauth_tok.is_none() {
+                        resolved_err = .Some("resolved HTTP environment credentials unavailable for '$server_id'")
+                        return .None
+                    }
+                    return .Some((url.clone(), clone_str_map(headers), oauth_tok, startup_ms, call_ms, max_bytes))
                 }
             }
         }
         .None
     }
-    let .Some((url, headers, bearer_env, startup_ms, call_ms, max_bytes, oauth_tok)) = cfg_info else {
+    if resolved_err is .Some(msg) {
+        return .Err(up_make_error(msg))
+    }
+    let .Some((url, headers, bearer, startup_ms, call_ms, max_bytes)) = cfg_info else {
         return .Err(up_make_error("upstream HTTP server '$server_id' is no longer enabled"))
     }
     let empty_env: Map<str, str> = Map.new()
-    let hc_cfg_auto = match try build_http_client_config_with_env(url, headers, bearer_env, startup_ms, call_ms, max_bytes, empty_env, oauth_tok.clone(), .Auto) {
+    let hc_cfg_auto = match try build_http_client_config_with_env(url, headers, .None, startup_ms, call_ms, max_bytes, empty_env, bearer.clone(), .Auto) {
         .Ok(c) => c
         .Err(e) => return .Err(up_make_error("failed to rebuild HTTP client config: $e"))
     }
@@ -403,7 +427,7 @@ priv fn disp_connect_http_client_for_server(
         .Ok(new_hc) => .Ok(new_hc)
         .Err(ce) => {
             if ce.inner.kind is .VersionMismatch { .. } {
-                let hc_cfg_leg = match try build_http_client_config_with_env(url, headers, bearer_env, startup_ms, call_ms, max_bytes, empty_env, oauth_tok, .Legacy) {
+                let hc_cfg_leg = match try build_http_client_config_with_env(url, headers, .None, startup_ms, call_ms, max_bytes, empty_env, bearer, .Legacy) {
                     .Ok(c) => c
                     .Err(e) => return .Err(up_make_error("failed to rebuild legacy HTTP client config: $e"))
                 }

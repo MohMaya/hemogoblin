@@ -113,6 +113,12 @@ pub struct ConfigUndoEntry {
 }
 
 /// Core mutable gateway state protected by a `Mutex`.
+pub struct ResolvedHttpClientTemplate {
+    pub endpoint_url: str
+    pub headers: Map<str, str>
+    pub static_bearer: Option<str>
+}
+
 pub struct GatewayState {
     // Desktop discovery shares the watch worker so external edits and queued
     // connection attempts are serialized. Headless callers connect inline.
@@ -143,6 +149,7 @@ pub struct GatewayState {
     pub http_clients: Map<str, Vec<mcp.http.Client>> = Map.new()
     pub http_in_flight: Map<str, u64> = Map.new()
     pub http_retired_clients: Vec<mcp.http.Client> = []
+    pub http_resolved_configs: Map<str, ResolvedHttpClientTemplate> = Map.new()
     pub profile_cache: Map<str, CachedProfileView> = Map.new()
     pub mocks: Map<str, MockServerDef> = Map.new()
     pub traffic: TrafficRing
@@ -499,6 +506,7 @@ priv fn eng_store_initial_http_client(mut st: GatewayState, server_id: str, move
 
 priv fn eng_retire_http_client(mut st: GatewayState, server_id: str) {
     let _ = st.http_in_flight.remove(server_id)
+    let _ = st.http_resolved_configs.remove(server_id)
     if st.http_clients.remove(server_id) is .Some(pool) {
         while !pool.is_empty() {
             if (try pool.pop()) is .Ok(hc) {
@@ -657,6 +665,7 @@ pub fn GatewayEngine.record_client_session(
         })
         st.revision += 1
         st.event_revision += 1
+        st.ui_state_revision += 1
         st.event_revision
     }
     eng_notify_wake_hub(eng.wake_hub, rev)
@@ -689,6 +698,7 @@ pub fn GatewayEngine.remove_client_session(eng: GatewayEngine, session_id: str) 
         if st.client_sessions.remove(session_id).is_some() {
             st.revision += 1
             st.event_revision += 1
+            st.ui_state_revision += 1
             .Some(st.event_revision)
         } else {
             .None

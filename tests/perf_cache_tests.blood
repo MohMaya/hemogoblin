@@ -178,3 +178,53 @@ test "snapshot_meta returns empty tool_list while preserving schema_changed_tool
         assert meta.routes.schema_changed_tools[0].public_name == "linear__list_issues"
     }
 }
+
+test "client session register/remove bump ui_state_revision and bearer_env scale-out fails closed without resolved config" {
+    provide {
+        std.sys.Host,
+        std.sys.Threads.Live,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        SafePooledHttpClient,
+    } {
+        let cfg = GatewayConfig {}
+        cfg.servers.push(ServerConfig {
+            id: "tok_srv"
+            name: "Token Server"
+            transport: .Http {
+                url: "http://127.0.0.1:1/mcp"
+                bearer_env: .Some("HEMO_TEST_TOKEN")
+            }
+        })
+        let eng = GatewayEngine.new(cfg, .None)?
+        defer eng.release()
+
+        let ui0 = std.sync.Shared.with_mutex(eng.state) { mut st => st.ui_state_revision }
+        eng.record_client_session("sess-1", "test-client", "1.0", .Http)
+        let ui1 = std.sync.Shared.with_mutex(eng.state) { mut st => st.ui_state_revision }
+        assert ui1 > ui0
+
+        eng.remove_client_session("sess-1")
+        let ui2 = std.sync.Shared.with_mutex(eng.state) { mut st => st.ui_state_revision }
+        assert ui2 > ui1
+
+        // Without resolved HTTP env config, disp_connect_http_client_for_server must refuse to dial unauthenticated.
+        let res = disp_connect_http_client_for_server(eng, "tok_srv")
+        assert res is .Err(e) && e.message.contains("environment credentials unavailable")
+
+        // When resolved config is present, eng_retire_http_client clears it cleanly.
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.http_resolved_configs.insert("tok_srv", ResolvedHttpClientTemplate {
+                endpoint_url: "http://127.0.0.1:1/mcp"
+                headers: Map.new()
+                static_bearer: .Some("secret-tok")
+            })
+            assert st.http_resolved_configs.get_view("tok_srv").is_some()
+            eng_retire_http_client(mut st, "tok_srv")
+            assert st.http_resolved_configs.get_view("tok_srv").is_none()
+        }
+    }
+}
