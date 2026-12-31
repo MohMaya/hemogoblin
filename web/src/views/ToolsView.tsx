@@ -17,7 +17,11 @@ import {
 import { motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { SPRING_PILL } from '../lib/motion';
-import { hasBlockingOverlay, stepLinearIndex } from '../lib/keyboardNav';
+import {
+  hasBlockingOverlay,
+  isInteractiveEventTarget,
+  stepLinearIndex,
+} from '../lib/keyboardNav';
 import {
   displayConnectionTitle,
   formatLatencyUs,
@@ -272,7 +276,7 @@ export function ToolsView() {
       if (
         ev.key === 'Enter' &&
         resolvedActiveToolIndex >= 0 &&
-        !(ev.target instanceof HTMLButtonElement)
+        !isInteractiveEventTarget(ev.target)
       ) {
         const tool = filteredTools[resolvedActiveToolIndex];
         if (tool) {
@@ -287,7 +291,7 @@ export function ToolsView() {
       if (
         ev.key === ' ' &&
         resolvedActiveToolIndex >= 0 &&
-        !(ev.target instanceof HTMLButtonElement)
+        !isInteractiveEventTarget(ev.target)
       ) {
         const tool = filteredTools[resolvedActiveToolIndex];
         if (tool && !tool.locked_by_config) {

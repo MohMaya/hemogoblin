@@ -198,7 +198,7 @@ describe('keyboard-first UI wiring regressions', () => {
     expect(src).toContain('footerClassName=');
   });
 
-  test('all four main views guard global key handlers with hasBlockingOverlay', () => {
+  test('all four main views guard global key handlers with hasBlockingOverlay and Space/Enter use isInteractiveEventTarget', () => {
     for (const rel of [
       'views/ConnectionsView.tsx',
       'views/ToolsView.tsx',
@@ -208,5 +208,22 @@ describe('keyboard-first UI wiring regressions', () => {
       const src = readFileSync(resolve(WEB_SRC, rel), 'utf8');
       expect(src).toContain('hasBlockingOverlay(anyOverlayOpen)');
     }
+    for (const rel of [
+      'views/ConnectionsView.tsx',
+      'views/ToolsView.tsx',
+      'views/ClientsView.tsx',
+      'components/AddConnectionModal.tsx',
+    ]) {
+      const src = readFileSync(resolve(WEB_SRC, rel), 'utf8');
+      expect(src).toContain('isInteractiveEventTarget(ev.target)');
+      expect(src).not.toContain('!(ev.target instanceof HTMLButtonElement)');
+    }
+    const navSrc = readFileSync(resolve(WEB_SRC, 'lib/keyboardNav.ts'), 'utf8');
+    expect(navSrc).toContain('[role="switch"]');
+    expect(navSrc).toContain('[role="checkbox"]');
+    expect(navSrc).toContain('[role="radio"]');
+    expect(navSrc).toContain('[role="tab"]');
+    expect(navSrc).toContain('[role="menuitem"]');
+    expect(navSrc).toContain('[role="combobox"]');
   });
 });

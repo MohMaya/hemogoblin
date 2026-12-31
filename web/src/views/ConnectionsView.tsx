@@ -22,6 +22,7 @@ import { SPRING_PILL } from '../lib/motion';
 import {
   buildConnectionsSidebarItems,
   hasBlockingOverlay,
+  isInteractiveEventTarget,
   isMultiAccountGroup,
   stepLinearIndex,
 } from '../lib/keyboardNav';
@@ -367,7 +368,7 @@ export function ConnectionsView() {
       if (
         ev.key === ' ' &&
         selectedAccount &&
-        !(ev.target instanceof HTMLButtonElement)
+        !isInteractiveEventTarget(ev.target)
       ) {
         ev.preventDefault();
         void handleToggleEnabled(selectedAccount, !selectedAccount.enabled);

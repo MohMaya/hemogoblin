@@ -1258,7 +1258,7 @@ priv fn ctrl_filter_client_warnings(raw: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for w in raw {
         if w.contains("points back to the gateway") { continue }
-        if w.starts_with("no '") && w.contains("object found") { continue }
+        if (w.starts_with("no '") || w.contains(": no '")) && w.contains("object found") { continue }
         out.push(w.clone())
     }
     out

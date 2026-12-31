@@ -1,5 +1,13 @@
 import type { ConnectionAccount, ConnectionGroup } from '../types/protocol';
 
+const INTERACTIVE_SELECTOR =
+  'button, a[href], summary, [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [role="combobox"]';
+
+export function isInteractiveEventTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return target.closest(INTERACTIVE_SELECTOR) !== null;
+}
+
 export function hasBlockingOverlay(storeOverlayOpen: boolean): boolean {
   if (storeOverlayOpen) return true;
   if (typeof document === 'undefined') return false;

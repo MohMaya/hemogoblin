@@ -24,7 +24,11 @@ import {
   splitShellArguments,
   type CatalogFilterGroup,
 } from '../lib/format';
-import { stepCatalogIndex, stepLinearIndex } from '../lib/keyboardNav';
+import {
+  isInteractiveEventTarget,
+  stepCatalogIndex,
+  stepLinearIndex,
+} from '../lib/keyboardNav';
 import { EASE_CONTENT, SPRING_PILL } from '../lib/motion';
 import { isEditableEventTarget } from '../lib/selectors';
 import { useAppStore, type AddModalTab } from '../lib/store';
@@ -508,7 +512,7 @@ export function AddConnectionModal() {
     }
 
     if (ev.key === 'Enter' && safeCatalogIndex >= 0) {
-      if (inSearchInput || !(ev.target instanceof HTMLButtonElement)) {
+      if (inSearchInput || !isInteractiveEventTarget(ev.target)) {
         ev.preventDefault();
         const target = allCatalogItems[safeCatalogIndex];
         if (target) activateCatalogConnector(target);
@@ -554,7 +558,7 @@ export function AddConnectionModal() {
         ev.key === 'Enter' &&
         safeImportIndex >= 0 &&
         importingSlug === null &&
-        !(ev.target instanceof HTMLButtonElement)
+        !isInteractiveEventTarget(ev.target)
       ) {
         const target = pendingImportRows[safeImportIndex];
         if (target) {

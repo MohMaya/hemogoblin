@@ -24,7 +24,11 @@ import {
   pluralize,
   shortenHomePath,
 } from '../lib/format';
-import { hasBlockingOverlay, stepLinearIndex } from '../lib/keyboardNav';
+import {
+  hasBlockingOverlay,
+  isInteractiveEventTarget,
+  stepLinearIndex,
+} from '../lib/keyboardNav';
 import { SPRING_PILL } from '../lib/motion';
 import { groupClients, isEditableEventTarget } from '../lib/selectors';
 import { useAppStore } from '../lib/store';
@@ -146,7 +150,7 @@ export function ClientsView() {
       if (
         ev.key === 'Enter' &&
         activeClientSlug !== null &&
-        !(ev.target instanceof HTMLButtonElement)
+        !isInteractiveEventTarget(ev.target)
       ) {
         ev.preventDefault();
         openConnectClientModal(activeClientSlug);
