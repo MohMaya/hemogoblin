@@ -1,0 +1,106 @@
+namespace hemogoblin
+
+/// Public documentation and search connectors.
+pub fn public_docs_connectors() -> Vec<CatalogConnector> {
+    [
+        CatalogConnector {
+            slug: "deepwiki"
+            name: "DeepWiki"
+            category: "developer"
+            description: "Read repository wikis and ask questions about public GitHub repositories."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.deepwiki.com/mcp")
+            auth_hint: "none"
+            docs_url: "https://docs.devin.ai/work-with-devin/deepwiki-mcp"
+        },
+        CatalogConnector {
+            slug: "microsoft-learn"
+            name: "Microsoft Learn"
+            category: "docs"
+            description: "Search and read official Microsoft documentation and find code samples."
+            transport_kind: "http"
+            default_url: .Some("https://learn.microsoft.com/api/mcp")
+            auth_hint: "none"
+            docs_url: "https://learn.microsoft.com/en-us/training/support/mcp"
+        },
+        CatalogConnector {
+            slug: "openai-docs"
+            name: "OpenAI Docs"
+            category: "docs"
+            description: "Search and read OpenAI developer documentation."
+            transport_kind: "http"
+            default_url: .Some("https://developers.openai.com/mcp")
+            auth_hint: "none"
+            docs_url: "https://developers.openai.com/learn/docs-mcp"
+        },
+        CatalogConnector {
+            slug: "exa"
+            name: "Exa"
+            category: "search"
+            description: "Search the web and fetch page content. Free with rate limits."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.exa.ai/mcp")
+            auth_hint: "api_key"
+            setup_hint: .Some("An API key is optional for web search and page fetching.")
+            credential_label: .Some("Exa API key")
+            auth_header: .Some("x-api-key")
+            docs_url: "https://exa.ai/docs/get-started/exa-mcp"
+        },
+        CatalogConnector {
+            slug: "firecrawl"
+            name: "Firecrawl"
+            category: "search"
+            description: "Search the web and extract text from pages and documents."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.firecrawl.dev/v2/mcp")
+            auth_hint: "api_key"
+            auth_header: .Some("Authorization")
+            credential_label: .Some("Firecrawl API key")
+            setup_hint: .Some("Search, scrape and parse have free usage limits. A key unlocks more tools and uses your account credits.")
+            docs_url: "https://github.com/firecrawl/firecrawl-mcp-server"
+        },
+        CatalogConnector {
+            slug: "tavily"
+            name: "Tavily"
+            category: "search"
+            description: "Search the web and extract content from URLs."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.tavily.com/mcp/")
+            auth_hint: "oauth"
+            setup_hint: .Some("Choose a personal or organization account when you sign in. Calls use that account’s credits.")
+            docs_url: "https://docs.tavily.com/documentation/mcp"
+        },
+        CatalogConnector {
+            slug: "perplexity"
+            name: "Perplexity"
+            category: "search"
+            description: "Search the web and research questions with cited answers."
+            transport_kind: "http"
+            default_url: .Some("https://api.perplexity.ai/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Sign in with an admin account for a Perplexity API organization with billing enabled. Calls incur API charges.")
+            docs_url: "https://docs.perplexity.ai/docs/getting-started/integrations/mcp-server"
+        },
+        CatalogConnector {
+            slug: "apify"
+            name: "Apify"
+            category: "browser"
+            description: "Find and run Actors to collect web data and automate tasks."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.apify.com")
+            auth_hint: "oauth"
+            setup_hint: .Some("Review account access at sign-in. Running Actors can incur charges on your Apify account.")
+            docs_url: "https://docs.apify.com/mcp"
+        },
+        CatalogConnector {
+            slug: "aws-knowledge"
+            name: "AWS Knowledge"
+            category: "cloud"
+            description: "Search AWS docs and code samples, and check regional service availability."
+            transport_kind: "http"
+            default_url: .Some("https://knowledge-mcp.global.api.aws")
+            auth_hint: "none"
+            docs_url: "https://github.com/awslabs/mcp/tree/main/src/aws-knowledge-mcp-server"
+        },
+    ]
+}

@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
+import { buildCatalogSetup } from '../lib/catalogSetup';
 import { createMockRawTransport, createRpcClient } from '../lib/rpc';
-import type { PushEvent } from '../types/protocol';
+import type { PushEvent, ServerTransportInput } from '../types/protocol';
 import { RpcClientError } from '../types/protocol';
 
 describe('Mock RPC round-trips across all control-plane workflows', () => {
@@ -126,13 +127,132 @@ describe('Mock RPC round-trips across all control-plane workflows', () => {
     unsub();
   });
 
-  test('settings validation rejects invalid separator and catalog returns 20 connectors', async () => {
+  test('a second catalog account gets its own ID and sign-in link', async () => {
+    const rpc = createRpcClient(createMockRawTransport());
+    const transport: ServerTransportInput = { kind: 'http', url: 'https://mcp.notion.com/mcp' };
+    const request = { name: 'Notion', transport, start_oauth: true };
+    const first = await rpc.call('add_server', { ...request, account: 'Personal' });
+    const second = await rpc.call('add_server', { ...request, account: 'Work' });
+    expect(second.server_id).toBe('notion_2');
+    expect(first.server_id).not.toBe(second.server_id);
+    expect((await rpc.call('get_oauth_link', { server_id: second.server_id })).auth_url)
+      .toBe('https://auth.example.test/authorize?server=notion_2');
+  });
+
+  test('catalog setup preserves folder and masked header settings after reload', async () => {
     const rpc = createRpcClient(createMockRawTransport());
     const { connectors } = await rpc.call('list_catalog', {});
-    expect(connectors.length).toBe(20);
-    expect(connectors.find((c) => c.slug === 'filesystem')?.needs_folder_picker).toBe(true);
-    expect(connectors.find((c) => c.slug === 'sqlite')?.needs_folder_picker).toBe(true);
+    const github = connectors.find((connector) => connector.slug === 'github');
+    const context7 = connectors.find((connector) => connector.slug === 'context7');
+    const exa = connectors.find((connector) => connector.slug === 'exa');
+    const filesystem = connectors.find((connector) => connector.slug === 'filesystem');
+    expect(github).toMatchObject({ auth_hint: 'api_key', auth_header: 'Authorization', credential_required: true });
+    expect(context7).toMatchObject({ auth_hint: 'api_key', auth_header: 'Authorization', credential_required: false });
+    expect(exa).toMatchObject({ auth_hint: 'api_key', auth_header: 'x-api-key', credential_required: false });
+    expect(filesystem).toMatchObject({ transport_kind: 'stdio', needs_folder_picker: true });
+    const slugs = connectors.map((connector) => connector.slug);
+    for (const excluded of ['slack', 'figma', 'google-drive']) expect(slugs).not.toContain(excluded);
+    expect(connectors.find((connector) => connector.slug === 'memory'))
+      .toMatchObject({ needs_folder_picker: true, folder_env: 'MEMORY_FILE_PATH' });
+    expect(connectors.find((connector) => connector.slug === 'git'))
+      .toMatchObject({ needs_folder_picker: true, folder_env: null });
+    expect(connectors.find((connector) => connector.slug === 'postgres'))
+      .toMatchObject({ auth_env_hint: 'DATABASE_URI' });
 
+    const { path: folder } = await rpc.call('pick_folder', {});
+    if (!folder || !github?.default_url || !context7?.default_url || !exa?.default_url ||
+        !filesystem?.default_command || !filesystem.folder_arg_placeholder) {
+      throw new Error('Missing catalog setup defaults');
+    }
+    const sample = 'test fixture';
+    await rpc.call('add_server', {
+      id: 'github_demo',
+      name: github.name,
+      transport: { kind: 'http', url: github.default_url, headers: [{ key: 'Authorization', value: `Bearer ${sample}` }] },
+    });
+    await rpc.call('add_server', {
+      id: 'context7_anonymous',
+      name: context7.name,
+      transport: { kind: 'http', url: context7.default_url },
+    });
+    expect(exa.already_configured).toBe(false);
+    const exaTransport: ServerTransportInput = {
+      kind: 'http',
+      url: exa.default_url,
+      headers: [{ key: 'x-api-key', value: sample }],
+    };
+    expect(await rpc.call('test_server_connection', { transport: exaTransport }))
+      .toMatchObject({ status: 'connected', www_authenticate: null });
+    await rpc.call('add_server', {
+      id: 'research',
+      name: 'Research',
+      transport: exaTransport,
+    });
+    await rpc.call('add_server', {
+      id: 'filesystem_demo',
+      name: filesystem.name,
+      transport: {
+        kind: 'stdio',
+        command: filesystem.default_command,
+        args: filesystem.default_args.map((arg) => arg === filesystem.folder_arg_placeholder ? folder : arg),
+      },
+    });
+    expect((await rpc.call('reload_config', {})).reloaded).toBe(true);
+    expect((await rpc.call('list_catalog', {})).connectors.find((connector) => connector.slug === 'exa'))
+      .toMatchObject({ already_configured: true });
+
+    const { groups } = await rpc.call('list_connections', {});
+    const accounts = groups.flatMap((group) => group.accounts);
+    expect(accounts.find((account) => account.id === 'github_demo')).toMatchObject({
+      auth_kind: 'header_key',
+      auth_status: 'configured',
+      auth_url: null,
+      transport: { headers: [{ key: 'Authorization', value: '••••••••', is_secret: true, masked: true }] },
+    });
+    expect(accounts.find((account) => account.id === 'context7_anonymous')).toMatchObject({
+      auth_kind: 'none', auth_status: 'not_required', auth_url: null,
+    });
+    expect(accounts.find((account) => account.id === 'research')).toMatchObject({
+      auth_kind: 'header_key',
+      auth_status: 'configured',
+      auth_url: null,
+      transport: { headers: [{ key: 'x-api-key', value: '••••••••', is_secret: true, masked: true }] },
+    });
+    expect(accounts.find((account) => account.id === 'filesystem_demo')).toMatchObject({
+      transport: { args: expect.arrayContaining([folder]) },
+    });
+  });
+
+  test('catalog recognizes alternate regional endpoints and masks database configuration', async () => {
+    const rpc = createRpcClient(createMockRawTransport());
+    const { connectors } = await rpc.call('list_catalog', {});
+    const datadog = connectors.find((connector) => connector.slug === 'datadog');
+    const [primary, alternate] = datadog?.endpoints ?? [];
+    if (!primary || !alternate) throw new Error('Missing connector defaults');
+    expect(datadog).toMatchObject({
+      default_url: primary.url,
+      auth_hint: 'api_key',
+      auth_header: 'Authorization',
+      credential_required: true,
+    });
+    expect(await rpc.call('probe_url', { url: alternate.url })).toMatchObject({
+      catalog_slug: 'datadog', requires_oauth: false,
+    });
+    const local = connectors.filter((c) => c.transport_kind === 'stdio' && c.auth_hint === 'api_key');
+    expect(local.map((c) => c.slug)).toEqual(expect.arrayContaining(['postgres', 'mongodb']));
+    for (const connector of local) {
+      const request = buildCatalogSetup(connector, '', 'test fixture', '');
+      if (!request) throw new Error(`Missing setup for ${connector.name}`);
+      const { server_id: id } = await rpc.call('add_server', request);
+      const { groups } = await rpc.call('list_connections', {});
+      expect(groups.flatMap((group) => group.accounts).find((account) => account.id === id)).toMatchObject({
+        transport: { env: [{ key: connector.auth_env_hint, value: '••••••••', is_secret: true, masked: true }] },
+      });
+    }
+  });
+
+  test('settings validation rejects invalid separator', async () => {
+    const rpc = createRpcClient(createMockRawTransport());
     let failed: unknown = null;
     try {
       await rpc.call('update_settings', { separator: 'bad sep' });

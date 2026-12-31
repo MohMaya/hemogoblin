@@ -1,0 +1,143 @@
+namespace hemogoblin
+
+/// Local stdio connectors with explicit launch options and setup requirements.
+pub fn local_connectors() -> Vec<CatalogConnector> {
+    [
+        CatalogConnector {
+            slug: "filesystem"
+            name: "Filesystem"
+            category: "local"
+            description: "Read and search files in a folder you choose."
+            transport_kind: "stdio"
+            default_command: .Some("npx")
+            default_args: ["-y", "@modelcontextprotocol/server-filesystem", "--read-only", "--confine-roots", "<folder>"]
+            auth_hint: "none"
+            needs_folder_picker: true
+            folder_arg_placeholder: .Some("<folder>")
+            setup_hint: .Some("Requires Node.js 24 or later. Choose a folder to grant read-only access.")
+            docs_url: "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem"
+        },
+        CatalogConnector {
+            slug: "playwright"
+            name: "Playwright"
+            category: "browser"
+            description: "Navigate and interact with web pages using accessibility snapshots."
+            transport_kind: "stdio"
+            default_command: .Some("npx")
+            default_args: ["-y", "@playwright/mcp", "--isolated"]
+            auth_hint: "none"
+            setup_hint: .Some("Requires Node.js 20 or later and a supported browser. Starts with a clean profile and discards session data when the browser closes.")
+            docs_url: "https://github.com/microsoft/playwright-mcp"
+        },
+        CatalogConnector {
+            slug: "fetch"
+            name: "Fetch"
+            category: "search"
+            description: "Fetch web pages and convert HTML to Markdown."
+            transport_kind: "stdio"
+            default_command: .Some("uvx")
+            default_args: ["mcp-server-fetch"]
+            auth_hint: "none"
+            setup_hint: .Some("Requires uv and network access. The server requests URLs from this machine, blocks private addresses by default, and respects robots.txt.")
+            docs_url: "https://github.com/modelcontextprotocol/servers/tree/main/src/fetch"
+        },
+        CatalogConnector {
+            slug: "memory"
+            name: "Memory"
+            category: "local"
+            description: "Store and retrieve facts and relationships in a local knowledge graph."
+            transport_kind: "stdio"
+            default_command: .Some("npx")
+            default_args: ["-y", "@modelcontextprotocol/server-memory"]
+            auth_hint: "none"
+            needs_folder_picker: true
+            folder_arg_placeholder: .Some("<folder>")
+            folder_env: .Some("MEMORY_FILE_PATH")
+            setup_hint: .Some("Requires Node.js 24 or later. Choose a private, writable folder to store memory.jsonl.")
+            docs_url: "https://github.com/modelcontextprotocol/servers/tree/main/src/memory"
+        },
+        CatalogConnector {
+            slug: "brave-search"
+            name: "Brave Search"
+            category: "search"
+            description: "Search the web, news, images, and videos through the Brave Search API."
+            transport_kind: "stdio"
+            default_command: .Some("npx")
+            default_args: ["-y", "@brave/brave-search-mcp-server", "--transport", "stdio"]
+            auth_hint: "api_key"
+            auth_env_hint: .Some("BRAVE_API_KEY")
+            credential_label: .Some("Brave Search API key")
+            credential_required: true
+            setup_hint: .Some("Requires Node.js 22 or later and a Brave Search API key. Queries use your Brave Search API plan.")
+            docs_url: "https://github.com/brave/brave-search-mcp-server"
+        },
+        CatalogConnector {
+            slug: "postgres"
+            name: "Postgres"
+            category: "database"
+            description: "Inspect PostgreSQL schemas and run read-only queries in restricted mode."
+            official: false
+            transport_kind: "stdio"
+            default_command: .Some("uvx")
+            default_args: ["postgres-mcp", "--access-mode=restricted"]
+            auth_hint: "api_key"
+            auth_env_hint: .Some("DATABASE_URI")
+            credential_label: .Some("PostgreSQL connection URI")
+            credential_required: true
+            setup_hint: .Some("Requires uv and a reachable PostgreSQL database. Use a connection URI for a read-only role with access only to the data you want to share.")
+            docs_url: "https://github.com/crystaldba/postgres-mcp"
+        },
+        CatalogConnector {
+            slug: "sqlite"
+            name: "SQLite"
+            category: "database"
+            description: "Inspect tables and run read-only queries on an existing SQLite file."
+            official: false
+            transport_kind: "stdio"
+            default_command: .Some("uvx")
+            default_args: ["mcp-sqlite-fm@0.2.1", "--read-only", "--db", "<file>"]
+            auth_hint: "none"
+            file_arg_placeholder: .Some("<file>")
+            setup_hint: .Some("Requires uv and Python 3.12 or later. Choose an existing database file the server can read.")
+            docs_url: "https://pypi.org/project/mcp-sqlite-fm/"
+        },
+        CatalogConnector {
+            slug: "chrome-devtools"
+            name: "Chrome DevTools"
+            category: "browser"
+            description: "Inspect Chrome console messages, network requests, and performance traces."
+            transport_kind: "stdio"
+            default_command: .Some("npx")
+            default_args: ["-y", "chrome-devtools-mcp", "--isolated", "--no-usage-statistics", "--no-performance-crux"]
+            auth_hint: "none"
+            setup_hint: .Some("Requires Node.js LTS and Chrome. Uses a temporary profile with MCP usage statistics and Chrome UX Report lookups disabled.")
+            docs_url: "https://developer.chrome.com/docs/devtools/agents/get-started/configuration/"
+        },
+        CatalogConnector {
+            slug: "git"
+            name: "Git"
+            category: "developer"
+            description: "Inspect Git history and diffs, stage changes, and create commits."
+            transport_kind: "stdio"
+            default_command: .Some("uvx")
+            default_args: ["mcp-server-git", "--repository", "<folder>"]
+            auth_hint: "none"
+            needs_folder_picker: true
+            folder_arg_placeholder: .Some("<folder>")
+            setup_hint: .Some("Requires uv and Git. Choose a trusted repository. Tools can read and change the entire repository, including when you choose a subfolder.")
+            docs_url: "https://github.com/modelcontextprotocol/servers/tree/main/src/git"
+        },
+        CatalogConnector {
+            slug: "time"
+            name: "Time"
+            category: "local"
+            description: "Get the current time and convert times between IANA time zones."
+            transport_kind: "stdio"
+            default_command: .Some("uvx")
+            default_args: ["mcp-server-time"]
+            auth_hint: "none"
+            setup_hint: .Some("Requires uv. Uses this machine's clock and local time zone by default.")
+            docs_url: "https://github.com/modelcontextprotocol/servers/tree/main/src/time"
+        }
+    ]
+}

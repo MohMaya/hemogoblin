@@ -456,7 +456,13 @@ priv fn eng_rebuild_catalog_checked(mut st: GatewayState, context: str) -> bool 
 
 priv fn eng_set_diagnostic(mut st: GatewayState, server_id: str, cause: DiagnosticCause, message: str) {
     let bounded_msg = redact_and_bound(message)
-    let fix = cause.suggested_fix()
+    let fix = if cause == .AuthExpired && st.auth.get_view(server_id) is .Some(auth) && auth.kind == .HeaderKey {
+        "Replace the rejected credential in the connection’s Settings, then retry."
+    } else if cause == .AuthExpired && st.auth.get_view(server_id) is .Some(auth) && auth.kind == .BearerEnv {
+        "Update the bearer token environment variable and restart Hemogoblin."
+    } else {
+        cause.suggested_fix()
+    }
     st.diagnostics.insert(server_id.clone(), ServerDiagnostic {
         cause
         message: bounded_msg.clone()

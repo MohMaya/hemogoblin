@@ -7,6 +7,7 @@ import {
   filterAndSortTools,
   filterConnectionGroups,
   groupClients,
+  resolveConnectionView,
   resolveSelectedActivityEntry,
 } from '../lib/selectors';
 
@@ -28,6 +29,27 @@ describe('Selectors: Connections grouping, Tools, Activity fallback, and Command
       'linear_personal',
       'linear_work',
     ]);
+  });
+
+  test('reopening the stored account overrides a filter without redirecting sign-in', async () => {
+    const rpc = createRpcClient(createMockRawTransport());
+    const { groups } = await rpc.call('list_connections', {});
+    const original = { id: 'linear_work' };
+    const filtered = resolveConnectionView(groups, 'GitHub', original, original);
+    expect(filtered.selectedAccount?.id).toBe('github');
+    const reopened = resolveConnectionView(groups, 'GitHub', { id: 'linear_work' }, original);
+    expect(reopened.search).toBe('');
+    const account = reopened.selectedAccount;
+    if (!account) throw new Error('Missing reopened account');
+    expect(account.account_label).toBe('Work');
+    const { auth_url } = await rpc.call('get_oauth_link', { server_id: account.id });
+    expect(auth_url).toContain('state=mock_work');
+
+    expect(resolveConnectionView(groups, 'no matches', original, original).selectedAccount).toBeNull();
+    expect(resolveConnectionView(groups, '', { id: 'new_account' }, original).selectedAccount).toBeNull();
+    const personal = resolveConnectionView(groups, 'Linear', { id: 'linear_personal' }, original);
+    expect(personal.search).toBe('Linear');
+    expect(personal.selectedAccount?.account_label).toBe('Personal');
   });
 
   test('Tools filtering, descending token sort, and client cap warnings', async () => {

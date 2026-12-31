@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import type { ImportableServerInfo } from '../types/protocol';
 import {
   deriveAccountToolPrefix,
   displayConnectionTitle,
@@ -15,6 +16,8 @@ import {
   prettyJson,
   shortenHomePath,
   smartParseServerInput,
+  joinShellArguments,
+  splitShellArguments,
   stripToolPrefix,
   tokenizeJson,
   validateGatewayHost,
@@ -23,6 +26,11 @@ import {
 } from '../lib/format';
 
 describe('Microcopy and formatting helpers', () => {
+  test('local command edits preserve empty arguments and paths with quotes or spaces', () => {
+    const args = ['--db', "/tmp/My Data/O'Brien.db", '', 'a"b', 'path\\to', 'a\tb', '$HOME'];
+    expect(splitShellArguments(joinShellArguments(args))).toEqual(args);
+  });
+
   test('pluralize handles singular, zero, and plural cleanly', () => {
     expect(pluralize(1, 'tool')).toBe('1 tool');
     expect(pluralize(0, 'tool')).toBe('0 tools');
@@ -170,15 +178,15 @@ describe('Microcopy and formatting helpers', () => {
     );
 
     expect(formatStandaloneSummary([])).toBe('');
-    const makeSrv = (id: string, name: string) => ({
+    const makeSrv = (id: string, name: string): ImportableServerInfo => ({
       id,
       name,
-      transport_kind: 'http' as const,
+      transport_kind: 'http',
       target: 'https://example.com/mcp',
       already_imported: false,
       workspace_bound: false,
       source_path: '/Users/mohmaya/.codex/config.toml',
-      scope: 'global' as const,
+      scope: 'global',
     });
     expect(formatStandaloneSummary([makeSrv('github', 'GitHub')])).toBe(
       '1 standalone server (github)',

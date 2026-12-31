@@ -151,7 +151,8 @@ priv fn disp_return_http_client(
     }
 }
 
-/// Transitions an HTTP server to `.NeedsAuth` immediately on terminal OAuth failure, withdrawing its tools.
+/// Withdraw tools after a terminal authentication failure. Static credentials need replacement,
+/// while OAuth connections can restart browser sign-in.
 priv fn disp_mark_needs_auth(
     eng: GatewayEngine,
     server_id: str,
@@ -163,18 +164,20 @@ priv fn disp_mark_needs_auth(
         if connection != 0u64 && connection_id(st, server_id) != connection {
             return .None
         }
-        let msg = redact_and_bound(reason)
-        st.statuses.insert(server_id.clone(), .NeedsAuth { message: msg.clone() })
-        let acc: Option<str> = match st.auth.get_view(server_id) { .Some(a) => a.account_label.clone(), .None => .None }
-        let issuer: Option<str> = match st.auth.get_view(server_id) { .Some(a) => a.issuer.clone(), .None => .None }
-        st.auth.insert(server_id.clone(), ServerAuthInfo {
-            kind: .OAuth
-            status: .NeedsAuth { reason: msg.clone() }
-            account_label: acc
-            issuer
-            www_authenticate: www_authenticate.clone()
-            last_error: .Some(msg.clone())
-        })
+        let info = st.auth.lookup(server_id) ?? ServerAuthInfo {}
+        let static_auth = info.kind == .HeaderKey || info.kind == .BearerEnv
+        let msg = if static_auth { "The server rejected the configured credential (HTTP 401)." } else { redact_and_bound(reason) }
+        if static_auth {
+            st.statuses.insert(server_id.clone(), .Error { message: msg.clone() })
+            info.status = .Expired { reason: msg.clone() }
+        } else {
+            st.statuses.insert(server_id.clone(), .NeedsAuth { message: msg.clone() })
+            info.kind = .OAuth
+            info.status = .NeedsAuth { reason: msg.clone() }
+        }
+        info.www_authenticate = www_authenticate.clone()
+        info.last_error = .Some(msg.clone())
+        st.auth.insert(server_id.clone(), move info)
         eng_set_diagnostic(mut st, server_id, .AuthExpired, msg)
         eng_retire_http_client(mut st, server_id)
         st.inventories.remove(server_id)

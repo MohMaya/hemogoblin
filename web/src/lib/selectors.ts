@@ -17,6 +17,12 @@ export type ToolFilterChip =
   | 'destructive'
   | 'schema_changed';
 
+// Explicit navigation creates a new selection, even when reopening the same account.
+// Background refreshes retain the current selection and the user's filter.
+export interface ConnectionSelection {
+  readonly id: string;
+}
+
 export interface FilteredConnectionGroups {
   readonly groups: readonly ConnectionGroup[];
   readonly flatAccounts: readonly ConnectionAccount[];
@@ -57,6 +63,26 @@ export function filterConnectionGroups(
     }
   }
   return { groups: matchedGroups, flatAccounts };
+}
+
+export function resolveConnectionView(
+  groups: readonly ConnectionGroup[],
+  query: string,
+  selection: ConnectionSelection | null,
+  previousSelection: ConnectionSelection | null,
+) {
+  const matches = filterConnectionGroups(groups, query);
+  const selected = matches.flatAccounts.find((account) => account.id === selection?.id);
+  if (selection && previousSelection !== selection && !selected && query) {
+    const all = filterConnectionGroups(groups, '');
+    return {
+      search: '',
+      filtered: all,
+      selectedAccount: all.flatAccounts.find((account) => account.id === selection.id) ?? null,
+    };
+  }
+  const fallback = query.trim() || !selection ? matches.flatAccounts[0] : null;
+  return { search: query, filtered: matches, selectedAccount: selected ?? fallback ?? null };
 }
 
 export function filterAndSortTools(

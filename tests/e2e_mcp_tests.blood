@@ -727,6 +727,30 @@ srv.serve_forever()
             reply_prefix: "first"
         })?
 
+        // A rejected static credential must not start an OAuth recovery flow.
+        let keys = GatewayConfig {}
+        let headers: Map<str, str> = Map.new()
+        headers.insert("Authorization", "Bearer wrong")
+        keys.servers.push(ServerConfig {
+            id: "key"
+            name: "Key"
+            transport: .Http { url: up_url.clone(), headers }
+        })
+        let later: Map<str, str> = Map.new()
+        later.insert("Authorization", "Bearer tok-3")
+        keys.servers.push(ServerConfig {
+            id: "later"
+            name: "Later"
+            transport: .Http { url: "$up_url/later", headers: later }
+        })
+        let key_eng = GatewayEngine.new(move keys, .None)?
+        defer key_eng.release()
+        key_eng.connect_server("key")
+        let rejected = key_eng.snapshot_for_http()
+        assert rejected.statuses.lookup("key") is .Some(.Error { .. })
+        assert rejected.auth.get_view("key") is .Some(a) && a.kind == .HeaderKey
+        assert rejected.diagnostics.get_view("key") is .Some(d) && d.suggested_fix.contains("Settings")
+
         // Seed stored OAuth token `tok-1` for `remote`.
         let now_s = now_unix_secs()
         std.sync.Shared.with_mutex(eng.state) { mut st =>
@@ -787,6 +811,16 @@ srv.serve_forever()
         assert snap_dead.statuses.lookup("remote") is .Some(.NeedsAuth { .. })
         assert !snap_dead.routes.tools.contains("remote__ping")
         assert snap_dead.diagnostics.get_view("remote") is .Some(d) && d.cause == .AuthExpired
+
+        // A token can also be revoked after tools have been published.
+        key_eng.connect_server("later")
+        assert key_eng.snapshot_for_http().routes.tools.contains("later__ping")
+        let _ = e2e_http_exchange(up_port, "POST /control HTTP/1.1\r\nHost: 127.0.0.1:$up_port\r\nContent-Type: application/json\r\nContent-Length: ${ctrl_401.len()}\r\nConnection: close\r\n\r\n$ctrl_401")?
+        assert key_eng.dispatch_tool_call(.Http, "later__ping", "{}").is_error()
+        let revoked = key_eng.snapshot_for_http()
+        assert !revoked.routes.tools.contains("later__ping")
+        assert revoked.statuses.lookup("later") is .Some(.Error { .. })
+        assert revoked.auth.get_view("later") is .Some(a) && a.kind == .HeaderKey
     }
 }
 

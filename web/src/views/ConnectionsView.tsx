@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { catalogForUrl, catalogHeaders } from '../lib/catalogSetup';
 import { SPRING_PILL } from '../lib/motion';
 import {
   buildConnectionsSidebarItems,
@@ -31,12 +32,13 @@ import {
   displayConnectionTitle,
   formatAuthKind,
   formatLatencyUs,
+  joinShellArguments,
   formatServerStatus,
   formatTokens,
   pluralize,
   splitShellArguments,
 } from '../lib/format';
-import { filterConnectionGroups, isEditableEventTarget } from '../lib/selectors';
+import { isEditableEventTarget, resolveConnectionView } from '../lib/selectors';
 import { useAppStore } from '../lib/store';
 import type {
   ConnectionAccount,
@@ -143,8 +145,9 @@ export function ConnectionsView() {
   const {
     rpc,
     connectionGroups,
+    catalog,
     toolsData,
-    selectedConnectionId,
+    connectionSelection,
     selectedConnectionSubtab,
     openConnection,
     setSelectedConnectionSubtab,
@@ -158,7 +161,8 @@ export function ConnectionsView() {
     copyWithToast,
   } = useAppStore();
 
-  const [search, setSearch] = useState('');
+  const [query, setSearch] = useState('');
+  const [previousSelection, setPreviousSelection] = useState(connectionSelection);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const sidebarItemRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const [stderrOpen, setStderrOpen] = useState(false);
@@ -188,10 +192,15 @@ export function ConnectionsView() {
   const [renamePrefixDirty, setRenamePrefixDirty] = useState(false);
   const [renaming, setRenaming] = useState(false);
 
-  const filtered = useMemo(
-    () => filterConnectionGroups(connectionGroups, search),
-    [connectionGroups, search],
+  const { search, filtered, selectedAccount } = useMemo(
+    () => resolveConnectionView(connectionGroups, query, connectionSelection, previousSelection),
+    [connectionGroups, query, connectionSelection, previousSelection],
   );
+
+  if (previousSelection !== connectionSelection) {
+    setPreviousSelection(connectionSelection);
+    if (search !== query) setSearch(search);
+  }
 
   const hasMultiGroup = useMemo(
     () =>
@@ -202,20 +211,6 @@ export function ConnectionsView() {
       ),
     [filtered.groups],
   );
-
-  const selectedAccount = useMemo(() => {
-    const inFiltered = filtered.flatAccounts.find((a) => a.id === selectedConnectionId);
-    if (inFiltered) return inFiltered;
-    if (search.trim().length > 0 && filtered.flatAccounts.length > 0) {
-      return filtered.flatAccounts[0] ?? null;
-    }
-    for (const g of connectionGroups) {
-      for (const a of g.accounts) {
-        if (a.id === selectedConnectionId) return a;
-      }
-    }
-    return filtered.flatAccounts[0] ?? null;
-  }, [connectionGroups, selectedConnectionId, filtered.flatAccounts, search]);
 
   const selectedGroup: ConnectionGroup | null = useMemo(() => {
     if (!selectedAccount) return null;
@@ -288,7 +283,7 @@ export function ConnectionsView() {
     } else {
       setDraftUrl('');
       setDraftCommand(selectedAccount.transport.command);
-      setDraftArgs(selectedAccount.transport.args.join(' '));
+      setDraftArgs(joinShellArguments(selectedAccount.transport.args));
       setDraftCwd(selectedAccount.transport.cwd ?? '');
       setRepairCmd(selectedAccount.transport.command);
     }
@@ -649,13 +644,10 @@ export function ConnectionsView() {
     if (acct.transport.kind === 'http') {
       const nextUrl = draftUrl.trim();
       if (!nextUrl) return;
-      const headersInput: readonly SecretEntryInput[] =
-        overrideHeaders ??
-        acct.transport.headers.map((h) => ({
-          key: h.key,
-          value: h.value,
-          masked: h.masked,
-        }));
+      if (!overrideHeaders && nextUrl === acct.transport.url) return;
+      const headersInput = overrideHeaders
+        ? catalogHeaders(catalog, nextUrl, overrideHeaders, acct.transport.headers)
+        : acct.transport.headers.map(({ key, value, masked }) => ({ key, value, masked }));
       void commitServerPatch(acct, {
         id: acct.id,
         transport: {
@@ -671,8 +663,10 @@ export function ConnectionsView() {
     } else {
       const nextCmd = draftCommand.trim();
       if (!nextCmd) return;
-      const nextArgs = splitShellArguments(draftArgs);
+      const unchangedArgs = draftArgs === joinShellArguments(acct.transport.args);
+      const nextArgs = unchangedArgs ? acct.transport.args : splitShellArguments(draftArgs);
       const nextCwd = (overrideCwd ?? draftCwd).trim() || null;
+      if (!overrideEnv && unchangedArgs && nextCmd === acct.transport.command && nextCwd === acct.transport.cwd) return;
       const envInput: readonly SecretEntryInput[] =
         overrideEnv ??
         acct.transport.env.map((e) => ({
@@ -1203,7 +1197,7 @@ export function ConnectionsView() {
                       ? selectedAccount.transport.url
                       : `${selectedAccount.transport.command}${
                           selectedAccount.transport.args.length > 0
-                            ? ` ${selectedAccount.transport.args.join(' ')}`
+                            ? ` ${joinShellArguments(selectedAccount.transport.args)}`
                             : ''
                         }`;
                   const endpointLabel =
@@ -1729,6 +1723,11 @@ export function ConnectionsView() {
                           <div className="mb-1.5 type-meta font-medium text-ink-secondary">
                             HTTP headers &amp; secrets
                           </div>
+                          {catalogForUrl(catalog, selectedAccount.transport.url)?.auth_header === 'Authorization' && (
+                            <p className="mb-2 type-meta text-ink-muted">
+                              To replace a token, paste the new value. Hemogoblin adds the Bearer prefix.
+                            </p>
+                          )}
                           <KeyValueEditor
                             entries={selectedAccount.transport.headers}
                             keyPlaceholder="Header name"
@@ -2046,11 +2045,22 @@ export function ConnectionsView() {
           </div>
         ) : (
           <div className="hemo-dot-canvas flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-            <p className="type-body text-ink-secondary">No connections configured yet.</p>
-            <Button variant="primary" size="sm" onClick={() => openAddModal('catalog')}>
-              <Plus size={14} aria-hidden="true" />
-              <span>Add your first connection</span>
-            </Button>
+            {search.trim() ? (
+              <>
+                <p className="type-body text-ink-secondary">No matching connections.</p>
+                <Button variant="secondary" size="sm" onClick={() => setSearch('')}>Clear filter</Button>
+              </>
+            ) : connectionGroups.length > 0 ? (
+              <p className="type-body text-ink-secondary">Select a connection to see its details.</p>
+            ) : (
+              <>
+                <p className="type-body text-ink-secondary">No connections configured yet.</p>
+                <Button variant="primary" size="sm" onClick={() => openAddModal('catalog')}>
+                  <Plus size={14} aria-hidden="true" />
+                  <span>Add your first connection</span>
+                </Button>
+              </>
+            )}
           </div>
         )}
       </div>

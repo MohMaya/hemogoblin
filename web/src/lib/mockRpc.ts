@@ -2,7 +2,6 @@ import type {
   ActivityEntry,
   AttentionItem,
   BootstrapResult,
-  CatalogConnector,
   ClientInfo,
   ClientSession,
   ClientSlug,
@@ -18,10 +17,14 @@ import type {
   RpcMethod,
   RpcResponseEnvelope,
   SecretEntry,
+  SecretEntryInput,
   ServerTransport,
   ServerTransportInput,
   ToolItem,
 } from '../types/protocol';
+import catalog from './catalog.json';
+import { catalogForUrl } from './catalogSetup';
+import { decodeListCatalogResult } from './decoders';
 import {
   formatLatencyUs,
   prettyJson,
@@ -82,370 +85,20 @@ interface UndoEntry {
   readonly restore: () => void;
 }
 
-const OFFICIAL_CATALOG: readonly Omit<CatalogConnector, 'already_configured'>[] = [
-  {
-    slug: 'linear',
-    name: 'Linear',
-    category: 'issue-tracking',
-    description: 'Search issues, update cycles, triage bugs, and manage projects directly.',
-    icon_slug: 'linear',
-    official: true,
-    verified_url: 'https://mcp.linear.app/mcp',
-    transport_kind: 'http',
-    default_url: 'https://mcp.linear.app/mcp',
-    default_command: null,
-    default_args: [],
-    auth_hint: 'oauth',
-    auth_env_hint: null,
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://linear.app/docs/mcp',
-  },
-  {
-    slug: 'github',
-    name: 'GitHub',
-    category: 'developer',
-    description: 'Inspect pull requests, search code, review diffs, and manage issues.',
-    icon_slug: 'github',
-    official: true,
-    verified_url: 'https://api.githubcopilot.com/mcp/',
-    transport_kind: 'http',
-    default_url: 'https://api.githubcopilot.com/mcp/',
-    default_command: null,
-    default_args: [],
-    auth_hint: 'oauth',
-    auth_env_hint: null,
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://github.com/github/github-mcp-server',
-  },
-  {
-    slug: 'notion',
-    name: 'Notion',
-    category: 'docs',
-    description: 'Search workspace pages, read specs, and append structured updates.',
-    icon_slug: 'notion',
-    official: true,
-    verified_url: 'https://mcp.notion.com/mcp',
-    transport_kind: 'http',
-    default_url: 'https://mcp.notion.com/mcp',
-    default_command: null,
-    default_args: [],
-    auth_hint: 'oauth',
-    auth_env_hint: null,
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://developers.notion.com/docs/mcp',
-  },
-  {
-    slug: 'slack',
-    name: 'Slack',
-    category: 'communication',
-    description: 'Read channels, search threads, and summarize team discussions.',
-    icon_slug: 'slack',
-    official: true,
-    verified_url: 'https://mcp.slack.com/mcp',
-    transport_kind: 'http',
-    default_url: 'https://mcp.slack.com/mcp',
-    default_command: null,
-    default_args: [],
-    auth_hint: 'oauth',
-    auth_env_hint: null,
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://api.slack.com/mcp',
-  },
-  {
-    slug: 'figma',
-    name: 'Figma',
-    category: 'design',
-    description: 'Inspect frames, design tokens, component hierarchy, and variables.',
-    icon_slug: 'figma',
-    official: true,
-    verified_url: 'https://mcp.figma.com/mcp',
-    transport_kind: 'http',
-    default_url: 'https://mcp.figma.com/mcp',
-    default_command: null,
-    default_args: [],
-    auth_hint: 'oauth',
-    auth_env_hint: null,
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://help.figma.com',
-  },
-  {
-    slug: 'sentry',
-    name: 'Sentry',
-    category: 'observability',
-    description: 'Inspect production stack traces, release health, and issue regressions.',
-    icon_slug: 'sentry',
-    official: true,
-    verified_url: 'https://mcp.sentry.dev/mcp',
-    transport_kind: 'http',
-    default_url: 'https://mcp.sentry.dev/mcp',
-    default_command: null,
-    default_args: [],
-    auth_hint: 'oauth',
-    auth_env_hint: null,
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://docs.sentry.io/product/sentry-mcp/',
-  },
-  {
-    slug: 'stripe',
-    name: 'Stripe',
-    category: 'payments',
-    description: 'Query customers, invoices, subscriptions, and payment intents safely.',
-    icon_slug: 'stripe',
-    official: true,
-    verified_url: 'https://mcp.stripe.com',
-    transport_kind: 'http',
-    default_url: 'https://mcp.stripe.com',
-    default_command: null,
-    default_args: [],
-    auth_hint: 'oauth',
-    auth_env_hint: null,
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://docs.stripe.com/mcp',
-  },
-  {
-    slug: 'supabase',
-    name: 'Supabase',
-    category: 'database',
-    description: 'Inspect schemas, run read queries, check migrations, and review logs.',
-    icon_slug: 'supabase',
-    official: true,
-    verified_url: 'https://mcp.supabase.com/mcp',
-    transport_kind: 'http',
-    default_url: 'https://mcp.supabase.com/mcp',
-    default_command: null,
-    default_args: [],
-    auth_hint: 'oauth',
-    auth_env_hint: null,
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://supabase.com/docs/guides/getting-started/mcp',
-  },
-  {
-    slug: 'cloudflare',
-    name: 'Cloudflare',
-    category: 'cloud',
-    description: 'Inspect Workers, KV namespaces, D1 databases, and deployment logs.',
-    icon_slug: 'cloudflare',
-    official: true,
-    verified_url: 'https://mcp.cloudflare.com/mcp',
-    transport_kind: 'http',
-    default_url: 'https://mcp.cloudflare.com/mcp',
-    default_command: null,
-    default_args: [],
-    auth_hint: 'oauth',
-    auth_env_hint: null,
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://developers.cloudflare.com/agents/model-context-protocol/',
-  },
-  {
-    slug: 'context7',
-    name: 'Context7',
-    category: 'docs',
-    description: 'Fetch up-to-date library documentation and version-accurate API references.',
-    icon_slug: 'context7',
-    official: true,
-    verified_url: 'https://mcp.context7.com/mcp',
-    transport_kind: 'http',
-    default_url: 'https://mcp.context7.com/mcp',
-    default_command: null,
-    default_args: [],
-    auth_hint: 'none',
-    auth_env_hint: null,
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://context7.com',
-  },
-  {
-    slug: 'filesystem',
-    name: 'Filesystem',
-    category: 'local',
-    description: 'Scoped local file reading, search, and edits inside folders you choose.',
-    icon_slug: 'filesystem',
-    official: true,
-    verified_url: null,
-    transport_kind: 'stdio',
-    default_url: null,
-    default_command: 'npx',
-    default_args: ['-y', '@modelcontextprotocol/server-filesystem', '<folder>'],
-    auth_hint: 'none',
-    auth_env_hint: null,
-    needs_folder_picker: true,
-    folder_arg_placeholder: '<folder>',
-    docs_url: 'https://github.com/modelcontextprotocol/servers',
-  },
-  {
-    slug: 'postgres',
-    name: 'Postgres',
-    category: 'database',
-    description: 'Inspect tables and run read-only SQL queries against a Postgres database.',
-    icon_slug: 'postgres',
-    official: true,
-    verified_url: null,
-    transport_kind: 'stdio',
-    default_url: null,
-    default_command: 'npx',
-    default_args: ['-y', '@modelcontextprotocol/server-postgres'],
-    auth_hint: 'api_key',
-    auth_env_hint: 'POSTGRES_URL',
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://github.com/modelcontextprotocol/servers',
-  },
-  {
-    slug: 'sqlite',
-    name: 'SQLite',
-    category: 'database',
-    description: 'Query and inspect local SQLite databases without leaving your editor.',
-    icon_slug: 'sqlite',
-    official: true,
-    verified_url: null,
-    transport_kind: 'stdio',
-    default_url: null,
-    default_command: 'uvx',
-    default_args: ['mcp-server-sqlite', '--db-path', '<folder>'],
-    auth_hint: 'none',
-    auth_env_hint: null,
-    needs_folder_picker: true,
-    folder_arg_placeholder: '<folder>',
-    docs_url: 'https://github.com/modelcontextprotocol/servers',
-  },
-  {
-    slug: 'playwright',
-    name: 'Playwright',
-    category: 'browser',
-    description: 'Automate headless or visible browsers, capture snapshots, and verify UI.',
-    icon_slug: 'playwright',
-    official: true,
-    verified_url: null,
-    transport_kind: 'stdio',
-    default_url: null,
-    default_command: 'npx',
-    default_args: ['-y', '@playwright/mcp@latest'],
-    auth_hint: 'none',
-    auth_env_hint: null,
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://github.com/microsoft/playwright-mcp',
-  },
-  {
-    slug: 'fetch',
-    name: 'Fetch',
-    category: 'browser',
-    description: 'Fetch web pages and convert HTML documentation into clean Markdown.',
-    icon_slug: 'fetch',
-    official: true,
-    verified_url: null,
-    transport_kind: 'stdio',
-    default_url: null,
-    default_command: 'uvx',
-    default_args: ['mcp-server-fetch'],
-    auth_hint: 'none',
-    auth_env_hint: null,
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://github.com/modelcontextprotocol/servers',
-  },
-  {
-    slug: 'memory',
-    name: 'Memory',
-    category: 'local',
-    description: 'Lightweight local knowledge graph for persistent facts across sessions.',
-    icon_slug: 'memory',
-    official: true,
-    verified_url: null,
-    transport_kind: 'stdio',
-    default_url: null,
-    default_command: 'npx',
-    default_args: ['-y', '@modelcontextprotocol/server-memory'],
-    auth_hint: 'none',
-    auth_env_hint: null,
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://github.com/modelcontextprotocol/servers',
-  },
-  {
-    slug: 'brave-search',
-    name: 'Brave Search',
-    category: 'search',
-    description: 'Private web and local search powered by the Brave Search API.',
-    icon_slug: 'brave-search',
-    official: true,
-    verified_url: null,
-    transport_kind: 'stdio',
-    default_url: null,
-    default_command: 'npx',
-    default_args: ['-y', '@modelcontextprotocol/server-brave-search'],
-    auth_hint: 'api_key',
-    auth_env_hint: 'BRAVE_API_KEY',
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://github.com/modelcontextprotocol/servers',
-  },
-  {
-    slug: 'atlassian',
-    name: 'Atlassian / Jira',
-    category: 'issue-tracking',
-    description: 'Search Jira issues, sprint boards, and Confluence docs with OAuth.',
-    icon_slug: 'atlassian',
-    official: true,
-    verified_url: 'https://mcp.atlassian.com/v1/sse',
-    transport_kind: 'http',
-    default_url: 'https://mcp.atlassian.com/v1/sse',
-    default_command: null,
-    default_args: [],
-    auth_hint: 'oauth',
-    auth_env_hint: null,
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://support.atlassian.com/mcp',
-  },
-  {
-    slug: 'google-drive',
-    name: 'Google Drive',
-    category: 'docs',
-    description: 'Search documents, spreadsheets, and shared folders in Google Drive.',
-    icon_slug: 'google-drive',
-    official: true,
-    verified_url: null,
-    transport_kind: 'stdio',
-    default_url: null,
-    default_command: 'npx',
-    default_args: ['-y', '@modelcontextprotocol/server-gdrive'],
-    auth_hint: 'oauth',
-    auth_env_hint: null,
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://github.com/modelcontextprotocol/servers',
-  },
-  {
-    slug: 'datadog',
-    name: 'Datadog',
-    category: 'observability',
-    description: 'Query metrics, monitors, APM traces, and incident timelines.',
-    icon_slug: 'datadog',
-    official: true,
-    verified_url: 'https://mcp.datadoghq.com/mcp',
-    transport_kind: 'http',
-    default_url: 'https://mcp.datadoghq.com/mcp',
-    default_command: null,
-    default_args: [],
-    auth_hint: 'oauth',
-    auth_env_hint: null,
-    needs_folder_picker: false,
-    folder_arg_placeholder: null,
-    docs_url: 'https://docs.datadoghq.com',
-  },
-];
+const OFFICIAL_CATALOG = decodeListCatalogResult(catalog).connectors;
 
-function toSecretEntries(inputs: readonly { readonly key: string; readonly value: string; readonly masked?: boolean }[] | undefined, existing: readonly SecretEntry[]): SecretEntry[] {
+function readSecretInputs(value: unknown): SecretEntryInput[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value
+    .filter((entry): entry is Record<string, unknown> => typeof entry === 'object' && entry !== null)
+    .map((entry) => ({
+      key: String(entry.key ?? ''),
+      value: String(entry.value ?? ''),
+      masked: Boolean(entry.masked),
+    }));
+}
+
+function toSecretEntries(inputs: readonly SecretEntryInput[] | undefined, existing: readonly SecretEntry[]): SecretEntry[] {
   if (!inputs) return [...existing];
   const existingMap = new Map<string, SecretEntry>();
   for (const item of existing) {
@@ -458,7 +111,7 @@ function toSecretEntries(inputs: readonly { readonly key: string; readonly value
       if (entry.masked && prev) {
         return prev;
       }
-      const isSecret = /token|key|secret|auth|pass/i.test(entry.key);
+      const isSecret = /token|key|secret|auth|pass|cookie|database_uri|database_url|connection_string|dsn/i.test(entry.key);
       return {
         key: entry.key.trim(),
         value: isSecret ? '••••••••' : entry.value,
@@ -699,20 +352,20 @@ export function createMockRpcTransport(): MockRpcHandle {
         bearer_env: null,
         oauth_client_id: null,
         oauth_client_secret_env: null,
-        oauth_scopes: ['repo', 'read:org'],
+        oauth_scopes: [],
         oauth_client_metadata_url: null,
         oauth_redirect_port: null,
       },
       status: 'connected',
       statusMessage: null,
       missingCommand: false,
-      authKind: 'oauth',
-      authStatus: 'authenticated',
+      authKind: 'header_key',
+      authStatus: 'configured',
       authUrl: null,
-      authScope: 'repo read:org',
-      authIssuer: 'https://github.com',
-      authExpiresAtSecs: Math.floor(now / 1000) + 43200,
-      authHasRefreshToken: true,
+      authScope: null,
+      authIssuer: null,
+      authExpiresAtSecs: null,
+      authHasRefreshToken: false,
       authLastError: null,
       diagnosticCause: 'none',
       diagnosticLabel: null,
@@ -2523,10 +2176,8 @@ export function createMockRpcTransport(): MockRpcHandle {
         } catch {
           return err('validation_error', 'Enter a valid http:// or https:// URL.', 'url');
         }
-        const catalogMatch = OFFICIAL_CATALOG.find(
-          (c) => c.default_url !== null && url.toLowerCase().startsWith(c.default_url.toLowerCase().replace(/\/$/, '')),
-        );
-        const requiresOauth = catalogMatch ? catalogMatch.auth_hint === 'oauth' : !url.includes('context7');
+        const catalogMatch = catalogForUrl(OFFICIAL_CATALOG, url);
+        const requiresOauth = !catalogMatch || catalogMatch.auth_hint === 'oauth';
         const derivedId = catalogMatch ? catalogMatch.slug : slugifyIdentifier(hostLabel);
         return ok({
           url,
@@ -2567,32 +2218,36 @@ export function createMockRpcTransport(): MockRpcHandle {
             www_authenticate: null,
           });
         }
+        const url = isHttp && 'url' in tr && typeof tr.url === 'string' ? tr.url : '';
+        const connector = catalogForUrl(OFFICIAL_CATALOG, url);
+        const requiresOauth = isHttp && (!connector || connector.auth_hint === 'oauth');
         return ok({
           ok: true,
-          status: isHttp ? 'needs_auth' : 'connected',
-          tool_count: isHttp ? 0 : 8,
-          resource_count: isHttp ? 0 : 2,
+          status: requiresOauth ? 'needs_auth' : 'connected',
+          tool_count: requiresOauth ? 0 : 8,
+          resource_count: requiresOauth ? 0 : 2,
           prompt_count: 0,
           latency_us: isHttp ? 42_500 : 8_400,
           protocol_version: '2025-03-26',
-          diagnostic_cause: isHttp ? 'auth_expired' : 'none',
-          message: isHttp
+          diagnostic_cause: requiresOauth ? 'auth_expired' : 'none',
+          message: requiresOauth
             ? 'Server reachable. Sign in with OAuth after adding to discover tools.'
             : 'Connected cleanly and discovered 8 tools in 8.4 ms.',
-          suggested_fix: isHttp ? 'Click Add & sign in to complete OAuth in your browser.' : null,
-          www_authenticate: isHttp ? 'Bearer realm="mcp"' : null,
+          suggested_fix: requiresOauth ? 'Click Add & sign in to complete OAuth in your browser.' : null,
+          www_authenticate: requiresOauth ? 'Bearer realm="mcp"' : null,
         });
       }
 
       case 'add_server': {
         const name = String(paramsObj.name ?? '').trim();
         if (!name) return err('validation_error', 'Enter a connection name.', 'name');
-        const id =
-          typeof paramsObj.id === 'string' && paramsObj.id.trim().length > 0
-            ? slugifyIdentifier(paramsObj.id)
-            : slugifyIdentifier(name);
-        if (servers.some((s) => s.id === id)) {
-          return err('conflict', `A connection with ID "${id}" already exists.`, 'id');
+        const explicit = typeof paramsObj.id === 'string' ? paramsObj.id.trim() : '';
+        const base = slugifyIdentifier(explicit || name);
+        let id = base;
+        let suffix = 2;
+        while (servers.some((s) => s.id === id)) {
+          if (explicit) return err('conflict', `A connection with ID "${id}" already exists.`, 'id');
+          id = `${base}_${suffix++}`;
         }
         const rawTransport = paramsObj.transport;
         if (typeof rawTransport !== 'object' || rawTransport === null || !('kind' in rawTransport)) {
@@ -2601,7 +2256,12 @@ export function createMockRpcTransport(): MockRpcHandle {
         const trObj: Record<string, unknown> = Object.fromEntries(Object.entries(rawTransport));
         const input: ServerTransportInput =
           trObj.kind === 'http'
-            ? { kind: 'http', url: String(trObj.url ?? '') }
+            ? {
+                kind: 'http',
+                url: String(trObj.url ?? ''),
+                headers: readSecretInputs(trObj.headers),
+                bearer_env: typeof trObj.bearer_env === 'string' ? trObj.bearer_env : null,
+              }
             : {
                 kind: 'stdio',
                 command: String(trObj.command ?? ''),
@@ -2609,27 +2269,42 @@ export function createMockRpcTransport(): MockRpcHandle {
                   ? trObj.args.filter((v): v is string => typeof v === 'string')
                   : [],
                 cwd: typeof trObj.cwd === 'string' ? trObj.cwd : null,
+                env: readSecretInputs(trObj.env),
               };
         const undoLabel = `Add ${name}`;
         pushUndo(undoLabel);
-        const startOauth = Boolean(paramsObj.start_oauth);
-        const isHttp = input.kind === 'http';
+        const transport = transportFromInput(input);
+        const isHttp = transport.kind === 'http';
+        const connector = isHttp ? catalogForUrl(OFFICIAL_CATALOG, transport.url) : undefined;
+        const startOauth = isHttp && Boolean(paramsObj.start_oauth) && (!connector || connector.auth_hint === 'oauth');
+        let authKind: ConnectionAccount['auth_kind'] = 'none';
+        let authStatus: ConnectionAccount['auth_status'] = 'not_required';
+        if (startOauth) {
+          authKind = 'oauth';
+          authStatus = 'authorizing';
+        } else if (isHttp && transport.bearer_env) {
+          authKind = 'bearer_env';
+          authStatus = 'configured';
+        } else if (isHttp && transport.headers.some((header) => header.is_secret)) {
+          authKind = 'header_key';
+          authStatus = 'configured';
+        }
         servers.push({
           id,
           name,
-          groupKey: slugifyIdentifier(name),
-          iconSlug: slugifyIdentifier(name),
+          groupKey: connector?.slug ?? slugifyIdentifier(name),
+          iconSlug: connector?.icon_slug ?? slugifyIdentifier(name),
           accountLabel: typeof paramsObj.account === 'string' && paramsObj.account.trim() ? paramsObj.account.trim() : null,
           customPrefix: typeof paramsObj.prefix === 'string' ? paramsObj.prefix : null,
           enabled: paramsObj.enabled !== false,
           autoRestart: paramsObj.auto_restart !== false,
           lazyStart: Boolean(paramsObj.lazy_start),
-          transport: transportFromInput(input),
+          transport,
           status: startOauth ? 'authorizing' : 'connected',
           statusMessage: null,
           missingCommand: false,
-          authKind: isHttp ? 'oauth' : 'none',
-          authStatus: startOauth ? 'authorizing' : isHttp ? 'authenticated' : 'not_required',
+          authKind,
+          authStatus,
           authUrl: startOauth ? `https://auth.example.test/authorize?server=${id}` : null,
           authScope: null,
           authIssuer: null,
@@ -2709,15 +2384,7 @@ export function createMockRpcTransport(): MockRpcHandle {
               {
                 kind: 'http',
                 url: String(tObj.url ?? ''),
-                headers: Array.isArray(tObj.headers)
-                  ? tObj.headers
-                      .filter((h): h is Record<string, unknown> => typeof h === 'object' && h !== null)
-                      .map((h) => ({
-                        key: String(h.key ?? ''),
-                        value: String(h.value ?? ''),
-                        masked: Boolean(h.masked),
-                      }))
-                  : undefined,
+                headers: readSecretInputs(tObj.headers),
               },
               srv.transport,
             );
@@ -2730,15 +2397,7 @@ export function createMockRpcTransport(): MockRpcHandle {
                   ? tObj.args.filter((v): v is string => typeof v === 'string')
                   : [],
                 cwd: typeof tObj.cwd === 'string' ? tObj.cwd : null,
-                env: Array.isArray(tObj.env)
-                  ? tObj.env
-                      .filter((e): e is Record<string, unknown> => typeof e === 'object' && e !== null)
-                      .map((e) => ({
-                        key: String(e.key ?? ''),
-                        value: String(e.value ?? ''),
-                        masked: Boolean(e.masked),
-                      }))
-                  : undefined,
+                env: readSecretInputs(tObj.env),
               },
               srv.transport,
             );
@@ -3150,17 +2809,27 @@ export function createMockRpcTransport(): MockRpcHandle {
       }
 
       case 'list_catalog': {
-        const configuredSlugs = new Set(servers.map((s) => s.groupKey));
         return ok({
-          connectors: OFFICIAL_CATALOG.map((c) => ({
-            ...c,
-            already_configured: configuredSlugs.has(c.slug) || configuredSlugs.has(c.icon_slug),
+          connectors: OFFICIAL_CATALOG.map((connector) => ({
+            ...connector,
+            already_configured: servers.some(({ transport }) => {
+              if (transport.kind === 'http') return catalogForUrl(OFFICIAL_CATALOG, transport.url) === connector;
+              const pkg = connector.default_args.find(
+                (arg) => !arg.startsWith('-') && !arg.includes('=') && arg !== 'npx',
+              );
+              return transport.command === connector.default_command && !!pkg && transport.args.includes(pkg);
+            }),
           })),
         });
       }
 
       case 'pick_folder':
-        return ok({ cancelled: false, path: '/Users/demo/Projects/workspace' });
+        return ok({
+          cancelled: false,
+          path: paramsObj.choose_file === true
+            ? '/Users/demo/Projects/workspace/example.sqlite'
+            : '/Users/demo/Projects/workspace',
+        });
 
       case 'open_external':
         return ok({ opened: true });

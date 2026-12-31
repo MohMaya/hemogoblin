@@ -2682,14 +2682,17 @@ int64_t hemo_macos_pick_folder(
     size_t title_len,
     const uint8_t *default_path,
     size_t default_len,
+    int32_t choose_file,
     uint8_t *out_buf,
     size_t out_cap
 ) {
     if (!out_buf || out_cap == 0) return -2;
     @autoreleasepool {
+        BOOL chooseFile = choose_file != 0;
+        NSString *defaultTitle = chooseFile ? @"Choose file" : @"Choose folder";
         NSString *titleStr = (title && title_len > 0)
             ? [[NSString alloc] initWithBytes:title length:title_len encoding:NSUTF8StringEncoding]
-            : @"Choose folder";
+            : defaultTitle;
         NSString *defStr = (default_path && default_len > 0)
             ? [[NSString alloc] initWithBytes:default_path length:default_len encoding:NSUTF8StringEncoding]
             : nil;
@@ -2697,12 +2700,13 @@ int64_t hemo_macos_pick_folder(
         hemo_on_main_sync(^{
             @autoreleasepool {
                 NSOpenPanel *panel = [NSOpenPanel openPanel];
-                panel.title = titleStr ?: @"Choose folder";
+                panel.title = titleStr ?: defaultTitle;
                 panel.prompt = @"Select";
-                panel.canChooseFiles = NO;
-                panel.canChooseDirectories = YES;
+                panel.canChooseFiles = chooseFile;
+                panel.canChooseDirectories = !chooseFile;
+                panel.treatsFilePackagesAsDirectories = chooseFile;
                 panel.allowsMultipleSelection = NO;
-                panel.canCreateDirectories = YES;
+                panel.canCreateDirectories = !chooseFile;
                 if (defStr.length > 0) {
                     panel.directoryURL = [NSURL fileURLWithPath:defStr];
                 }

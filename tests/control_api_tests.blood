@@ -66,10 +66,29 @@ priv fn test_make_http_req(raw: str) -> http.Request fails { http.Rejected } {
 }
 
 // ============================================================================
-// 1. Official Catalog (Top 20 Verified MCP Connectors)
+// 1. Connector catalog
 // ============================================================================
 
-test "list_catalog returns all 20 official connectors with folder picker flags and configured state" {
+// Regenerate the development UI fixture from the same RPC the desktop app consumes.
+// HEMO_UPDATE_CATALOG=1 blood test -k "catalog fixture"
+test "catalog fixture matches the gateway response for an empty configuration" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let eng = GatewayEngine.new(GatewayConfig {}, .None)?
+        defer eng.release()
+        let raw = test_ctrl_raw(eng, test_make_runtime(""), "list_catalog")
+        let doc = std.json.Doc.parse(raw)?
+        let result = jget(doc.root(), "result")?
+        let expected = std.json.format_pretty(result.encode())?
+        let path = "web/src/lib/catalog.json"
+        if std.sys.Env.var("HEMO_UPDATE_CATALOG") == .Some("1") {
+            std.sys.write_text(path, "$expected\n")?
+        }
+        let fixture = std.sys.Fs.read_text(path)?
+        assert fixture.trim() == expected.trim()
+    }
+}
+
+test "list_catalog offers usable transports, credentials and configured state" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
         let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-cat")?
         defer dir.close_quiet()
@@ -79,28 +98,56 @@ test "list_catalog returns all 20 official connectors with folder picker flags a
             name: "Linear"
             transport: .Http { url: "https://mcp.linear.app/mcp" }
         })
+        let db_env: Map<str, str> = Map.new()
+        db_env.insert("DATABASE_URI", "postgresql://reader:example-only@localhost/demo")
+        cfg.servers.push(ServerConfig {
+            id: "git_custom"
+            name: "Custom database"
+            transport: .Stdio { command: "uvx", args: ["postgres-mcp", "--access-mode=restricted"], env: db_env }
+        })
         let cfg_path = "${dir.path()}/hemogoblin.toml"
         save_config(cfg_path, cfg)?
         let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
         defer eng.release()
         let rt = test_make_runtime(dir.path())
 
+        let connections = test_ctrl_raw(eng, rt, "list_connections")
+        assert connections.contains("DATABASE_URI") && !connections.contains("example-only")
         let raw = test_ctrl_raw(eng, rt, "list_catalog")
         let doc = std.json.Doc.parse(raw)?
         let root = doc.root()
         assert jget(root, "ok")?.as_bool() == .Some(true)
         let res = jget(root, "result")?
         let items = jget(res, "connectors")?
-        assert items.len() == 20u64
+        assert items.len() == official_connector_catalog().len()
 
         let found_linear = false
         let found_fs = false
-        let found_sqlite = false
+        let found_context7 = false
         let found_github = false
-        let found_datadog = false
+        let slugs: Set<str> = Set.new()
         for i in 0..items.len() {
             let item = jat(items, i)?
             let slug = jget(item, "slug")?.as_str() ?? ""
+            assert !slug.is_empty() && slugs.insert(slug.clone())
+            assert slug != "slack" && slug != "figma" && slug != "google-drive"
+            assert (jget(item, "docs_url")?.as_str() ?? "").starts_with("https://")
+            let http = jget(item, "transport_kind")?.as_str() == .Some("http")
+            let uses_key = jget(item, "auth_hint")?.as_str() == .Some("api_key")
+            assert jget(item, "verified_url")?.encode() == jget(item, "default_url")?.encode()
+            assert jget(item, "default_url")?.is_str() == http
+            assert jget(item, "default_command")?.is_str() == !http
+            assert jget(item, "credential_label")?.is_str() == uses_key
+            assert jget(item, "auth_header")?.is_str() == (uses_key && http)
+            assert jget(item, "auth_env_hint")?.is_str() == (uses_key && !http)
+            if !http {
+                assert jget(item, "auth_hint")?.as_str() != .Some("oauth")
+                assert jget(item, "setup_hint")?.is_str()
+                assert !jget(item, "default_args")?.encode().contains(r"${")
+            }
+            if slug == "postgres" || slug == "git" {
+                assert jget(item, "already_configured")?.as_bool() == .Some(slug == "postgres")
+            }
             if slug == "linear" {
                 found_linear = true
                 assert jget(item, "already_configured")?.as_bool() == .Some(true)
@@ -112,20 +159,21 @@ test "list_catalog returns all 20 official connectors with folder picker flags a
                 assert jget(item, "needs_folder_picker")?.as_bool() == .Some(true)
                 assert jget(item, "transport_kind")?.as_str() == .Some("stdio")
             }
-            if slug == "sqlite" {
-                found_sqlite = true
-                assert jget(item, "needs_folder_picker")?.as_bool() == .Some(true)
+            if slug == "context7" {
+                found_context7 = true
+                assert jget(item, "auth_header")?.as_str() == .Some("Authorization")
+                assert jget(item, "credential_required")?.as_bool() == .Some(false)
             }
             if slug == "github" {
                 found_github = true
+                assert jget(item, "auth_header")?.as_str() == .Some("Authorization")
+                assert jget(item, "credential_required")?.as_bool() == .Some(true)
                 assert jget(item, "already_configured")?.as_bool() == .Some(false)
             }
-            if slug == "datadog" {
-                found_datadog = true
-            }
         }
-        assert found_linear && found_fs && found_sqlite && found_github && found_datadog
+        assert found_linear && found_fs && found_context7 && found_github
         assert catalog_match_url("https://mcp.linear.app/mcp/").is_some()
+        assert catalog_match_url("https://nonlinear.example.org/mcp").is_none()
         assert catalog_icon_for_server(ServerConfig {
             id: "my_linear"
             name: "Linear Work"
@@ -1260,7 +1308,6 @@ test "cloudflare catalog entry points at unified OAuth MCP endpoint" {
     for c in official_connector_catalog() {
         if c.slug == "cloudflare" {
             assert c.default_url == .Some("https://mcp.cloudflare.com/mcp")
-            assert c.verified_url == .Some("https://mcp.cloudflare.com/mcp")
             assert c.auth_hint == "oauth"
             found = true
         }

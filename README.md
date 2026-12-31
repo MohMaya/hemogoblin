@@ -73,7 +73,7 @@ A keyboard-first React 19 / Strict TypeScript control plane hosted inside a nati
     </td>
     <td width="50%">
       <img src="docs/assets/ui-add-connection.png" alt="Hemogoblin Add connection modal with keyboard navigation" width="100%" />
-      <p align="center"><sub><strong>Add Connection (⌘N)</strong> — Immediate search focus, Top-20 official connectors, and full arrow-key navigation.</sub></p>
+      <p align="center"><sub><strong>Add Connection (⌘N)</strong> — Search by name, then press Enter to see what the connector needs.</sub></p>
     </td>
   </tr>
 </table>
@@ -104,7 +104,8 @@ Measured on Apple Silicon (`arm64`, macOS 15) with a Blood `v0.0.28` release bui
 - **One shared daemon for HTTP and `stdio`** — `hemogoblin stdio` bridges over a private `0600` Unix socket (`daemon.sock`) to the running gateway, sharing pooled upstreams, OAuth sessions, and hot reloads (`--standalone` opts out).
 - **Profiles & Dynamic Discovery** — Route any client to `/mcp/<profile>` or `--profile <name>`. Switch a profile to `mode = "dynamic"` to expose only `hemo_search_tools` and `hemo_call_tool` (~357 prompt tokens regardless of catalog size).
 - **Pooled, low-churn engine** — Derived `CachedProfileView` keyed by `catalog_revision`, pre-lowercased search index, `SafePooledHttpClient` keep-alive reactor pool, bounded 4-session/server upstream pool, 24-worker dispatch pool, and zero UI reload storms on routine `.Ok` calls.
-- **Multi-account OAuth 2.1 & Top-20 Catalog** — RFC 9728 discovery, DCR, PKCE, CIMD, fixed callback port, singleflight token refresh, and Developer-ID-gated macOS Keychain storage (`0600` file fallback on dev builds).
+- **[Connector setup](docs/cli-and-config.md#add-a-connector)** — Choose a provider, name your account and follow its sign-in, token or local setup instructions. Existing custom connections stay in place.
+- **Multi-account OAuth 2.1** — RFC 9728 discovery, DCR, PKCE, CIMD, fixed callback port, singleflight token refresh, and Developer-ID-gated macOS Keychain storage (`0600` file fallback on dev builds).
 - **Hardened local security** — In-process `WKScriptMessageHandlerWithReply` control plane on macOS (zero TCP mutation endpoints), per-launch 256-bit bearer token in opt-in `--web` mode, `Host`/`Origin`/`Sec-Fetch-Site` CSRF & DNS-rebinding guards, SSRF/DNS-pinning/3xx redirect blocking, and SHA-256 **Rug-Pull Guard** (`tool-hashes.json`).
 - **Keyboard-first everywhere** — `⌘K` Command Palette, `⌘N` Add Connection with instant search focus, `⌘,` Settings, arrow-key navigation across lists and grids, and layered `Escape` unwind.
 

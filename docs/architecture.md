@@ -65,7 +65,7 @@ flowchart LR
 | | `src/gateway/upstream.blood` | Pooled `stdio` actor threads, HTTP client config builder, and login-shell `PATH` fallback. |
 | | `src/gateway/connect.blood` | Parallel upstream connect, retry backoff, crash draining, and `ResolvedHttpClientTemplate` population. |
 | | `src/gateway/mutations.blood` | Config, server, filter, profile, and settings mutation helpers with disk-before-publish semantics. |
-| | `src/gateway/catalog.blood` | Curated Top-20 official MCP connector catalog. |
+| | `src/gateway/catalog.blood` | Built-in setup options and provider groups in `catalog_*.blood`. The gateway returns them through `list_catalog`. |
 | | `src/gateway/telemetry.blood` | Bounded redacted `TrafficRing`, zero-clone error/seq queries, `p50`/`p95` histograms, and Darwin/Linux RSS readers. |
 | | `src/gateway/debug.blood` | Pure `@intrinsic` `DebugSpan` counters, redacted NDJSON trace ring, and `/api/debug/*` JSON builders. |
 | | `src/gateway/watcher.blood` | `pkg/watch` hot reload with self-write suppression. |
@@ -77,6 +77,8 @@ flowchart LR
 | | `native/executable.c` | Self-executable path, login-shell `PATH` resolution, and `install-cli` symlink. |
 | | `native/private_file.c` | Atomic `0600`/`0700` private file and directory writes. |
 | Control UI | `web/src/` | Strict TypeScript + React 19 + Vite 8 + Tailwind CSS v4 frontend (Clients, Connections, Tools, Activity, Settings, `⌘K` Command Palette, `⌘N` Add Connection modal), runtime RPC decoders (`decoders.ts`), coalesced event store (`store.tsx`). |
+
+The web mock reads a snapshot of `list_catalog` with an empty configuration. After changing a provider or the RPC output, regenerate it with `HEMO_UPDATE_CATALOG=1 blood test -k 'catalog fixture'` and commit `web/src/lib/catalog.json`. The same test checks for drift during normal runs.
 
 ## Key Runtime Designs
 
