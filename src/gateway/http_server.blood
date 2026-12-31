@@ -1,0 +1,433 @@
+namespace hemogoblin
+
+/// Builds JSON status summary for `GET /health`.
+pub fn build_health_json(snap: GatewaySnapshot) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"status\":\"ok\",\"name\":\"hemogoblin\",\"version\":\"$VERSION\",\"port\":")
+    buf.push_u64(snap.bound_port.to_u64())
+    buf.push_str(",\"rss_kb\":")
+    buf.push_u64(snap.gateway_rss_kb ?? 0u64)
+    buf.push_str(",\"debug\":")
+    buf.push_str(if snap.debug_enabled { "true" } else { "false" })
+    buf.push_str(",\"servers\":")
+    buf.push_u64(snap.config.servers.len())
+    buf.push_str(",\"active_tools\":")
+    buf.push_u64(snap.routes.context.active_tools)
+    buf.push_str(",\"saved_tokens\":")
+    buf.push_u64(snap.routes.context.total_saved_tokens)
+    buf.push_str(",\"revision\":")
+    buf.push_u64(snap.revision)
+    buf.push_byte('}')
+    buf.to_str() ?? "{\"status\":\"ok\"}"
+}
+
+/// Builds JSON telemetry payload for `GET /api/status`.
+pub fn build_status_json(snap: GatewaySnapshot) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"name\":\"hemogoblin\",\"version\":\"$VERSION\",\"endpoint\":")
+    std.json.push_str(mut buf, snap.client_url())
+    buf.push_str(",\"restart_required\":")
+    buf.push_str(if snap.restart_required() { "true" } else { "false" })
+    buf.push_str(",\"gateway_rss_kb\":")
+    buf.push_u64(snap.gateway_rss_kb ?? 0u64)
+    buf.push_str(",\"peak_rss_kb\":")
+    buf.push_u64(snap.peak_rss_kb ?? 0u64)
+    buf.push_str(",\"total_server_rss_kb\":")
+    buf.push_u64(snap.total_server_rss_kb)
+    buf.push_str(",\"debug\":")
+    buf.push_str(if snap.debug_enabled { "true" } else { "false" })
+    buf.push_str(",\"active_tools\":")
+    buf.push_u64(snap.routes.context.active_tools)
+    buf.push_str(",\"suppressed_tools\":")
+    buf.push_u64(snap.routes.context.suppressed_tools)
+    buf.push_str(",\"active_tokens\":")
+    buf.push_u64(snap.routes.context.total_active_tokens)
+    buf.push_str(",\"saved_tokens\":")
+    buf.push_u64(snap.routes.context.total_saved_tokens)
+    buf.push_str(",\"traffic_count\":")
+    buf.push_u64(snap.traffic.len())
+    buf.push_str(",\"servers\":[")
+    for i in 0..snap.config.servers.len() {
+        if i > 0 { buf.push_byte(',') }
+        let s = snap.config.servers[i]
+        let st_lbl = match snap.statuses.get_view(s.id) {
+            .Some(v) => v.label()
+            .None => "Stopped"
+        }
+        let auth_lbl = match snap.auth.get_view(s.id) {
+            .Some(a) => a.status.label()
+            .None => "No auth required"
+        }
+        buf.push_str("{\"id\":")
+        std.json.push_str(mut buf, s.id)
+        buf.push_str(",\"enabled\":")
+        buf.push_str(if s.enabled { "true" } else { "false" })
+        buf.push_str(",\"status\":")
+        std.json.push_str(mut buf, st_lbl)
+        buf.push_str(",\"auth_status\":")
+        std.json.push_str(mut buf, auth_lbl)
+        if s.account is .Some(acc) {
+            buf.push_str(",\"account\":")
+            std.json.push_str(mut buf, acc)
+        }
+        buf.push_byte('}')
+    }
+    buf.push_str("]}")
+    buf.to_str() ?? "{}"
+}
+
+/// Shared `mcp.http.Server` state paired with the synced catalog revision.
+pub struct HttpBridgeState {
+    pub streams: Map<http.ConnId, GatewayStream> = Map.new()
+    pub notify_streams: bool = false
+    pub mcp_server: mcp.http.Server
+    pub synced_revision: u64 = 0u64
+    pub endpoint: str
+}
+
+/// Creates the `mcp.http.Server` config for Hemogoblin's downstream endpoint.
+pub fn gateway_mcp_http_config(cfg: GatewayConfig) -> mcp.http.Server.Config {
+    let sess = mcp.Session.Config.new("hemogoblin", VERSION.clone())
+    sess.max_message_bytes = cfg.gateway.max_message_bytes
+    sess.tool_changes = .Notify
+    sess.resource_changes = .Notify
+    sess.prompt_changes = .Notify
+    let origin: mcp.http.OriginPolicy = if cfg.gateway.host == "127.0.0.1" || cfg.gateway.host == "localhost" {
+        .LoopbackOnly
+    } else {
+        .AllowAny
+    }
+    mcp.http.Server.Config {
+        session: sess
+        origin
+        require_standard_headers: .IfPresent
+        era: .Dual
+        max_message_bytes: cfg.gateway.max_message_bytes
+    }
+}
+
+/// HTTP requests and idle change listeners use the same revision check.
+/// Never acquire gateway state while holding the bridge lock.
+pub fn GatewayEngine.sync_http_catalog(
+    eng: GatewayEngine,
+    bridge: std.sync.Shared<std.sync.Mutex<HttpBridgeState>>,
+    debug: bool,
+) -> bool {
+    let sp = DebugSpan.begin(debug)
+    let rev = std.sync.Shared.with_mutex(bridge) { mut br => br.synced_revision }
+    let (starting, latest, catalog) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let next: Option<mcp.Catalog> = if st.catalog_revision > rev { try take_catalog(mut st) } else { .None }
+        (st.connecting, st.catalog_revision, move next)
+    }
+    if move catalog is .Some(cat) {
+        std.sync.Shared.with_mutex(bridge) { mut br =>
+            if latest > br.synced_revision {
+                br.mcp_server.set_catalog(move cat)
+                br.synced_revision = latest
+                br.notify_streams = true
+            }
+        }
+        if debug {
+            eng.record_debug("http", "http.catalog_sync", "rev=$latest", "ok", sp.finish(), "from=$rev")
+        }
+    }
+    starting
+}
+
+/// Live `http.App` layer bridging Hemogoblin's HTTP endpoint, `/health`, and `/api/status`.
+pub layer GatewayHttpApp(
+    eng_state: std.sync.Shared<std.sync.Mutex<GatewayState>>,
+    eng_pool: std.sync.Shared<std.sync.Mutex<Vec<LiveStdioSlot>>>,
+    eng_stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    eng_gens: std.sync.Shared<std.sync.Mutex<Map<str, u64>>>,
+    eng_oauth_threads: std.sync.Shared<std.sync.Mutex<Vec<std.sys.Thread<()>>>>,
+    bridge: std.sync.Shared<std.sync.Mutex<HttpBridgeState>>,
+    endpoint: str,
+): http.App needs { std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 10u32)?
+        b.add(.Get, "/api/status", 11u32)?
+        b.add(.Get, "/api/debug/profile", 12u32)?
+        b.add(.Get, "/api/debug/events", 13u32)?
+        b.add(.Post, "/api/debug/reset", 14u32)?
+        mcp.http.register_routes(mut b, endpoint, 1u32, 2u32, 3u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(ans) {
+            return ans
+        }
+        let eng = GatewayEngine {
+            state: eng_state.share()
+            stdio_pool: eng_pool.share()
+            stop_flag: eng_stop.share()
+            auth_gens: eng_gens.share()
+            oauth_threads: eng_oauth_threads.share()
+        }
+        let dbg_on = eng.is_debug_enabled()
+        let req_sp = DebugSpan.begin(dbg_on)
+        let path_str = std.text.from_utf8_slice(req.path()) ?? ""
+        if path_str == "/health" {
+            let snap = eng.snapshot_for_http()
+            if dbg_on { eng.record_debug("http", "http.request", path_str, "ok", req_sp.finish(), "status=200") }
+            eng.release()
+            return http.Response.ok(build_health_json(snap)).with_content_type("application/json")
+        }
+        if path_str == "/api/status" {
+            let snap = eng.snapshot_for_http()
+            if dbg_on { eng.record_debug("http", "http.request", path_str, "ok", req_sp.finish(), "status=200") }
+            eng.release()
+            return http.Response.ok(build_status_json(snap)).with_content_type("application/json")
+        }
+        if path_str == "/api/debug/profile" {
+            if !dbg_on {
+                eng.release()
+                return http.Response.text(404u16, "{\"error\":\"debug mode not enabled (pass --debug or set HEMOGOBLIN_DEBUG=1)\"}").with_content_type("application/json")
+            }
+            let dsnap = eng.debug_snapshot()
+            eng.release()
+            return http.Response.ok(build_debug_profile_json(dsnap)).with_content_type("application/json")
+        }
+        if path_str == "/api/debug/events" {
+            if !dbg_on {
+                eng.release()
+                return http.Response.text(404u16, "{\"error\":\"debug mode not enabled (pass --debug or set HEMOGOBLIN_DEBUG=1)\"}").with_content_type("application/json")
+            }
+            let dsnap = eng.debug_snapshot()
+            eng.release()
+            return http.Response.ok(build_debug_events_json(dsnap)).with_content_type("application/json")
+        }
+        if path_str == "/api/debug/reset" {
+            if !dbg_on {
+                eng.release()
+                return http.Response.text(404u16, "{\"error\":\"debug mode not enabled (pass --debug or set HEMOGOBLIN_DEBUG=1)\"}").with_content_type("application/json")
+            }
+            eng.reset_debug()
+            eng.release()
+            return http.Response.ok("{\"status\":\"reset\"}").with_content_type("application/json")
+        }
+
+        let _ = eng.sync_http_catalog(bridge, dbg_on)
+        let out_res = std.sync.Shared.with_mutex(bridge) { mut br =>
+            let r: Option<mcp.http.Outcome> = try br.mcp_server.handle_http(req)
+            if r is .Some(outcome) && !outcome.closed_streams.is_empty() {
+                br.notify_streams = true
+            }
+            r
+        }
+        match move out_res {
+            .None => {
+                eng.release()
+                http.Response.status(500u16)
+            }
+            .Some(outcome) => {
+                let mcp.http.Outcome { response, event, stream_id, .. } = move outcome
+                let failed = false
+                match (move event, stream_id) {
+                    (.Some(ev), .Some(sid)) => match move ev {
+                        .CallTool { call } => {
+                            let res = eng.dispatch_tool_call(.Http, call.name, call.arguments_raw)
+                            failed = res.is_error()
+                            std.sync.Shared.with_mutex(bridge) { mut br =>
+                                let _ = br.mcp_server.reply_tool(sid, move res)
+                            }
+                        }
+                        .ReadResource { request } => {
+                            let rr = try { eng.dispatch_read_resource(.Http, request.uri)? }
+                            failed = rr.is_err()
+                            std.sync.Shared.with_mutex(bridge) { mut br =>
+                                match move rr {
+                                    .Ok(contents) => {
+                                        let _ = try br.mcp_server.reply_resource_contents(sid, move contents)
+                                    }
+                                    .Err(ue) => {
+                                        let _ = br.mcp_server.reply_error(sid, jsonrpc.RpcError { code: -32002, message: ue.message })
+                                    }
+                                }
+                            }
+                        }
+                        .GetPrompt { request } => {
+                            let pr = try { eng.dispatch_get_prompt(.Http, request.name, request.arguments.view_of())? }
+                            failed = pr.is_err()
+                            std.sync.Shared.with_mutex(bridge) { mut br =>
+                                match move pr {
+                                    .Ok(res) => {
+                                        let _ = br.mcp_server.reply_prompt(sid, move res)
+                                    }
+                                    .Err(ue) => {
+                                        let _ = br.mcp_server.reply_error(sid, jsonrpc.RpcError { code: -32602, message: ue.message })
+                                    }
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                    _ => ()
+                }
+                if dbg_on {
+                    eng.record_debug("http", "http.request", path_str, if failed { "error" } else { "ok" }, req_sp.finish(), "mcp")
+                }
+                eng.release()
+                std.sync.Shared.with_mutex(bridge) { mut br =>
+                    br.mcp_server.finish_http_response(move response)
+                }
+            }
+        }
+    }
+}
+
+/// Login may overlap shutdown of a previous instance. Keep the same socket
+/// address and retry only EADDRINUSE. CLI callers still fail immediately.
+priv fn listen_gateway(eng: GatewayEngine, addr: u32, port: u16, desktop: bool) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if !desktop { return http.listen_on(addr, port)? }
+    let delays: [u64; 5] = [2, 4, 8, 16, 32]
+    for steps in delays {
+        match try http.listen_on(addr, port) {
+            .Ok(fd) => return move fd
+            .Err(e) => {
+                if e.kind != (std.sys.IoKind.Other { code: std.os.EADDRINUSE }) { fail e }
+                if steps == 2 {
+                    std.sync.Shared.with_mutex(eng.state) { mut st =>
+                        st.retrying_port = .Some(port)
+                        st.revision += 1
+                    }
+                }
+                for _ in 0..steps {
+                    if eng.should_stop() { fail e }
+                    std.time.sleep(std.time.millis(100))
+                }
+            }
+        }
+    }
+    http.listen_on(addr, port)?
+}
+
+/// Runs the downstream Streamable HTTP server until `eng.stop_flag` is set.
+pub fn serve_gateway_http(
+    eng: GatewayEngine,
+    port_override: Option<u16> = .None,
+    desktop: bool = false,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client, ProcessMetricsSys } fails { std.sys.IoError, http.RouteConflict, mcp.Error, mcp.http.Error } {
+    let (cfg, cat, rev) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let cat = take_catalog(mut st)?
+        (st.config.clone_val(), move cat, st.catalog_revision)
+    }
+    let port = port_override ?? cfg.gateway.port
+    let .Some(bind_addr) = parse_bind_ipv4(cfg.gateway.host) else {
+        fail mcp.Error { kind: .InvalidConfig, message: "Use localhost or an IPv4 address for gateway.host" }
+    }
+    let endpoint = cfg.gateway.endpoint.clone()
+
+    let mcp_http_cfg = gateway_mcp_http_config(cfg)
+    let mcp_srv = mcp.http.Server.new(move mcp_http_cfg, move cat)?
+    let http_cfg = mcp_srv.http_config()
+
+    let debug = eng.is_debug_enabled()
+    let bind_span = DebugSpan.begin(debug)
+    let listener = listen_gateway(eng, bind_addr, port, desktop) catch {
+        err => {
+            if debug && !eng.should_stop() {
+                eng.record_debug("http", "http.bind", "listener", "error", bind_span.finish(), "port=$port")
+            }
+            fail err
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let actual_port = std.sys.Net.local_port(listener) ?? port
+    if debug {
+        eng.record_debug("http", "http.bind", "listener", "ok", bind_span.finish(), "port=$actual_port")
+    }
+
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.listener_error = .None
+        st.retrying_port = .None
+        st.listening = true
+        st.listener = .Some(HttpListenerSettings.from_settings(cfg.gateway))
+        st.bound_port = actual_port
+        st.revision = st.revision + 1
+    }
+
+    let bridge = std.sync.Shared.new_mutex(HttpBridgeState {
+        mcp_server: move mcp_srv
+        synced_revision: rev
+        endpoint: endpoint.clone()
+    })
+    defer std.sync.Shared.release_mutex(move bridge)
+    let app_state = eng.state.share()
+    defer std.sync.Shared.release_mutex(move app_state)
+    let app_pool = eng.stdio_pool.share()
+    defer std.sync.Shared.release_mutex_with(move app_pool) { move pool =>
+        Vec.drain_with(move pool) { move slot => shutdown_stdio_slot(move slot) }
+    }
+    let app_stop = eng.stop_flag.share()
+    defer std.sync.Shared.release_atomic(move app_stop)
+    let app_gens = eng.auth_gens.share()
+    defer std.sync.Shared.release_mutex(move app_gens)
+    let app_oauth_threads = eng.oauth_threads.share()
+    defer std.sync.Shared.release_mutex_with(move app_oauth_threads) { move threads =>
+        Vec.drain_with(move threads) { move thr => std.sys.Thread.join(move thr) }
+    }
+    let app_bridge = bridge.share()
+    defer std.sync.Shared.release_mutex(move app_bridge)
+    let opts = http.ServeOptions {
+        addr: bind_addr
+        config: http_cfg
+        max_conns: 128u64
+        tick_ms: .Some(if desktop { 250u64 } else { 1000u64 })
+        drain_ms: 500u64
+    }
+    eng.refresh_rss()
+    provide {
+        GatewayHttpApp(app_state, app_pool, app_stop, app_gens, app_oauth_threads, app_bridge, endpoint)
+    } {
+        provide { GatewayStreams(app_state, app_bridge) } {
+            serve_gateway_streams(eng, bridge, listener, opts)?
+        }
+    }
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.listening = false
+        st.revision = st.revision + 1
+    }
+}
+
+/// Thread entry helper for the HTTP gateway server; provides stateful TLS and HTTP client layers inside the worker frame.
+pub fn run_http_worker(
+    eng: GatewayEngine,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys } {
+    provide {
+        tls.awslc.Live,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let err_msg: Option<str> = try {
+            serve_gateway_http(eng, .None, true)?
+            Option.None
+        } catch {
+            std.sys.IoError { kind, path: ep_p } => {
+                if kind == (std.sys.IoKind.Other { code: std.os.EADDRINUSE }) {
+                    Option.Some("Another app is using $ep_p. Close that app, then retry.")
+                } else {
+                    Option.Some("Could not start the gateway at $ep_p ($kind).")
+                }
+            }
+            http.RouteConflict.Duplicate { .. }
+                | http.RouteConflict.AmbiguousParam { .. }
+                | http.RouteConflict.AmbiguousAffix { .. }
+                | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. }
+                | http.RouteConflict.BacktrackLimitExceeded { .. } => Option.Some("HTTP route conflict")
+            mcp.Error { message, .. } => Option.Some("MCP server error: $message")
+            mcp.http.Error { message, .. } => Option.Some("MCP HTTP error: $message")
+        }
+        if err_msg is .Some(msg) && !eng.should_stop() {
+            std.sys.Stdio.eprintln("hemogoblin http worker: $msg")
+            eng.record_debug("http", "http.server_error", "bind", "error", DebugSample {}, msg)
+            std.sync.Shared.with_mutex(eng.state) { mut st =>
+                st.listening = false
+                st.retrying_port = .None
+                st.listener_error = .Some(msg)
+                st.revision = st.revision + 1
+            }
+        }
+    }
+}

@@ -1,0 +1,189 @@
+namespace hemogoblin
+
+// A blocking stdin pump cannot be joined after a broken stdout pipe when a
+// client keeps its input open. Bound only the shutdown wait, never a tool call.
+priv fn pump_stdio_input(sink: std.sync.Sink<mcp.stdio.Input>, stop: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let registered = try std.sys.Poll.register(mut poll, 0i32, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+    if registered is .Err {
+        // epoll rejects redirected regular files. A file has a finite EOF.
+        mcp.stdio.pump_stdin(sink)
+        return
+    }
+    let ready: Vec<std.sys.PollEvent> = []
+    while !(stop.with { flag => flag.load(.Acquire) }) {
+        ready.clear()
+        if std.sys.Poll.wait(mut poll, mut ready, .Some(250_000_000u64))? == 0 { continue }
+        let bytes = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in_max(mut bytes, 65536u64)? == 0 {
+            let _ = sink.send(.Eof)
+            return
+        }
+        if sink.send(.Chunk { bytes: bytes.into_vec() }) is .Err { return }
+    }
+}
+
+pub fn serve_watched_stdio(eng: GatewayEngine, path: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+    let inbox = mcp.stdio.Inbox.new() catch {
+        e => {
+            std.sys.Stdio.eprintln("hemogoblin stdio: ${e.message}")
+            return 1u8
+        }
+    }
+    let input = std.sys.Thread.spawn((inbox.sink(), eng.stop_flag.share())) { move pair =>
+        let (sink, stop) = move pair
+        if (try pump_stdio_input(sink, stop)) is .Err(err) {
+            let _ = sink.send(.Error { error: mcp.stdio.Error { kind: .Io, message: "stdin: ${err.kind}" } })
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Shared.release_atomic(move stop)
+    }
+    let reader = match move input {
+        .Ok(t) => move t
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: (sink, stop), .. } = move err
+            std.sync.Sink.release(move sink)
+            std.sync.Shared.release_atomic(move stop)
+            inbox.release()
+            std.sys.Stdio.eprintln("hemogoblin stdio: could not start input reader")
+            return 1u8
+        }
+    }
+    defer {
+        eng.request_stop()
+        std.sys.Thread.join(move reader)
+    }
+    let watch = std.sys.Thread.spawn((eng.share(), path.clone(), snapshot_env(), inbox.waker())) { move args =>
+        let (worker, cfg, env, wake) = move args
+        run_watch_worker(worker, cfg, env, .Some(move wake))
+        worker.release()
+    }
+    match move watch {
+        .Ok(thread) => {
+            let rc = serve_gateway_stdio(eng, .Some(move inbox))
+            eng.request_stop()
+            std.sys.Thread.join(move thread)
+            rc
+        }
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: (worker, _, _, wake), .. } = move err
+            wake.release()
+            worker.release()
+            inbox.release()
+            std.sys.Stdio.eprintln("hemogoblin stdio: could not start config watcher")
+            1u8
+        }
+    }
+}
+
+/// Runs the downstream stdio MCP gateway bridge until stdin closes or `stop_flag` is set.
+/// Logs are written strictly to stderr (never stdout).
+pub fn serve_gateway_stdio(
+    eng: GatewayEngine,
+    move inbox: Option<mcp.stdio.Inbox> = .None,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+    defer { if move inbox is .Some(queue) { queue.release() } }
+    let init_res = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let sess_cfg = mcp.Session.Config.new("hemogoblin", VERSION.clone())
+        sess_cfg.max_message_bytes = st.config.gateway.max_message_bytes
+        sess_cfg.tool_changes = .Notify
+        sess_cfg.resource_changes = .Notify
+        sess_cfg.prompt_changes = .Notify
+        try {
+            let cat = take_catalog(mut st)?
+            let sess = mcp.Session.new(move sess_cfg, move cat)?
+            (sess, st.catalog_revision)
+        }
+    }
+    let (session, synced_rev) = match move init_res {
+        .Ok(pair) => pair
+        .Err(e) => {
+            std.sys.Stdio.eprintln("hemogoblin stdio: failed to init session: $e")
+            return 1u8
+        }
+    }
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        if eng.should_stop() { break }
+        // Sync only after a catalog change.
+        let (cur_rev, new_cat): (u64, Option<mcp.Catalog>) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            if st.catalog_revision != synced_rev {
+                match try take_catalog(mut st) {
+                    .Ok(cat) => (st.catalog_revision, Option.Some(move cat))
+                    .Err(_) => (synced_rev, Option.None)
+                }
+            } else {
+                (synced_rev, Option.None)
+            }
+        }
+        if new_cat is .Some(cat) {
+            session.set_catalog(move cat)
+            synced_rev = cur_rev
+        }
+        let next = if inbox is .Some(queue) {
+            try runner.next_from(mut session, queue)
+        } else {
+            try {
+                match move runner.next(mut session)? {
+                    .Some(event) => mcp.stdio.Step.Event { event: move event }
+                    .None => mcp.stdio.Step.Stopped { reason: runner.stop_reason() }
+                }
+            }
+        }
+        let ev = match move next {
+            .Ok(.Woken) => continue
+            .Ok(.Event { event }) => move event
+            .Ok(.Stopped { .. }) | .Ok(.Cancelled) => break
+            .Err(e) => {
+                std.sys.Stdio.eprintln("hemogoblin stdio: $e")
+                return 1u8
+            }
+        }
+        match move ev {
+            .CallTool { call } => {
+                let dbg_on = eng.is_debug_enabled()
+                let sp = DebugSpan.begin(dbg_on)
+                let res = eng.dispatch_tool_call(.Stdio, call.name, call.arguments_raw)
+                let failed = res.is_error()
+                let _ = session.reply_tool(call.id, move res)
+                if dbg_on {
+                    eng.record_debug("stdio", "stdio.event", "tools/call", if failed { "error" } else { "ok" }, sp.finish(), call.name)
+                    eng.flush_debug_sink()
+                }
+            }
+            .ReadResource { request } => {
+                let dbg_on = eng.is_debug_enabled()
+                let sp = DebugSpan.begin(dbg_on)
+                let outcome = try eng.dispatch_read_resource(.Stdio, request.uri)
+                let failed = outcome.is_err()
+                match move outcome {
+                    .Ok(contents) => { let _ = try session.reply_resource_contents(request.id, move contents) }
+                    .Err(ue) => { let _ = session.reply_error(request.id, jsonrpc.RpcError { code: -32002, message: ue.message }) }
+                }
+                if dbg_on {
+                    eng.record_debug("stdio", "stdio.event", "resources/read", if failed { "error" } else { "ok" }, sp.finish(), request.uri)
+                    eng.flush_debug_sink()
+                }
+            }
+            .GetPrompt { request } => {
+                let dbg_on = eng.is_debug_enabled()
+                let sp = DebugSpan.begin(dbg_on)
+                let outcome = try eng.dispatch_get_prompt(.Stdio, request.name, request.arguments.view_of())
+                let failed = outcome.is_err()
+                match move outcome {
+                    .Ok(res) => { let _ = session.reply_prompt(request.id, move res) }
+                    .Err(ue) => { let _ = session.reply_error(request.id, jsonrpc.RpcError { code: -32602, message: ue.message }) }
+                }
+                if dbg_on {
+                    eng.record_debug("stdio", "stdio.event", "prompts/get", if failed { "error" } else { "ok" }, sp.finish(), request.name)
+                    eng.flush_debug_sink()
+                }
+            }
+            _ => ()
+        }
+    }
+    0u8
+}

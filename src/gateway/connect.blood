@@ -1,0 +1,598 @@
+namespace hemogoblin
+
+struct DiscoveryFailure {
+    message: str
+    challenge: Option<str> = .None
+    code: Option<u16> = .None
+    version_mismatch: bool = false
+    transient: bool = false
+}
+
+pub struct DiscoveryRetry {
+    pub due_ns: u64
+    pub delay_s: u64
+}
+
+/// A rate limit or an explicit server cooldown needs a separate policy.
+pub fn retryable_discovery(err: mcp.client.Error) -> bool {
+    if err.retry_after.is_some() || err.kind is .Http { status: 429u16, .. } { return false }
+    err.is_transient()
+}
+
+priv fn attempt_http_connect_mode(
+    url: str,
+    headers: Map<str, str>,
+    bearer_env: Option<str>,
+    startup_ms: u64,
+    call_ms: u64,
+    max_bytes: u64,
+    parent_env: Map<str, str>,
+    tok_opt: Option<str>,
+    mode: mcp.client.ProtocolMode,
+) -> Result<(mcp.http.Client, UpstreamDiscovery), DiscoveryFailure>
+    needs { std.sys.Clock, http.Client }
+{
+    let cfg_res = try {
+        build_http_client_config_with_env(url, headers, bearer_env, startup_ms, call_ms, max_bytes, parent_env, tok_opt, mode)?
+    }
+    match move cfg_res {
+        .Err(e) => .Err(DiscoveryFailure { message: "$e" })
+        .Ok(hc_cfg) => {
+            match try mcp.http.Client.connect(move hc_cfg) {
+                .Err(ce) => {
+                    let http_code: Option<u16> = match ce.inner.kind {
+                        .Http { status, .. } => .Some(status)
+                        _ => .None
+                    }
+                    .Err(DiscoveryFailure {
+                        message: ce.inner.message.clone()
+                        challenge: ce.www_authenticate.clone()
+                        code: http_code
+                        version_mismatch: ce.inner.kind is .VersionMismatch { .. }
+                        transient: retryable_discovery(ce.inner)
+                    })
+                }
+                .Ok(hc) => {
+                    match try discover_http_inventory(mut hc) {
+                        .Ok(disc) => .Ok((hc, disc))
+                        .Err(ue) => .Err(DiscoveryFailure { message: ue.message.clone() })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn attempt_http_connect(
+    url: str,
+    headers: Map<str, str>,
+    bearer_env: Option<str>,
+    startup_ms: u64,
+    call_ms: u64,
+    max_bytes: u64,
+    parent_env: Map<str, str>,
+    tok_opt: Option<str>,
+) -> Result<(mcp.http.Client, UpstreamDiscovery), DiscoveryFailure>
+    needs { std.sys.Clock, http.Client }
+{
+    let result = attempt_http_connect_mode(url, headers, bearer_env, startup_ms, call_ms, max_bytes, parent_env, tok_opt.clone(), .Auto)
+    if result is .Err(err) && err.version_mismatch {
+        return attempt_http_connect_mode(url, headers, bearer_env, startup_ms, call_ms, max_bytes, parent_env, tok_opt, .Legacy)
+    }
+    move result
+}
+
+priv fn refresh_oauth_token_scoped(
+    rec: StoredOAuthRecord,
+) -> StoredOAuthRecord needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys } fails { OAuthError } {
+    if is_loopback_http_endpoint(rec.endpoint_url) {
+        provide {
+            tls.awslc.Live,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            refresh_oauth_token(rec)?
+        }
+    } else {
+        // Enforce HTTPS and block DNS-resolved private/loopback/link-local IPs at dial time.
+        provide {
+            tls.awslc.Live,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }),
+        } {
+            refresh_oauth_token(rec)?
+        }
+    }
+}
+
+/// Withdraw the previous session's tools before attempting a replacement.
+priv fn begin_connection(mut st: GatewayState, id: str) {
+    st.http_retries.remove(id)
+    st.http_clients.remove(id)
+    st.protocol_versions.remove(id)
+    st.stderr_tails.remove(id)
+    st.statuses.insert(id.clone(), .Starting)
+    if st.inventories.contains(id) {
+        st.inventories.remove(id)
+        let _ = try st.rebuild_catalog()
+    }
+    st.revision += 1
+}
+
+priv fn enqueue_connection(mut st: GatewayState, id: str) {
+    if st.mocks.contains(id) || st.statuses.get_view(id) is .Some(.Starting) { return }
+    st.pending_connections.push(id.clone())
+    begin_connection(mut st, id)
+}
+
+priv fn queue_connection(eng: GatewayEngine, id: str, manual: bool = true) -> bool {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let queued = false
+        if st.desktop_worker {
+            for server in st.config.servers {
+                if server.id == id {
+                    queued = server.enabled && (manual || !server.lazy_start)
+                    break
+                }
+            }
+            if queued { enqueue_connection(mut st, id) }
+        }
+        queued
+    }
+}
+
+/// Connects (or reconnects) one configured upstream server using an explicit env snapshot.
+pub fn GatewayEngine.connect_server_with_env(
+    eng: GatewayEngine,
+    server_id: str,
+    parent_env: Map<str, str>,
+    explicit_start: bool = false,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+    let dbg_on = eng.is_debug_enabled()
+    let conn_sp = DebugSpan.begin(dbg_on)
+    let srv_opt: Option<ServerConfig> = .None
+    let startup_ms: u64 = 15_000
+    let call_ms: u64 = 30_000
+    let max_bytes: u64 = 16_777_216
+    let has_mock = false
+    let prior_delay = 0u64
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        startup_ms = st.config.gateway.startup_timeout_ms
+        call_ms = st.config.gateway.call_timeout_ms
+        max_bytes = st.config.gateway.max_message_bytes
+        if st.mocks.contains(server_id) {
+            has_mock = true
+        }
+        for s in st.config.servers {
+            if s.id == server_id {
+                srv_opt = .Some(s.clone_val())
+                break
+            }
+        }
+        if srv_opt is .Some(sc) && sc.enabled && !has_mock {
+            if st.http_retries.get_view(server_id) is .Some(retry) { prior_delay = retry.delay_s }
+            begin_connection(mut st, server_id)
+        }
+    }
+    if has_mock {
+        return
+    }
+    let .Some(srv) = srv_opt else { return }
+    eng.stop_stdio_server(server_id)
+    if !srv.enabled {
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.statuses.insert(server_id.clone(), .Stopped)
+            st.http_clients.remove(server_id)
+            let _ = try st.rebuild_catalog()
+        }
+        return
+    }
+    if srv.lazy_start && !explicit_start {
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.statuses.insert(server_id.clone(), .Stopped)
+            st.revision = st.revision + 1
+        }
+        return
+    }
+
+    match srv.transport {
+        .Stdio { command, args, cwd, env } => {
+            let res = try {
+                let (child, client, disc) = open_stdio_upstream_with_env(
+                    command, args.view_of(), cwd, env, startup_ms, call_ms, max_bytes, parent_env
+                )?
+                let slot = spawn_stdio_actor(server_id, disc.pid, move child, move client)?
+                (disc, move slot)
+            }
+            match move res {
+                .Ok((disc, slot)) => {
+                    std.sync.Shared.with_mutex(eng.stdio_pool) { mut pool =>
+                        pool.push_linear(move slot)
+                    }
+                    let rss = read_process_rss_kb(disc.pid)
+                    std.sync.Shared.with_mutex(eng.state) { mut st =>
+                        let tool_cnt = disc.inventory.tools.len()
+                        install_inventory(mut st, server_id, disc.inventory)
+                        st.statuses.insert(server_id.clone(), .Connected)
+                        if disc.stderr_tail is .Some(tail) {
+                            st.stderr_tails.insert(server_id.clone(), tail)
+                        }
+                        if disc.protocol_version is .Some(pv) {
+                            st.protocol_versions.insert(server_id.clone(), pv)
+                        }
+                        let m = match st.metrics.get_view(server_id) {
+                            .Some(ex) => ex.clone_val()
+                            .None => ServerMetrics.new()
+                        }
+                        m.pid = disc.pid
+                        m.rss_kb = rss
+                        m.last_error = .None
+                        st.metrics.insert(server_id.clone(), move m)
+                        let _ = try st.rebuild_catalog()
+                        if st.debug.enabled {
+                            let smp = conn_sp.finish()
+                            let _ = st.debug.record(
+                                "upstream",
+                                "upstream.connect",
+                                server_id,
+                                "ok",
+                                smp,
+                                "transport=stdio tools=$tool_cnt pid=${disc.pid ?? 0i32} rss_kb=${rss ?? 0u64}"
+                            )
+                        }
+                    }
+                }
+                .Err(ue) => {
+                    std.sync.Shared.with_mutex(eng.state) { mut st =>
+                        st.statuses.insert(server_id.clone(), .Error { message: ue.message.clone(), missing_command: ue.missing_command })
+                        if ue.stderr_tail is .Some(tail) {
+                            st.stderr_tails.insert(server_id.clone(), tail)
+                        }
+                        let m = match st.metrics.get_view(server_id) {
+                            .Some(ex) => ex.clone_val()
+                            .None => ServerMetrics.new()
+                        }
+                        let err_msg = ue.message.clone()
+                        m.last_error = .Some(ue.message)
+                        st.metrics.insert(server_id.clone(), move m)
+                        st.revision = st.revision + 1
+                        if st.debug.enabled {
+                            let smp = conn_sp.finish()
+                            let _ = st.debug.record("upstream", "upstream.connect", server_id, "error", smp, "transport=stdio err=$err_msg")
+                        }
+                    }
+                }
+            }
+        }
+        .Http { url, headers, bearer_env, .. } => {
+            let my_gen = auth_gen_of(eng, server_id)
+            let stored_opt: Option<StoredOAuthRecord> = Option.None
+            let store_path = ""
+            std.sync.Shared.with_mutex(eng.state) { mut st =>
+                store_path = st.oauth_store_path.clone()
+                if st.oauth_records.get_view(server_id) is .Some(r) && stored_record_matches_url(r, url) {
+                    stored_opt = .Some(r.clone_val())
+                }
+            }
+            let now_s = now_unix_secs()
+            let oauth_tok: Option<str> = Option.None
+            if stored_opt is .Some(rec) {
+                let act = try mcp.oauth.token_action(.Some(rec.to_token_set()), now_s, false, mcp.oauth.TokenPolicy {})
+                match act {
+                    .Ok(.Use) => oauth_tok = .Some(rec.access_token.clone())
+                    .Ok(.Refresh) => {
+                        match try refresh_oauth_token_scoped(rec.clone_val()) {
+                            .Ok(refreshed) => {
+                                let still_valid = std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+                                    let cur_gen = match gm.get_view(server_id) { .Some(v) => v, .None => 0u64 }
+                                    if cur_gen != my_gen {
+                                        false
+                                    } else {
+                                        std.sync.Shared.with_mutex(eng.state) { mut st =>
+                                            if server_matches_http_url(st, server_id, url) {
+                                                st.oauth_records.insert(server_id.clone(), refreshed.clone_val())
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                    }
+                                }
+                                if !still_valid {
+                                    return
+                                }
+                                oauth_tok = .Some(refreshed.access_token.clone())
+                                stored_opt = .Some(refreshed.clone_val())
+                                if !store_path.is_empty() {
+                                    let _ = try upsert_oauth_record(store_path, server_id, refreshed.clone_val())
+                                    if auth_gen_of(eng, server_id) != my_gen {
+                                        let _ = try delete_oauth_record_if_token_matches(store_path, server_id, refreshed.access_token)
+                                        return
+                                    }
+                                }
+                            }
+                            .Err(_) => {
+                                oauth_tok = .Some(rec.access_token.clone())
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+
+            let connect_res = attempt_http_connect(url, headers, bearer_env, startup_ms, call_ms, max_bytes, parent_env, oauth_tok.clone())
+
+            // On 401 with a stored refresh_token, try one silent refresh + retry.
+            let final_res: Result<(mcp.http.Client, UpstreamDiscovery), DiscoveryFailure> = match move connect_res {
+                .Ok(ok_pair) => .Ok(ok_pair)
+                .Err(failure) => {
+                    let refreshed_retry: Option<Result<(mcp.http.Client, UpstreamDiscovery), DiscoveryFailure>> = .None
+                    if failure.code == .Some(401u16) {
+                        if stored_opt is .Some(rec) && rec.refresh_token.is_some() {
+                            if (try refresh_oauth_token_scoped(rec)) is .Ok(refreshed) {
+                                let still_valid = std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+                                    let cur_gen = match gm.get_view(server_id) { .Some(v) => v, .None => 0u64 }
+                                    if cur_gen != my_gen {
+                                        false
+                                    } else {
+                                        std.sync.Shared.with_mutex(eng.state) { mut st =>
+                                            if server_matches_http_url(st, server_id, url) {
+                                                st.oauth_records.insert(server_id.clone(), refreshed.clone_val())
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                    }
+                                }
+                                if !still_valid {
+                                    return
+                                }
+                                let new_tok = refreshed.access_token.clone()
+                                stored_opt = .Some(refreshed.clone_val())
+                                if !store_path.is_empty() {
+                                    let _ = try upsert_oauth_record(store_path, server_id, refreshed.clone_val())
+                                    if auth_gen_of(eng, server_id) != my_gen {
+                                        let _ = try delete_oauth_record_if_token_matches(store_path, server_id, refreshed.access_token)
+                                        return
+                                    }
+                                }
+                                refreshed_retry = .Some(attempt_http_connect(url, headers, bearer_env, startup_ms, call_ms, max_bytes, parent_env, .Some(new_tok)))
+                            }
+                        }
+                    }
+                    match move refreshed_retry {
+                        .Some(r) => r
+                        .None => .Err(failure)
+                    }
+                }
+            }
+
+            match move final_res {
+                .Ok((hc, disc)) => {
+                    let info_after = compute_static_auth_info(srv, parent_env, stored_opt, now_unix_secs())
+                    std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+                        let cur_gen = match gm.get_view(server_id) { .Some(v) => v, .None => 0u64 }
+                        if cur_gen == my_gen {
+                            std.sync.Shared.with_mutex(eng.state) { mut st =>
+                                if server_matches_http_url(st, server_id, url) {
+                                    let tool_cnt = disc.inventory.tools.len()
+                                    st.http_clients.insert(server_id.clone(), hc)
+                                    install_inventory(mut st, server_id, disc.inventory)
+                                    st.statuses.insert(server_id.clone(), .Connected)
+                                    st.auth.insert(server_id.clone(), info_after)
+                                    if disc.protocol_version is .Some(pv) {
+                                        st.protocol_versions.insert(server_id.clone(), pv)
+                                    }
+                                    let m = match st.metrics.get_view(server_id) {
+                                        .Some(ex) => ex.clone_val()
+                                        .None => ServerMetrics.new()
+                                    }
+                                    m.last_error = .None
+                                    st.metrics.insert(server_id.clone(), move m)
+                                    let _ = try st.rebuild_catalog()
+                                    if st.debug.enabled {
+                                        let smp = conn_sp.finish()
+                                        let _ = st.debug.record("upstream", "upstream.connect", server_id, "ok", smp, "transport=http tools=$tool_cnt")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .Err(failure) => {
+                    let code_opt = failure.code
+                    let www_opt = failure.challenge
+                    let emsg = failure.message
+                    let is_auth = code_opt == .Some(401u16) || code_opt == .Some(403u16)
+                    let denied = code_opt == .Some(403u16)
+                    let info = compute_static_auth_info(srv, parent_env, stored_opt, now_unix_secs())
+                    std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+                        let cur_gen = match gm.get_view(server_id) { .Some(v) => v, .None => 0u64 }
+                        if cur_gen == my_gen {
+                            std.sync.Shared.with_mutex(eng.state) { mut st =>
+                                if server_matches_http_url(st, server_id, url) {
+                                    if is_auth {
+                                        let code = code_opt ?? 401u16
+                                        let reason = if denied {
+                                            if mcp.oauth.classify_auth_response(code, www_opt.clone()).is_some() {
+                                                "Additional permission required. Review access."
+                                            } else {
+                                                "Access denied. Check your server permissions."
+                                            }
+                                        } else if stored_opt.is_some() {
+                                            "Sign in again to reconnect (HTTP 401)"
+                                        } else {
+                                            "Sign in required (HTTP 401)"
+                                        }
+                                        info.www_authenticate = www_opt
+                                        info.permission_denied = denied
+                                        info.last_error = .Some(reason.clone())
+                                        if denied {
+                                            st.statuses.insert(server_id.clone(), .Error { message: reason.clone() })
+                                        } else {
+                                            st.statuses.insert(server_id.clone(), .NeedsAuth { message: reason.clone() })
+                                            info.kind = .OAuth
+                                            info.status = .NeedsAuth { reason: reason.clone() }
+                                        }
+                                        st.auth.insert(server_id.clone(), info)
+                                        let m = match st.metrics.get_view(server_id) {
+                                            .Some(ex) => ex.clone_val()
+                                            .None => ServerMetrics.new()
+                                        }
+                                        m.last_error = .Some(reason)
+                                        st.metrics.insert(server_id.clone(), move m)
+                                        st.revision = st.revision + 1
+                                        if st.debug.enabled {
+                                            let smp = conn_sp.finish()
+                                            let _ = st.debug.record("upstream", "upstream.connect", server_id, if denied { "forbidden" } else { "needs_auth" }, smp, "transport=http status=$code")
+                                        }
+                                    } else {
+                                        st.auth.insert(server_id.clone(), info)
+                                        let retrying = failure.transient && srv.auto_restart && (st.connecting || st.desktop_worker)
+                                        let delay = if !retrying { 0u64 } else if prior_delay == 0 { 1u64 } else { std.num.min(120u64, prior_delay * 2) }
+                                        if retrying {
+                                            st.http_retries.insert(server_id.clone(), DiscoveryRetry {
+                                                due_ns: std.perf.now_ns() + delay * 1_000_000_000u64
+                                                delay_s: delay
+                                            })
+                                        }
+                                        st.statuses.insert(server_id.clone(), .Error { message: if retrying { "$emsg · Retrying automatically" } else { emsg.clone() } })
+                                        let m = match st.metrics.get_view(server_id) {
+                                            .Some(ex) => ex.clone_val()
+                                            .None => ServerMetrics.new()
+                                        }
+                                        m.last_error = .Some(emsg.clone())
+                                        st.metrics.insert(server_id.clone(), move m)
+                                        st.revision = st.revision + 1
+                                        if st.debug.enabled {
+                                            let smp = conn_sp.finish()
+                                            let _ = st.debug.record("upstream", "upstream.connect", server_id, "error", smp, "transport=http retry_s=$delay err=$emsg")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Connects (or reconnects) one configured upstream server and populates its inventory + status.
+pub fn GatewayEngine.connect_server(
+    eng: GatewayEngine,
+    server_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+    if !queue_connection(eng, server_id) {
+        eng.connect_server_with_env(server_id, snapshot_env())
+    }
+}
+
+/// Connects all enabled servers in the gateway config (concurrently when more than one server is enabled).
+pub fn GatewayEngine.connect_all(
+    eng: GatewayEngine,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+    eng.connect_all_with_env(snapshot_env())
+}
+
+pub fn GatewayEngine.connect_all_with_env(
+    eng: GatewayEngine,
+    env_snap: Map<str, str>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+    let ids: Vec<str> = []
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        for s in st.config.servers {
+            if s.enabled {
+                ids.push(s.id.clone())
+            }
+        }
+    }
+    eng.connect_batch(env_snap, ids, false)
+}
+
+priv fn GatewayEngine.connect_batch(
+    eng: GatewayEngine,
+    env_snap: Map<str, str>,
+    ids: Vec<str>,
+    explicit_start: bool,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+    if ids.len() <= 1u64 {
+        for id in ids {
+            eng.connect_server_with_env(id, env_snap, explicit_start)
+        }
+        return
+    }
+    let st_ref = eng.state.share()
+    defer std.sync.Shared.release_mutex(move st_ref)
+    let pool_ref = eng.stdio_pool.share()
+    defer std.sync.Shared.release_mutex_with(move pool_ref) { move pool =>
+        Vec.drain_with(move pool) { move slot => shutdown_stdio_slot(move slot) }
+    }
+    let stop_ref = eng.stop_flag.share()
+    defer std.sync.Shared.release_atomic(move stop_ref)
+    let gens_ref = eng.auth_gens.share()
+    defer std.sync.Shared.release_mutex(move gens_ref)
+    let othreads_ref = eng.oauth_threads.share()
+    defer std.sync.Shared.release_mutex_with(move othreads_ref) { move threads =>
+        Vec.drain_with(move threads) { move thr => std.sys.Thread.join(move thr) }
+    }
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..ids.len() {
+            handles.push_linear(fork {
+                let ce = GatewayEngine {
+                    state: st_ref.share()
+                    stdio_pool: pool_ref.share()
+                    stop_flag: stop_ref.share()
+                    auth_gens: gens_ref.share()
+                    oauth_threads: othreads_ref.share()
+                }
+                ce.connect_server_with_env(ids[i].clone(), env_snap.clone(), explicit_start)
+                ce.release()
+            })
+        }
+        Vec.drain_with(move handles) { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+pub fn GatewayEngine.drain_connections(
+    eng: GatewayEngine,
+    env: Map<str, str>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys } {
+    let ids: Vec<str> = []
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        // A file reload can remove a server between enqueue and this batch.
+        for id in st.pending_connections {
+            if st.statuses.get_view(id) is .Some(.Starting) && !ids.contains(id) {
+                ids.push(id.clone())
+            }
+        }
+        st.pending_connections.clear()
+    }
+    if ids.is_empty() || eng.should_stop() { return }
+    provide { std.tasks.PoolTasks } {
+        eng.connect_batch(env, ids, true)
+    }
+}
+
+// Only retry discovery. Never replay a tool call or a failed sign-in.
+pub fn GatewayState.queue_due_discovery(mut st: GatewayState, now: u64) {
+    if st.http_retries.is_empty() { return }
+    let due: Vec<str> = []
+    for (id, retry) in st.http_retries.entries() {
+        if retry.due_ns <= now { due.push(id.clone()) }
+    }
+    for id in due {
+        let .Some(retry) = st.http_retries.remove(id) else { continue }
+        if !(st.statuses.get_view(id) is .Some(.Error { .. })) { continue }
+        for server in st.config.servers {
+            if server.id == id && server.enabled && server.auto_restart && server.transport is .Http { .. } {
+                enqueue_connection(mut st, id)
+                st.http_retries.insert(id.clone(), retry)
+                break
+            }
+        }
+    }
+}

@@ -1,0 +1,453 @@
+namespace hemogoblin
+
+priv fn GatewayEngine.return_http_client(eng: GatewayEngine, id: str, connection: u64, move client: mcp.http.Client) -> bool {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if connection != 0 && connection_id(st, id) == connection && st.http_clients.contains(id) {
+            st.http_clients.insert(id.clone(), move client)
+            true
+        } else {
+            false
+        }
+    }
+}
+
+priv fn GatewayEngine.report_replaced(eng: GatewayEngine, transport: ClientTransport, method: str, target: str, latency_us: u64, request_size: u64) -> str needs { std.sys.Clock } {
+    let msg = if method == "tools/call" {
+        "The connection changed during this request. Check the original account before retrying. The action may have completed."
+    } else {
+        "The connection changed during this request. Check the selected account and refresh the list."
+    }
+    // The replacement should inherit neither the response nor an error in its metrics.
+    record_gateway_call(eng, transport, "gateway", method, target, .Error, latency_us, request_size, msg.len(), "", msg, .Some(msg.clone()), .None)
+    eng.record_debug("dispatch", "dispatch.replaced", method, "error", DebugSample { dur_us: latency_us }, "late result discarded")
+    msg
+}
+
+priv fn record_gateway_call(
+    eng: GatewayEngine,
+    transport: ClientTransport,
+    server_id: str,
+    method: str,
+    target: str,
+    status: CallStatus,
+    latency_us: u64,
+    req_bytes: u64,
+    res_bytes: u64,
+    req_preview: str,
+    res_preview: str,
+    err_msg: Option<str>,
+    stderr_tail: Option<str>,
+) needs { std.sys.Clock } {
+    let now_ns = std.time.wall_ns()
+    let ts_ms: u64 = if now_ns > 0 { (now_ns / 1_000_000).to_u64() } else { 0u64 }
+    let est_tokens = (req_bytes + res_bytes + 3u64) / 4u64
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let _ = st.traffic.record(TrafficEntry {
+            seq: 0u64
+            timestamp_ms: ts_ms
+            transport
+            server_id: server_id.clone()
+            method: method.clone()
+            target: target.clone()
+            status
+            latency_us
+            req_bytes
+            res_bytes
+            est_tokens
+            request_preview: req_preview.clone()
+            response_preview: res_preview.clone()
+            error_message: err_msg.clone()
+        })
+        let updated = st.metrics.modify(server_id) { mut metric =>
+            metric.record_call(status, latency_us, req_bytes, res_bytes, err_msg)
+        }
+        if !updated {
+            let first = ServerMetrics.new()
+            first.record_call(status, latency_us, req_bytes, res_bytes, err_msg)
+            st.metrics.insert(server_id.clone(), move first)
+        }
+        if stderr_tail is .Some(tail) {
+            st.stderr_tails.insert(server_id.clone(), tail.clone())
+        }
+        st.revision = st.revision + 1
+    }
+}
+
+/// Retire a child only after the MCP transport confirms closure. An upstream
+/// tool error or a slow response does not mean the process has exited.
+priv fn GatewayState.child_closed(mut st: GatewayState, id: str) {
+    let restart = false
+    for server in st.config.servers {
+        if server.id == id {
+            restart = server.enabled && server.auto_restart
+            break
+        }
+    }
+    let _ = st.metrics.modify(id) { mut metric =>
+        metric.pid = .None
+        metric.rss_kb = .None
+    }
+    if restart {
+        enqueue_connection(mut st, id)
+    } else {
+        begin_connection(mut st, id)
+        st.statuses.insert(id.clone(), .Error { message: "Local server disconnected. Automatic restart is off." })
+    }
+    if st.debug.enabled {
+        let _ = st.debug.record("upstream", "upstream.closed", id, "error", DebugSample {}, "restart=$restart")
+    }
+}
+
+priv fn run_stdio_op(eng: GatewayEngine, server_id: str, connection: u64, move op: StdioActorOp) -> Option<StdioActorReply> {
+    // Both checkout and return must agree with the inventory used for routing.
+    // Never hold the state lock during IPC or while joining a retired actor.
+    let checked_out = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if connection != 0 && connection_id(st, server_id) == connection {
+            take_stdio_slot(eng, server_id)
+        } else {
+            Option.None
+        }
+    }
+    match move checked_out {
+        .None => .None
+        .Some(slot) => {
+            let reply = call_stdio_slot(slot, move op)
+            let closed = false
+            let retired: Option<LiveStdioSlot> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+                if connection_id(st, server_id) != connection {
+                    Option.Some(move slot)
+                } else if reply is .Closed {
+                    closed = true
+                    st.child_closed(server_id)
+                    Option.Some(move slot)
+                } else {
+                    std.sync.Shared.with_mutex(eng.stdio_pool) { mut pool =>
+                        pool.push_linear(move slot)
+                    }
+                    Option.None
+                }
+            }
+            match move retired {
+                .Some(old) => {
+                    shutdown_stdio_slot(move old)
+                    if closed { .Some(.Closed) } else { .Some(.Replaced) }
+                }
+                .None => .Some(reply)
+            }
+        }
+    }
+}
+
+priv fn result_preview_text(res: mcp.Tool.Result) -> str {
+    let out = ""
+    for block in res.content {
+        match block {
+            .Text { text } => {
+                if !out.is_empty() { out.push("\n") }
+                out.push(text)
+            }
+            .Image { mime_type, .. } => out.push("[image $mime_type]")
+            .Audio { mime_type, .. } => out.push("[audio $mime_type]")
+            .Resource { resource } => match resource {
+                .Text { text, .. } => out.push(text)
+                .Blob { uri, .. } => out.push("[blob $uri]")
+            }
+            .ResourceLink { uri, .. } => out.push("[link $uri]")
+        }
+    }
+    out
+}
+
+/// Dispatches one `tools/call` across mock, stdio, or HTTP upstream and records full telemetry.
+pub fn GatewayEngine.dispatch_tool_call(
+    eng: GatewayEngine,
+    transport: ClientTransport,
+    public_name: str,
+    arguments_raw: str,
+) -> mcp.Tool.Result needs { std.sys.Clock, http.Client } {
+    let start_ns = std.sys.Clock.now()
+    let dbg_on = eng.is_debug_enabled()
+    let dbg_sp = DebugSpan.begin(dbg_on)
+    let route_opt: Option<ToolRoute> = .None
+    let mock_opt: Option<MockServerDef> = .None
+    let connection: u64 = 0
+    let http_client_opt: Option<mcp.http.Client> = .None
+    let call_timeout_ms: u64 = 30_000
+
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        call_timeout_ms = st.config.gateway.call_timeout_ms
+        if st.routes.tools.get_view(public_name) is .Some(tr) {
+            route_opt = .Some(tr.to_owned())
+            connection = connection_id(st, tr.server_id)
+            if st.mocks.get_view(tr.server_id) is .Some(mk) {
+                mock_opt = .Some(mk.to_owned())
+            } else if st.http_clients.get_view(tr.server_id) is .Some(hc) {
+                http_client_opt = .Some(hc.to_owned())
+            }
+        }
+    }
+
+    let .Some(route) = route_opt else {
+        let msg = "unknown tool: '$public_name'"
+        let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+        record_gateway_call(eng, transport, "gateway", "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), arguments_raw, msg, .Some(msg.clone()), .None)
+        if dbg_on { eng.record_debug("dispatch", "dispatch.tools_call", public_name, "error", dbg_sp.finish(), msg) }
+        return mcp.Tool.Result.error(msg)
+    }
+
+    if !route.enabled {
+        let msg = "tool '$public_name' is disabled by Hemogoblin filter policy"
+        let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+        record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), arguments_raw, msg, .Some(msg.clone()), .None)
+        if dbg_on { eng.record_debug("dispatch", "dispatch.tools_call", public_name, "error", dbg_sp.finish(), msg) }
+        return mcp.Tool.Result.error(msg)
+    }
+
+    // 1. Mock path (deterministic tests)
+    if mock_opt is .Some(mk) {
+        let body = "${mk.reply_prefix}:${route.upstream_name}:$arguments_raw"
+        let res = mcp.Tool.Result.text(body.clone())
+        let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+        record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Ok, lat_us, arguments_raw.len(), body.len(), arguments_raw, body, .None, .None)
+        if dbg_on { eng.record_debug("dispatch", "dispatch.tools_call", public_name, "ok", dbg_sp.finish(), "via=mock req_b=${arguments_raw.len()} res_b=${body.len()}") }
+        return res
+    }
+
+    // 2. HTTP upstream path
+    if http_client_opt is .Some(hc) {
+        let args_obj: Option<mcp.JsonObject> = if arguments_raw.trim().is_empty() || arguments_raw.trim() == "{}" {
+            .None
+        } else {
+            match try mcp.JsonObject.parse(arguments_raw) {
+                .Ok(obj) => .Some(obj)
+                .Err(_) => .None
+            }
+        }
+        let call_res = try { hc.call_tool(route.upstream_name, args_obj)? }
+        let current = eng.return_http_client(route.server_id, connection, move hc)
+        let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+        if !current {
+            let msg = eng.report_replaced(transport, "tools/call", public_name, lat_us, arguments_raw.len())
+            return mcp.Tool.Result.error(msg)
+        }
+        match move call_res {
+            .Ok(.Complete { result }) => {
+                let converted = client_tool_result_to_server(result)
+                let prev = result_preview_text(converted)
+                let st_kind: CallStatus = if converted.is_error() { .Error } else { .Ok }
+                let err_o: Option<str> = if converted.is_error() { .Some(prev.clone()) } else { .None }
+                record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, st_kind, lat_us, arguments_raw.len(), prev.len(), arguments_raw, prev, err_o, .None)
+                if dbg_on { eng.record_debug("dispatch", "dispatch.tools_call", public_name, if st_kind == .Ok { "ok" } else { "error" }, dbg_sp.finish(), "via=http req_b=${arguments_raw.len()} res_b=${prev.len()}") }
+                return converted
+            }
+            .Ok(.InputRequired { .. }) => {
+                let msg = "upstream requested input_required"
+                record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), arguments_raw, msg, .Some(msg.clone()), .None)
+                return mcp.Tool.Result.error(msg)
+            }
+            .Ok(.Other { result_type, .. }) => {
+                let msg = "unsupported upstream resultType: $result_type"
+                record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), arguments_raw, msg, .Some(msg.clone()), .None)
+                return mcp.Tool.Result.error(msg)
+            }
+            .Err(e) => {
+                let msg = "http upstream error: $e"
+                record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), arguments_raw, msg, .Some(msg.clone()), .None)
+                return mcp.Tool.Result.error(msg)
+            }
+        }
+    }
+
+    // 3. Stdio actor path
+    let reply_opt = run_stdio_op(eng, route.server_id, connection, .CallTool {
+        name: route.upstream_name.clone()
+        args_raw: arguments_raw.clone()
+        timeout_ms: call_timeout_ms
+    })
+    let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+    let disconnected = reply_opt is .Some(.Closed)
+    match move reply_opt {
+        .Some(.Replaced) => {
+            let msg = eng.report_replaced(transport, "tools/call", public_name, lat_us, arguments_raw.len())
+            return mcp.Tool.Result.error(msg)
+        }
+        .Some(.Tool { result: .Ok(tool_res), stderr_tail }) => {
+            let prev = result_preview_text(tool_res)
+            let st_kind: CallStatus = if tool_res.is_error() { .Error } else { .Ok }
+            let err_o: Option<str> = if tool_res.is_error() { .Some(prev.clone()) } else { .None }
+            record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, st_kind, lat_us, arguments_raw.len(), prev.len(), arguments_raw, prev, err_o, stderr_tail)
+            if dbg_on { eng.record_debug("dispatch", "dispatch.tools_call", public_name, if st_kind == .Ok { "ok" } else { "error" }, dbg_sp.finish(), "via=stdio req_b=${arguments_raw.len()} res_b=${prev.len()}") }
+            tool_res
+        }
+        .Some(.Tool { result: .Err(ue), stderr_tail }) => {
+            let st_kind: CallStatus = if ue.is_timeout { .Timeout } else { .Error }
+            record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, st_kind, lat_us, arguments_raw.len(), ue.message.len(), arguments_raw, ue.message, .Some(ue.message.clone()), stderr_tail)
+            if dbg_on { eng.record_debug("dispatch", "dispatch.tools_call", public_name, if ue.is_timeout { "timeout" } else { "error" }, dbg_sp.finish(), ue.message) }
+            mcp.Tool.Result.error(ue.message)
+        }
+        _ => {
+            let msg = if disconnected {
+                "Local server disconnected. Check whether the action completed before retrying."
+            } else {
+                "upstream server '${route.server_id}' is not connected"
+            }
+            record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), arguments_raw, msg, .Some(msg.clone()), .None)
+            if dbg_on { eng.record_debug("dispatch", "dispatch.tools_call", public_name, "error", dbg_sp.finish(), msg) }
+            mcp.Tool.Result.error(msg)
+        }
+    }
+}
+
+/// Dispatches `resources/read` across mock, HTTP, or stdio upstream.
+pub fn GatewayEngine.dispatch_read_resource(
+    eng: GatewayEngine,
+    transport: ClientTransport,
+    uri: str,
+) -> Vec<mcp.Resource.Contents> needs { std.sys.Clock, http.Client } fails { UpstreamError } {
+    let start_ns = std.sys.Clock.now()
+    let resolved: Option<(str, str)> = .None
+    let mock_opt: Option<MockServerDef> = .None
+    let connection: u64 = 0
+    let http_opt: Option<mcp.http.Client> = .None
+    let timeout_ms: u64 = 30_000
+
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        timeout_ms = st.config.gateway.call_timeout_ms
+        resolved = st.routes.resolve_resource(uri)
+        if resolved is .Some((sid, _)) {
+            connection = connection_id(st, sid)
+            if st.mocks.get_view(sid) is .Some(mk) {
+                mock_opt = .Some(mk.to_owned())
+            } else if st.http_clients.get_view(sid) is .Some(hc) {
+                http_opt = .Some(hc.to_owned())
+            }
+        }
+    }
+    let .Some((server_id, upstream_uri)) = resolved else {
+        fail UpstreamError { message: "resource not found: $uri" }
+    }
+    if mock_opt is .Some(mk) {
+        let txt = "${mk.resource_text}:$upstream_uri"
+        let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+        record_gateway_call(eng, transport, server_id, "resources/read", uri, .Ok, lat_us, uri.len(), txt.len(), uri, txt, .None, .None)
+        return [.Text { uri: uri.clone(), mime_type: .Some("text/plain"), text: txt, meta: .None }]
+    }
+    if http_opt is .Some(hc) {
+        let r_res = try { hc.read_resource(upstream_uri)? }
+        let current = eng.return_http_client(server_id, connection, move hc)
+        let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+        if !current {
+            let msg = eng.report_replaced(transport, "resources/read", uri, lat_us, uri.len())
+            fail UpstreamError { message: msg }
+        }
+        match move r_res {
+            .Ok(read) => {
+                record_gateway_call(eng, transport, server_id, "resources/read", uri, .Ok, lat_us, uri.len(), 0u64, uri, "ok", .None, .None)
+                return read.contents
+            }
+            .Err(e) => {
+                let msg = "$e"
+                record_gateway_call(eng, transport, server_id, "resources/read", uri, .Error, lat_us, uri.len(), msg.len(), uri, msg, .Some(msg.clone()), .None)
+                fail UpstreamError { message: msg }
+            }
+        }
+    }
+    let reply_opt = run_stdio_op(eng, server_id, connection, .ReadResource { uri: upstream_uri, timeout_ms })
+    let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+    match move reply_opt {
+        .Some(.Replaced) => {
+            let msg = eng.report_replaced(transport, "resources/read", uri, lat_us, uri.len())
+            fail UpstreamError { message: msg }
+        }
+        .Some(.Resource { result: .Ok(contents), stderr_tail }) => {
+            record_gateway_call(eng, transport, server_id, "resources/read", uri, .Ok, lat_us, uri.len(), 0u64, uri, "ok", .None, stderr_tail)
+            contents
+        }
+        .Some(.Resource { result: .Err(ue), stderr_tail }) => {
+            record_gateway_call(eng, transport, server_id, "resources/read", uri, .Error, lat_us, uri.len(), ue.message.len(), uri, ue.message, .Some(ue.message.clone()), stderr_tail)
+            fail ue
+        }
+        _ => fail UpstreamError { message: "upstream '$server_id' is not connected" }
+    }
+}
+
+/// Dispatches `prompts/get` across mock, HTTP, or stdio upstream.
+pub fn GatewayEngine.dispatch_get_prompt(
+    eng: GatewayEngine,
+    transport: ClientTransport,
+    public_name: str,
+    arguments: [(str, str)],
+) -> mcp.Prompt.Result needs { std.sys.Clock, http.Client } fails { UpstreamError } {
+    let start_ns = std.sys.Clock.now()
+    let route_opt: Option<PromptRoute> = .None
+    let mock_opt: Option<MockServerDef> = .None
+    let connection: u64 = 0
+    let http_opt: Option<mcp.http.Client> = .None
+    let timeout_ms: u64 = 30_000
+
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        timeout_ms = st.config.gateway.call_timeout_ms
+        if st.routes.prompts.get_view(public_name) is .Some(pr) {
+            route_opt = .Some(pr.to_owned())
+            connection = connection_id(st, pr.server_id)
+            if st.mocks.get_view(pr.server_id) is .Some(mk) {
+                mock_opt = .Some(mk.to_owned())
+            } else if st.http_clients.get_view(pr.server_id) is .Some(hc) {
+                http_opt = .Some(hc.to_owned())
+            }
+        }
+    }
+    let .Some(route) = route_opt else {
+        fail UpstreamError { message: "prompt not found: $public_name" }
+    }
+    if mock_opt is .Some(mk) {
+        let txt = "${mk.prompt_text}:${route.upstream_name}"
+        let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+        record_gateway_call(eng, transport, route.server_id, "prompts/get", public_name, .Ok, lat_us, public_name.len(), txt.len(), public_name, txt, .None, .None)
+        return mcp.Prompt.Result {
+            description: .Some("mock prompt")
+            messages: [mcp.Prompt.Message { role: .User, content: .Text { text: txt } }]
+        }
+    }
+    if http_opt is .Some(hc) {
+        let p_res = try { hc.get_prompt(route.upstream_name, arguments)? }
+        let current = eng.return_http_client(route.server_id, connection, move hc)
+        let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+        if !current {
+            let msg = eng.report_replaced(transport, "prompts/get", public_name, lat_us, public_name.len())
+            fail UpstreamError { message: msg }
+        }
+        match move p_res {
+            .Ok(pr) => {
+                record_gateway_call(eng, transport, route.server_id, "prompts/get", public_name, .Ok, lat_us, public_name.len(), 0u64, public_name, "ok", .None, .None)
+                return client_prompt_result_to_server(pr)
+            }
+            .Err(e) => {
+                let msg = "$e"
+                record_gateway_call(eng, transport, route.server_id, "prompts/get", public_name, .Error, lat_us, public_name.len(), msg.len(), public_name, msg, .Some(msg.clone()), .None)
+                fail UpstreamError { message: msg }
+            }
+        }
+    }
+    let arg_vec: Vec<(str, str)> = []
+    for (k, v) in arguments {
+        arg_vec.push((k.clone(), v.clone()))
+    }
+    let reply_opt = run_stdio_op(eng, route.server_id, connection, .GetPrompt { name: route.upstream_name, args: arg_vec, timeout_ms })
+    let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+    match move reply_opt {
+        .Some(.Replaced) => {
+            let msg = eng.report_replaced(transport, "prompts/get", public_name, lat_us, public_name.len())
+            fail UpstreamError { message: msg }
+        }
+        .Some(.Prompt { result: .Ok(pr), stderr_tail }) => {
+            record_gateway_call(eng, transport, route.server_id, "prompts/get", public_name, .Ok, lat_us, public_name.len(), 0u64, public_name, "ok", .None, stderr_tail)
+            pr
+        }
+        .Some(.Prompt { result: .Err(ue), stderr_tail }) => {
+            record_gateway_call(eng, transport, route.server_id, "prompts/get", public_name, .Error, lat_us, public_name.len(), ue.message.len(), public_name, ue.message, .Some(ue.message.clone()), stderr_tail)
+            fail ue
+        }
+        _ => fail UpstreamError { message: "upstream '${route.server_id}' is not connected" }
+    }
+}
