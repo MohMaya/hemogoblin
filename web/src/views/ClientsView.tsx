@@ -101,6 +101,12 @@ export function ClientsView() {
   const rowRefs = useRef<Map<ClientSlug, HTMLDivElement>>(new Map());
   const profileTriggerRefs = useRef<Map<ClientSlug, HTMLElement>>(new Map());
 
+  const homeDir = useMemo(() => {
+    const link = bootstrap?.cli_symlink_path ?? '';
+    const suffix = '/.local/bin/hemogoblin';
+    return link.endsWith(suffix) ? link.slice(0, -suffix.length) : undefined;
+  }, [bootstrap?.cli_symlink_path]);
+
   const attentionItems = bootstrap?.attention_items ?? [];
   const grouped = useMemo(() => groupClients(clients), [clients]);
   const otherOpen =
@@ -389,7 +395,7 @@ export function ClientsView() {
                   );
                   const activeProfileKey =
                     client.assigned_profile ?? bootstrap?.default_profile ?? 'default';
-                  const shortPath = shortenHomePath(client.primary_path);
+                  const shortPath = shortenHomePath(client.primary_path, homeDir);
                   const standaloneSummary =
                     client.status === 'mixed'
                       ? formatStandaloneSummary(client.importable_servers)
@@ -571,7 +577,7 @@ export function ClientsView() {
 
               <div className="divide-y divide-line-subtle overflow-hidden rounded-[10px] border border-line bg-surface">
                 {grouped.available.map((client) => {
-                  const shortPath = shortenHomePath(client.primary_path);
+                  const shortPath = shortenHomePath(client.primary_path, homeDir);
                   const standaloneSummary =
                     client.status === 'standalone'
                       ? formatStandaloneSummary(client.importable_servers)
@@ -780,7 +786,7 @@ export function ClientsView() {
 
                   <JsonView
                     raw={activeManualClient.manual_snippet}
-                    label={`${activeManualClient.label} (${shortenHomePath(activeManualClient.primary_path)})`}
+                    label={`${activeManualClient.label} (${shortenHomePath(activeManualClient.primary_path, homeDir)})`}
                     formatAsJson={activeManualClient.config_format === 'jsonc'}
                     onCopied={() =>
                       showToast(`Copied ${activeManualClient.label} config`, { tone: 'ok' })
