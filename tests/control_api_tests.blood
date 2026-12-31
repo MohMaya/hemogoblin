@@ -1202,3 +1202,68 @@ test "restore_client_backup RPC blocks out-of-root backups, symlink backups, and
         assert std.sys.Fs.read_text(cursor_file)? == orig_json
     }
 }
+
+test "list_clients suppresses gateway self-loop warnings and treats dangling symlinks as not_found" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-clients-warn")?
+        defer dir.close_quiet()
+        let cfg = GatewayConfig {}
+        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        save_config(cfg_path, cfg)?
+        let eng = GatewayEngine.new(cfg, .Some(cfg_path))?
+        defer eng.release()
+        let rt = test_make_runtime(dir.path())
+
+        // OpenCode config pointing back at Hemogoblin gateway.
+        let oc_dir = "${rt.home_dir}/.config/opencode"
+        std.sys.Fs.make_dir_all(oc_dir)?
+        let oc_json = "{\n  \"mcp\": {\n    \"hemogoblin\": { \"type\": \"remote\", \"url\": \"http://127.0.0.1:7420/mcp\" }\n  }\n}\n"
+        std.sys.write_text("$oc_dir/opencode.json", oc_json)?
+
+        // Zed config as a dangling symlink to a missing file.
+        let zed_dir = "${rt.home_dir}/.config/zed"
+        std.sys.Fs.make_dir_all(zed_dir)?
+        std.sys.Fs.symlink("${dir.path()}/missing-dotfiles/settings.json", "$zed_dir/settings.json")?
+
+        let raw = test_ctrl_raw(eng, rt, "list_clients", "{}")
+        let doc = std.json.Doc.parse(raw)?
+        let clients = jget(jget(doc.root(), "result")?, "clients")?
+        let oc_checked = false
+        let zed_checked = false
+        for i in 0..clients.len() {
+            let c = jat(clients, i)?
+            let slug = jget(c, "slug")?.as_str() ?? ""
+            if slug == "opencode" {
+                assert (jget(c, "status")?.as_str() ?? "") == "connected"
+                assert jget(c, "warnings")?.len() == 0u64
+                let files = jget(c, "files")?
+                for fi in 0..files.len() {
+                    let f = jat(files, fi)?
+                    assert jget(f, "warnings")?.len() == 0u64
+                }
+                oc_checked = true
+            }
+            if slug == "zed" {
+                assert jget(c, "found")?.as_bool() == .Some(false)
+                assert (jget(c, "status")?.as_str() ?? "") == "not_found"
+                assert jget(c, "warnings")?.len() == 0u64
+                zed_checked = true
+            }
+        }
+        assert oc_checked
+        assert zed_checked
+    }
+}
+
+test "cloudflare catalog entry points at unified OAuth MCP endpoint" {
+    let found = false
+    for c in official_connector_catalog() {
+        if c.slug == "cloudflare" {
+            assert c.default_url == .Some("https://mcp.cloudflare.com/mcp")
+            assert c.verified_url == .Some("https://mcp.cloudflare.com/mcp")
+            assert c.auth_hint == "oauth"
+            found = true
+        }
+    }
+    assert found
+}

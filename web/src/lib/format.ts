@@ -1,4 +1,11 @@
-import type { AuthHint, AuthKind, CatalogCategory, ClientStatus, ServerStatusKind } from '../types/protocol';
+import type {
+  AuthHint,
+  AuthKind,
+  CatalogCategory,
+  ClientStatus,
+  ImportableServerInfo,
+  ServerStatusKind,
+} from '../types/protocol';
 
 export function pluralize(count: number, singular: string, plural?: string): string {
   const form = count === 1 ? singular : (plural ?? `${singular}s`);
@@ -98,8 +105,27 @@ export function formatClientStatus(status: ClientStatus): string {
     case 'empty':
       return 'Ready to connect';
     case 'not_found':
-      return 'Not detected';
+      return 'Not installed';
   }
+}
+
+export function shortenHomePath(path: string): string {
+  return path
+    .replace(/^\/Users\/[^/]+\//, '~/')
+    .replace(/^\/home\/[^/]+\//, '~/')
+    .replace(/^[A-Za-z]:\\Users\\[^\\]+\\/, '~/');
+}
+
+export function formatStandaloneSummary(servers: readonly ImportableServerInfo[]): string {
+  if (servers.length === 0) return '';
+  const label = (s: ImportableServerInfo): string => (s.id.trim().length > 0 ? s.id.trim() : s.name);
+  if (servers.length === 1) {
+    return `1 standalone server (${label(servers[0]!)})`;
+  }
+  if (servers.length === 2) {
+    return `2 standalone servers (${label(servers[0]!)}, ${label(servers[1]!)})`;
+  }
+  return `${servers.length} standalone servers (${label(servers[0]!)}, ${label(servers[1]!)}, +${servers.length - 2} more)`;
 }
 
 export function formatServerStatus(status: ServerStatusKind, enabled: boolean = true): string {
@@ -116,6 +142,42 @@ export function formatServerStatus(status: ServerStatusKind, enabled: boolean = 
       return 'Needs attention';
     case 'stopped':
       return enabled ? 'Stopped' : 'Paused';
+  }
+}
+
+export type CatalogFilterGroup = 'all' | 'work' | 'developer' | 'data' | 'local';
+
+export const CATALOG_FILTER_GROUPS: readonly {
+  readonly id: CatalogFilterGroup;
+  readonly label: string;
+}[] = [
+  { id: 'all', label: 'All' },
+  { id: 'work', label: 'Work & Docs' },
+  { id: 'developer', label: 'Developer' },
+  { id: 'data', label: 'Data & Cloud' },
+  { id: 'local', label: 'Local & Web' },
+];
+
+export function catalogCategoryToGroup(
+  category: CatalogCategory,
+): Exclude<CatalogFilterGroup, 'all'> {
+  switch (category) {
+    case 'issue-tracking':
+    case 'docs':
+    case 'communication':
+    case 'design':
+      return 'work';
+    case 'developer':
+    case 'observability':
+    case 'payments':
+      return 'developer';
+    case 'database':
+    case 'cloud':
+      return 'data';
+    case 'local':
+    case 'browser':
+    case 'search':
+      return 'local';
   }
 }
 

@@ -292,7 +292,7 @@ priv fn run_oauth_worker(
             }
             .Err(oe) => {
                 eng.finish_failed_login(server_id, my_gen, oe.message)
-                eng.record_debug("oauth", "oauth.login", server_id, "error", DebugSample {}, "sign-in failed")
+                eng.record_debug("oauth", "oauth.login", server_id, "error", DebugSample {}, oe.message)
             }
         }
     }

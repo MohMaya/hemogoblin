@@ -1,4 +1,6 @@
-import { RefreshCw } from 'lucide-react';
+import { LucideProvider, RefreshCw } from 'lucide-react';
+import { MotionConfig } from 'motion/react';
+import { useEffect } from 'react';
 import { AddConnectionModal } from './components/AddConnectionModal';
 import { CommandPalette } from './components/CommandPalette';
 import { ConnectClientModal } from './components/ConnectClientModal';
@@ -7,7 +9,9 @@ import { Sidebar } from './components/Sidebar';
 import { ToastStack } from './components/ToastStack';
 import { BrandMark } from './components/ui/BrandMark';
 import { Button } from './components/ui/Button';
+import { TooltipProvider } from './components/ui/Tooltip';
 import { AppStoreProvider, useAppStore } from './lib/store';
+import { installNativeWindowDrag } from './lib/windowDrag';
 import { ActivityView } from './views/ActivityView';
 import { ClientsView } from './views/ClientsView';
 import { ConnectionsView } from './views/ConnectionsView';
@@ -19,8 +23,11 @@ function Shell() {
 
   if (loading) {
     return (
-      <div className="flex h-full w-full items-center justify-center bg-app text-ink-muted">
-        <div className="flex items-center gap-2.5 text-[13px]">
+      <div
+        data-hemo-drag="true"
+        className="flex h-full w-full items-center justify-center bg-app text-ink-muted"
+      >
+        <div className="type-label flex items-center gap-2.5 font-normal">
           <BrandMark size={20} />
           <span>Connecting to Hemogoblin…</span>
         </div>
@@ -34,10 +41,10 @@ function Shell() {
         <div className="max-w-[420px] space-y-3 rounded-[10px] border border-line bg-surface p-5">
           <div className="flex items-center gap-2">
             <BrandMark size={20} />
-            <h1 className="text-[14.5px] font-semibold">Cannot reach gateway</h1>
+            <h1 className="type-section text-ink">Cannot reach gateway</h1>
           </div>
-          <p className="text-[12.5px] text-ink-secondary">{initialError}</p>
-          <p className="text-[12px] text-ink-muted">
+          <p className="type-label font-normal text-ink-secondary">{initialError}</p>
+          <p className="type-meta text-ink-muted">
             Your configuration file is unchanged. Retry once the local gateway is running.
           </p>
           <Button variant="primary" size="sm" onClick={() => void refreshAll()}>
@@ -53,11 +60,13 @@ function Shell() {
     <div className="flex h-full w-full overflow-hidden">
       <Sidebar />
       <main className="min-w-0 flex-1 overflow-hidden bg-app">
-        {activeTab === 'clients' && <ClientsView />}
-        {activeTab === 'connections' && <ConnectionsView />}
-        {activeTab === 'tools' && <ToolsView />}
-        {activeTab === 'activity' && <ActivityView />}
-        {activeTab === 'settings' && <SettingsView />}
+        <div className="h-full">
+          {activeTab === 'clients' && <ClientsView />}
+          {activeTab === 'connections' && <ConnectionsView />}
+          {activeTab === 'tools' && <ToolsView />}
+          {activeTab === 'activity' && <ActivityView />}
+          {activeTab === 'settings' && <SettingsView />}
+        </div>
       </main>
 
       <AddConnectionModal />
@@ -70,9 +79,17 @@ function Shell() {
 }
 
 export function App() {
+  useEffect(() => installNativeWindowDrag(), []);
+
   return (
-    <AppStoreProvider>
-      <Shell />
-    </AppStoreProvider>
+    <MotionConfig reducedMotion="user">
+      <LucideProvider strokeWidth={1.75}>
+        <TooltipProvider>
+          <AppStoreProvider>
+            <Shell />
+          </AppStoreProvider>
+        </TooltipProvider>
+      </LucideProvider>
+    </MotionConfig>
   );
 }

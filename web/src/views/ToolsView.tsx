@@ -10,12 +10,18 @@ import {
   MessageSquareCode,
   Play,
   Plus,
-  Search,
   ShieldAlert,
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import { motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { SPRING_PILL } from '../lib/motion';
+import {
+  hasBlockingOverlay,
+  isInteractiveEventTarget,
+  stepLinearIndex,
+} from '../lib/keyboardNav';
 import {
   displayConnectionTitle,
   formatLatencyUs,
@@ -37,7 +43,10 @@ import type {
 import { Button } from '../components/ui/Button';
 import { DialogShell } from '../components/ui/DialogShell';
 import { JsonView } from '../components/ui/JsonView';
+import { KbdShortcut } from '../components/ui/Kbd';
 import { ToggleSwitch } from '../components/ui/Switch';
+import { SearchField, TextField } from '../components/ui/TextField';
+import { AppTooltip } from '../components/ui/Tooltip';
 
 type ToolsSubtab = 'tools' | 'resources' | 'prompts';
 
@@ -102,6 +111,7 @@ export function ToolsView() {
     expandedToolName,
     setExpandedToolName,
     openConnection,
+    anyOverlayOpen,
     refreshAll,
     showToast,
     reportError,
@@ -111,6 +121,7 @@ export function ToolsView() {
   const [search, setSearch] = useState('');
   const [chip, setChip] = useState<ToolFilterChip>('all');
   const [serverFilter, setServerFilter] = useState<string | null>(null);
+  const [activeToolName, setActiveToolName] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const scrollParentRef = useRef<HTMLDivElement | null>(null);
 
@@ -204,18 +215,19 @@ export function ToolsView() {
     }
   }, [expandedToolName, toolsData?.tools]);
 
-  // '/' focuses search
-  useEffect(() => {
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (isEditableEventTarget(ev.target)) return;
-      if (ev.key === '/' && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
-        ev.preventDefault();
-        searchRef.current?.focus();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  const resolvedActiveToolIndex = useMemo(() => {
+    if (subtab !== 'tools' || filteredTools.length === 0) return -1;
+    if (activeToolName !== null) {
+      const idx = filteredTools.findIndex((t) => t.public_name === activeToolName);
+      if (idx >= 0) return idx;
+    }
+    if (search.trim().length > 0) return 0;
+    if (expandedToolName !== null) {
+      const idx = filteredTools.findIndex((t) => t.public_name === expandedToolName);
+      if (idx >= 0) return idx;
+    }
+    return -1;
+  }, [subtab, filteredTools, activeToolName, search, expandedToolName]);
 
   const rowVirtualizer = useVirtualizer({
     count: filteredTools.length,
@@ -226,6 +238,76 @@ export function ToolsView() {
     },
     overscan: 8,
   });
+
+  const stepToolSelection = (delta: -1 | 1) => {
+    const nextIdx = stepLinearIndex(resolvedActiveToolIndex, delta, filteredTools.length);
+    const nextTool = filteredTools[nextIdx];
+    if (nextTool) {
+      setActiveToolName(nextTool.public_name);
+      rowVirtualizer.scrollToIndex(nextIdx, { align: 'auto' });
+    }
+  };
+
+  // Keyboard navigation: /, ↑/↓/J/K, Enter, Space, Esc
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (hasBlockingOverlay(anyOverlayOpen)) return;
+      if (isEditableEventTarget(ev.target)) return;
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+
+      if (ev.key === '/') {
+        ev.preventDefault();
+        searchRef.current?.focus();
+        return;
+      }
+
+      if (subtab !== 'tools' || filteredTools.length === 0) return;
+
+      if (ev.key === 'ArrowDown' || ev.key === 'j' || ev.key === 'J') {
+        ev.preventDefault();
+        stepToolSelection(1);
+        return;
+      }
+      if (ev.key === 'ArrowUp' || ev.key === 'k' || ev.key === 'K') {
+        ev.preventDefault();
+        stepToolSelection(-1);
+        return;
+      }
+      if (
+        ev.key === 'Enter' &&
+        resolvedActiveToolIndex >= 0 &&
+        !isInteractiveEventTarget(ev.target)
+      ) {
+        const tool = filteredTools[resolvedActiveToolIndex];
+        if (tool) {
+          ev.preventDefault();
+          setActiveToolName(tool.public_name);
+          setExpandedToolName(
+            expandedToolName === tool.public_name ? null : tool.public_name,
+          );
+        }
+        return;
+      }
+      if (
+        ev.key === ' ' &&
+        resolvedActiveToolIndex >= 0 &&
+        !isInteractiveEventTarget(ev.target)
+      ) {
+        const tool = filteredTools[resolvedActiveToolIndex];
+        if (tool && !tool.locked_by_config) {
+          ev.preventDefault();
+          void handleToggleTool(tool, !tool.enabled);
+        }
+        return;
+      }
+      if (ev.key === 'Escape' && expandedToolName !== null) {
+        ev.preventDefault();
+        setExpandedToolName(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [anyOverlayOpen, subtab, filteredTools, resolvedActiveToolIndex, expandedToolName]);
 
   const handleToggleDynamic = async (nextDynamic: boolean) => {
     if (!currentProfileObj) return;
@@ -394,14 +476,14 @@ export function ToolsView() {
         className="hemo-drag-region flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line-subtle px-6"
       >
         <div className="hemo-no-drag flex items-center gap-3">
-          <h1 className="text-[15px] font-semibold tracking-[-0.015em] text-ink">Tools</h1>
+          <h1 className="type-section text-ink">Tools</h1>
           <div className="flex items-center gap-1.5">
             <Layers size={13} className="text-ink-muted" aria-hidden="true" />
             <select
               aria-label="Active profile"
               value={activeProfile}
               onChange={(ev) => setActiveProfile(ev.target.value)}
-              className="h-7 rounded-[6px] border border-line bg-surface px-2 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
+              className="h-[30px] rounded-[7px] border border-line bg-[var(--input-bg)] px-2.5 type-meta text-ink transition-colors hover:border-line-strong focus:border-accent/70 focus:ring-[3px] focus:ring-accent/15 focus:outline-none"
             >
               {profiles.map((p) => (
                 <option key={p.name} value={p.name}>
@@ -409,37 +491,38 @@ export function ToolsView() {
                 </option>
               ))}
             </select>
-            <Button
-              variant="ghost"
-              size="xs"
-              onClick={() => setNewProfileOpen(true)}
-              title="Create a client profile"
-            >
-              <Plus size={12} aria-hidden="true" />
-              <span>Profile</span>
-            </Button>
-            {currentProfileObj && !currentProfileObj.is_implicit && !currentProfileObj.is_default && (
-              <Button
-                variant="ghost"
-                size="xs"
-                onClick={() => void handleDeleteProfile(currentProfileObj.name)}
-                aria-label={`Delete profile ${currentProfileObj.display_name}`}
-                title="Delete this custom profile"
-                className="text-ink-muted hover:text-err"
-              >
-                <Trash2 size={12} aria-hidden="true" />
+            <AppTooltip label="Create a client profile" side="bottom">
+              <Button variant="ghost" size="xs" onClick={() => setNewProfileOpen(true)}>
+                <Plus size={12} aria-hidden="true" />
+                <span>Profile</span>
               </Button>
+            </AppTooltip>
+            {currentProfileObj && !currentProfileObj.is_implicit && !currentProfileObj.is_default && (
+              <AppTooltip label="Delete this custom profile" side="bottom">
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => void handleDeleteProfile(currentProfileObj.name)}
+                  aria-label={`Delete profile ${currentProfileObj.display_name}`}
+                  className="text-ink-muted hover:text-err"
+                >
+                  <Trash2 size={12} aria-hidden="true" />
+                </Button>
+              </AppTooltip>
             )}
           </div>
         </div>
 
         <div className="hemo-no-drag flex items-center gap-3">
-          <div className="flex items-center gap-2 rounded-[7px] border border-line-subtle bg-surface px-2.5 py-1">
+          <div
+            data-hemo-no-drag="true"
+            className="flex items-center gap-2 rounded-[7px] border border-line-subtle bg-surface px-2.5 py-1"
+          >
             <div className="text-right">
-              <div className="text-[12px] font-medium text-ink leading-tight">
+              <div className="type-meta font-medium text-ink leading-tight">
                 Dynamic discovery
               </div>
-              <div className="text-[11px] text-ink-muted tabular-nums leading-tight">
+              <div className="type-caption text-ink-muted tabular-nums leading-tight">
                 {isDynamic
                   ? `~${dynamicMetaTokens} tok (saving ${formatTokens(Math.max(0, totalActiveTokens - dynamicMetaTokens))})`
                   : `hemo_search_tools + hemo_call_tool (~${dynamicMetaTokens} tok)`}
@@ -455,22 +538,23 @@ export function ToolsView() {
       </header>
 
       {/* Context Budget Bar + Client Cap + Sub-tabs + Controls */}
-      <div className="shrink-0 space-y-3 border-b border-line-subtle px-6 py-3.5">
+      <div className="shrink-0 border-b border-line-subtle px-6 py-3.5">
+        <div className="mx-auto w-full max-w-[960px] space-y-3">
         {/* Context Budget & Client Cap */}
         <div className="rounded-[9px] border border-line-subtle bg-surface px-4 py-3 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+          <div className="flex flex-wrap items-center justify-between gap-2 type-meta">
             <div className="flex flex-wrap items-baseline gap-2">
               <span className="font-medium text-ink tabular-nums">
                 {isDynamic ? formatTokens(dynamicMetaTokens) : formatTokens(totalActiveTokens)} active context
               </span>
-              <span className="text-[12px] text-ink-muted tabular-nums">
+              <span className="type-meta text-ink-muted tabular-nums">
                 {pluralize(toolsData?.context.active_tools ?? 0, 'active tool')} ·{' '}
                 {formatTokens(toolsData?.context.total_saved_tokens ?? 0)} saved
               </span>
             </div>
 
             <span
-              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium tabular-nums ${
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 type-caption font-medium tabular-nums ${
                 capStatus.severity === 'exceeded'
                   ? 'bg-err-bg text-err'
                   : capStatus.severity === 'warning'
@@ -496,21 +580,25 @@ export function ToolsView() {
               if (pct <= 0) return null;
               const selected = serverFilter === null || serverFilter === srv.server_id;
               return (
-                <button
+                <AppTooltip
                   key={srv.server_id}
-                  type="button"
-                  onClick={() =>
-                    setServerFilter((cur) => (cur === srv.server_id ? null : srv.server_id))
-                  }
-                  title={`${displayConnectionTitle(srv.server_name, srv.account_label)}: ${formatTokens(srv.active_tokens)}`}
-                  aria-label={`Filter by ${displayConnectionTitle(srv.server_name, srv.account_label)}`}
-                  style={{
-                    width: `${Math.max(pct, 1.5)}%`,
-                    backgroundColor: BAR_PALETTE[idx % BAR_PALETTE.length],
-                    opacity: selected ? 1 : 0.25,
-                  }}
-                  className="h-full transition-opacity"
-                />
+                  label={`${displayConnectionTitle(srv.server_name, srv.account_label)}: ${formatTokens(srv.active_tokens)}`}
+                  side="top"
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setServerFilter((cur) => (cur === srv.server_id ? null : srv.server_id))
+                    }
+                    aria-label={`Filter by ${displayConnectionTitle(srv.server_name, srv.account_label)}`}
+                    style={{
+                      width: `${Math.max(pct, 1.5)}%`,
+                      backgroundColor: BAR_PALETTE[idx % BAR_PALETTE.length],
+                      opacity: selected ? 1 : 0.25,
+                    }}
+                    className="h-full transition-opacity"
+                  />
+                </AppTooltip>
               );
             })}
           </div>
@@ -520,13 +608,21 @@ export function ToolsView() {
             <button
               type="button"
               onClick={() => setServerFilter(null)}
-              className={`rounded-full px-2 py-0.5 text-[11.5px] transition-colors ${
+              className={`relative rounded-full px-2.5 py-0.5 type-caption font-medium transition-colors ${
                 serverFilter === null
-                  ? 'bg-active font-medium text-ink'
+                  ? 'text-ink'
                   : 'text-ink-muted hover:bg-hover hover:text-ink'
               }`}
             >
-              All servers
+              {serverFilter === null && (
+                <motion.span
+                  layoutId="tools-server-filter"
+                  aria-hidden="true"
+                  transition={SPRING_PILL}
+                  className="absolute inset-0 rounded-full bg-active"
+                />
+              )}
+              <span className="relative z-10">All servers</span>
             </button>
             {perServer.map((srv, idx) => {
               const active = serverFilter === srv.server_id;
@@ -535,19 +631,27 @@ export function ToolsView() {
                   key={srv.server_id}
                   type="button"
                   onClick={() => setServerFilter((cur) => (cur === srv.server_id ? null : srv.server_id))}
-                  className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11.5px] tabular-nums transition-colors ${
-                    active
-                      ? 'bg-active font-medium text-ink'
-                      : 'text-ink-muted hover:bg-hover hover:text-ink'
+                  className={`relative inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 type-caption font-medium tabular-nums transition-colors ${
+                    active ? 'text-ink' : 'text-ink-muted hover:bg-hover hover:text-ink'
                   }`}
                 >
-                  <span
-                    aria-hidden="true"
-                    className="h-[6px] w-[6px] rounded-full"
-                    style={{ backgroundColor: BAR_PALETTE[idx % BAR_PALETTE.length] }}
-                  />
-                  <span>{displayConnectionTitle(srv.server_name, srv.account_label)}</span>
-                  <span className="text-ink-muted">{formatTokens(srv.active_tokens)}</span>
+                  {active && (
+                    <motion.span
+                      layoutId="tools-server-filter"
+                      aria-hidden="true"
+                      transition={SPRING_PILL}
+                      className="absolute inset-0 rounded-full bg-active"
+                    />
+                  )}
+                  <span className="relative z-10 inline-flex items-center gap-1.5">
+                    <span
+                      aria-hidden="true"
+                      className="h-[6px] w-[6px] rounded-full"
+                      style={{ backgroundColor: BAR_PALETTE[idx % BAR_PALETTE.length] }}
+                    />
+                    <span>{displayConnectionTitle(srv.server_name, srv.account_label)}</span>
+                    <span className="text-ink-muted">{formatTokens(srv.active_tokens)}</span>
+                  </span>
                 </button>
               );
             })}
@@ -564,43 +668,67 @@ export function ToolsView() {
             ];
             return (
               <div className="flex items-center gap-4" role="tablist" aria-label="Capability type">
-                {capTabs.map((st) => (
-                  <button
-                    key={st.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={subtab === st.id}
-                    onClick={() => setSubtab(st.id)}
-                    className={`pb-1 text-[12.5px] tabular-nums transition-colors ${
-                      subtab === st.id
-                        ? 'border-b-2 border-ink font-medium text-ink'
-                        : 'text-ink-muted hover:text-ink'
-                    }`}
-                  >
-                    {st.label}
-                  </button>
-                ))}
+                {capTabs.map((st) => {
+                  const active = subtab === st.id;
+                  return (
+                    <button
+                      key={st.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setSubtab(st.id)}
+                      className={`relative pb-1.5 type-meta font-medium tabular-nums transition-colors ${
+                        active ? 'text-ink' : 'text-ink-muted hover:text-ink'
+                      }`}
+                    >
+                      {st.label}
+                      {active && (
+                        <motion.span
+                          layoutId="tools-subtab-underline"
+                          aria-hidden="true"
+                          transition={SPRING_PILL}
+                          className="absolute right-0 bottom-0 left-0 h-[2px] rounded-full bg-ink"
+                        />
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             );
           })()}
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
-              <Search
-                size={13}
-                aria-hidden="true"
-                className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-muted"
-              />
-              <input
-                ref={searchRef}
-                type="search"
-                value={search}
-                onChange={(ev) => setSearch(ev.target.value)}
-                placeholder="Search tools… (/)"
-                aria-label="Search tools, resources, or prompts"
-                className="h-7 w-[210px] rounded-[6px] border border-line bg-surface pl-7 pr-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
-              />
-            </div>
+            <SearchField
+              ref={searchRef}
+              size="sm"
+              value={search}
+              onChange={(ev) => setSearch(ev.target.value)}
+              onClear={() => setSearch('')}
+              onKeyDown={(ev) => {
+                if (subtab !== 'tools') return;
+                if (ev.key === 'ArrowDown') {
+                  ev.preventDefault();
+                  stepToolSelection(1);
+                } else if (ev.key === 'ArrowUp') {
+                  ev.preventDefault();
+                  stepToolSelection(-1);
+                } else if (ev.key === 'Enter' && resolvedActiveToolIndex >= 0) {
+                  ev.preventDefault();
+                  const tool = filteredTools[resolvedActiveToolIndex];
+                  if (tool) {
+                    setActiveToolName(tool.public_name);
+                    setExpandedToolName(
+                      expandedToolName === tool.public_name ? null : tool.public_name,
+                    );
+                  }
+                  ev.currentTarget.blur();
+                }
+              }}
+              placeholder="Search tools…"
+              shortcut="/"
+              aria-label="Search tools, resources, or prompts"
+              containerClassName="w-[230px]"
+            />
 
             {subtab === 'tools' && (
               <div className="flex items-center gap-1">
@@ -630,27 +758,36 @@ export function ToolsView() {
         {subtab === 'tools' && (
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
-              {filterChips.map((fc) => (
-                <button
-                  key={fc.id}
-                  type="button"
-                  onClick={() => setChip(fc.id)}
-                  className={`rounded-full px-2.5 py-0.5 text-[12px] transition-colors ${
-                    chip === fc.id
-                      ? 'bg-active font-medium text-ink'
-                      : 'text-ink-muted hover:bg-hover hover:text-ink'
-                  }`}
-                >
-                  {fc.label}
-                </button>
-              ))}
+              {filterChips.map((fc) => {
+                const active = chip === fc.id;
+                return (
+                  <button
+                    key={fc.id}
+                    type="button"
+                    onClick={() => setChip(fc.id)}
+                    className={`relative rounded-full px-2.5 py-0.5 type-meta font-medium transition-colors ${
+                      active ? 'text-ink' : 'text-ink-muted hover:bg-hover hover:text-ink'
+                    }`}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="tools-chip-filter"
+                        aria-hidden="true"
+                        transition={SPRING_PILL}
+                        className="absolute inset-0 rounded-full bg-active"
+                      />
+                    )}
+                    <span className="relative z-10">{fc.label}</span>
+                  </button>
+                );
+              })}
             </div>
 
             {unusedEnabledTools.length > 0 && (
               <button
                 type="button"
                 onClick={() => void handlePruneUnused()}
-                className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-0.5 text-[11.5px] text-ink-secondary transition-colors hover:bg-hover hover:text-ink tabular-nums"
+                className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-0.5 type-caption text-ink-secondary transition-colors hover:bg-hover hover:text-ink tabular-nums"
               >
                 <Sparkles size={12} className="text-accent" aria-hidden="true" />
                 <span>
@@ -661,13 +798,15 @@ export function ToolsView() {
             )}
           </div>
         )}
+        </div>
       </div>
 
       {/* MAIN SCROLL AREA */}
       {subtab === 'tools' && (
         <div ref={scrollParentRef} className="flex-1 overflow-y-auto px-6 py-3">
+          <div className="mx-auto w-full max-w-[960px]">
           {filteredTools.length === 0 ? (
-            <div className="py-12 text-center text-[13px] text-ink-muted">
+            <div className="py-12 text-center type-label text-ink-muted">
               No tools match the current filters.
             </div>
           ) : (
@@ -682,11 +821,13 @@ export function ToolsView() {
                 const tool = filteredTools[vRow.index];
                 if (!tool) return null;
                 const expanded = expandedToolName === tool.public_name;
+                const isActive = vRow.index === resolvedActiveToolIndex;
 
                 return (
                   <div
                     key={tool.public_name}
                     data-index={vRow.index}
+                    data-active={isActive ? 'true' : undefined}
                     ref={rowVirtualizer.measureElement}
                     style={{
                       position: 'absolute',
@@ -699,17 +840,22 @@ export function ToolsView() {
                   >
                     <div
                       className={`overflow-hidden rounded-[8px] border transition-colors ${
-                        expanded
-                          ? 'border-line-strong bg-surface'
-                          : 'border-line-subtle bg-surface/70 hover:border-line'
+                        isActive && expanded
+                          ? 'border-accent/60 bg-surface ring-1 ring-accent/20'
+                          : isActive
+                            ? 'border-accent/60 bg-active/40 ring-1 ring-accent/20'
+                            : expanded
+                              ? 'border-line-strong bg-surface'
+                              : 'border-line-subtle bg-surface/70 hover:border-line'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
                         <button
                           type="button"
-                          onClick={() =>
-                            setExpandedToolName(expanded ? null : tool.public_name)
-                          }
+                          onClick={() => {
+                            setActiveToolName(tool.public_name);
+                            setExpandedToolName(expanded ? null : tool.public_name);
+                          }}
                           aria-expanded={expanded}
                           className="flex min-w-0 flex-1 items-start gap-2 text-left"
                         >
@@ -722,32 +868,35 @@ export function ToolsView() {
                           </span>
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-mono text-[12.5px] font-medium text-ink">
+                              <span className="font-mono type-meta font-medium text-ink">
                                 {tool.public_name}
                               </span>
                               {tool.annotations?.read_only && (
-                                <span className="rounded border border-line-subtle bg-elevated px-1.5 py-0.5 text-[10.5px] text-ink-muted">
+                                <span className="rounded border border-line-subtle bg-elevated px-1.5 py-0.5 type-caption text-ink-muted">
                                   Read-only
                                 </span>
                               )}
                               {tool.annotations?.destructive && (
-                                <span className="rounded bg-err-bg px-1.5 py-0.5 text-[10.5px] font-medium text-err">
+                                <span className="rounded bg-err-bg px-1.5 py-0.5 type-caption font-medium text-err">
                                   Destructive
                                 </span>
                               )}
                               {tool.schema_changed && (
-                                <span className="inline-flex items-center gap-1 rounded bg-warn-bg px-1.5 py-0.5 text-[10.5px] font-medium text-warn">
+                                <span className="inline-flex items-center gap-1 rounded bg-warn-bg px-1.5 py-0.5 type-caption font-medium text-warn">
                                   <ShieldAlert size={10} aria-hidden="true" />
                                   Schema changed
                                 </span>
                               )}
                               {tool.call_count === 0 && (
-                                <span className="text-[11px] text-ink-muted tabular-nums">
+                                <span className="type-caption text-ink-muted tabular-nums">
                                   0 calls
                                 </span>
                               )}
+                              {isActive && !expanded && (
+                                <KbdShortcut shortcut="↵" variant="compact" />
+                              )}
                             </div>
-                            <div className="mt-0.5 truncate text-[12px] text-ink-muted">
+                            <div className="mt-0.5 truncate type-meta text-ink-muted">
                               {displayConnectionTitle(tool.server_name, tool.account_label)} —{' '}
                               {tool.description}
                             </div>
@@ -756,18 +905,22 @@ export function ToolsView() {
 
                         <div className="flex shrink-0 items-center gap-3">
                           {tool.locked_by_config && (
-                            <button
-                              type="button"
-                              onClick={() => openConnection(tool.server_id, 'settings')}
-                              className="inline-flex items-center gap-1 rounded-[5px] border border-line-subtle bg-elevated px-2 py-0.5 text-[11px] text-ink-muted hover:text-ink"
-                              title="Controlled by connection allow/deny filter rule"
+                            <AppTooltip
+                              label="Controlled by connection allow/deny filter rule"
+                              side="top"
                             >
-                              <Lock size={10} aria-hidden="true" />
-                              <span>Filter rule</span>
-                              <ExternalLink size={10} aria-hidden="true" />
-                            </button>
+                              <button
+                                type="button"
+                                onClick={() => openConnection(tool.server_id, 'settings')}
+                                className="inline-flex items-center gap-1 rounded-[5px] border border-line-subtle bg-elevated px-2 py-0.5 type-caption text-ink-muted hover:text-ink"
+                              >
+                                <Lock size={10} aria-hidden="true" />
+                                <span>Filter rule</span>
+                                <ExternalLink size={10} aria-hidden="true" />
+                              </button>
+                            </AppTooltip>
                           )}
-                          <span className="w-[62px] text-right text-[12px] text-ink-secondary tabular-nums">
+                          <span className="w-[62px] text-right type-meta text-ink-secondary tabular-nums">
                             {formatTokens(tool.est_tokens)}
                           </span>
                           <ToggleSwitch
@@ -781,12 +934,12 @@ export function ToolsView() {
 
                       {expanded && (
                         <div className="space-y-3.5 border-t border-line-subtle bg-elevated/50 px-4 py-3.5">
-                          <p className="max-w-[65ch] text-[12.5px] leading-relaxed text-ink-secondary">
+                          <p className="max-w-[65ch] type-meta leading-relaxed text-ink-secondary">
                             {tool.description}
                           </p>
 
                           {tool.schema_changed && (
-                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[7px] border border-line bg-warn-bg/60 px-3 py-2 text-[12px]">
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[7px] border border-line bg-warn-bg/60 px-3 py-2 type-meta">
                               <div className="text-warn">
                                 <span className="font-medium">Rug-pull guard:</span>{' '}
                                 {tool.schema_diff ?? 'Tool schema changed since last approval.'}
@@ -802,7 +955,7 @@ export function ToolsView() {
                           )}
 
                           {tool.llm_name_warning && (
-                            <div className="rounded-[7px] bg-warn-bg/50 px-3 py-1.5 text-[12px] text-warn">
+                            <div className="rounded-[7px] bg-warn-bg/50 px-3 py-1.5 type-meta text-warn">
                               {tool.llm_name_warning}
                             </div>
                           )}
@@ -818,7 +971,7 @@ export function ToolsView() {
                             {/* Inline Tool Playground */}
                             <div className="space-y-2 rounded-[8px] border border-line bg-surface p-3">
                               <div className="flex items-center justify-between">
-                                <span className="text-[12px] font-medium text-ink">
+                                <span className="type-meta font-medium text-ink">
                                   Tool playground
                                 </span>
                                 <Button
@@ -828,7 +981,10 @@ export function ToolsView() {
                                   onClick={() => void handleRunPlayground(tool)}
                                 >
                                   <Play size={11} aria-hidden="true" />
-                                  <span>{playgroundBusy ? 'Running…' : 'Run tool (⌘↵)'}</span>
+                                  <span>{playgroundBusy ? 'Running…' : 'Run tool'}</span>
+                                  {!playgroundBusy && (
+                                    <KbdShortcut shortcut="⌘↵" variant="ghost" className="text-btn-primary-ink" />
+                                  )}
                                 </Button>
                               </div>
 
@@ -843,11 +999,11 @@ export function ToolsView() {
                                 }}
                                 aria-label={`JSON arguments for ${tool.public_name}`}
                                 rows={4}
-                                className="w-full rounded-[6px] border border-line bg-[var(--bg-code)] p-2 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
+                                className="w-full rounded-[6px] border border-line bg-[var(--bg-code)] p-2 font-mono type-meta text-ink focus:border-line-strong focus:outline-none"
                               />
 
                               {playgroundErr && (
-                                <div role="alert" className="rounded bg-err-bg px-2.5 py-1.5 text-[12px] text-err">
+                                <div role="alert" className="rounded bg-err-bg px-2.5 py-1.5 type-meta text-err">
                                   {playgroundErr}
                                 </div>
                               )}
@@ -870,17 +1026,18 @@ export function ToolsView() {
               })}
             </div>
           )}
+          </div>
         </div>
       )}
 
       {subtab === 'resources' && (
         <div className="flex-1 overflow-y-auto px-6 py-4">
           {filteredResources.length === 0 ? (
-            <div className="py-12 text-center text-[13px] text-ink-muted">
+            <div className="py-12 text-center type-label text-ink-muted">
               No resources exposed in this profile.
             </div>
           ) : (
-            <div className="mx-auto max-w-[920px] divide-y divide-line-subtle rounded-[9px] border border-line bg-surface">
+            <div className="mx-auto max-w-[960px] overflow-hidden divide-y divide-line-subtle rounded-[9px] border border-line bg-surface">
               {filteredResources.map((res) => (
                 <div
                   key={res.public_uri}
@@ -889,13 +1046,13 @@ export function ToolsView() {
                   <div className="flex min-w-0 items-center gap-2.5">
                     <FileText size={14} className="shrink-0 text-ink-muted" aria-hidden="true" />
                     <div className="min-w-0">
-                      <div className="text-[13px] font-medium text-ink">{res.name}</div>
-                      <div className="truncate font-mono text-[11.5px] text-ink-muted">
+                      <div className="type-label font-medium text-ink">{res.name}</div>
+                      <div className="truncate font-mono type-caption text-ink-muted">
                         {res.public_uri}
                       </div>
                     </div>
                   </div>
-                  <span className="shrink-0 text-[12px] text-ink-muted">{res.server_name}</span>
+                  <span className="shrink-0 type-meta text-ink-muted">{res.server_name}</span>
                 </div>
               ))}
             </div>
@@ -906,11 +1063,11 @@ export function ToolsView() {
       {subtab === 'prompts' && (
         <div className="flex-1 overflow-y-auto px-6 py-4">
           {filteredPrompts.length === 0 ? (
-            <div className="py-12 text-center text-[13px] text-ink-muted">
+            <div className="py-12 text-center type-label text-ink-muted">
               No prompts exposed in this profile.
             </div>
           ) : (
-            <div className="mx-auto max-w-[920px] divide-y divide-line-subtle rounded-[9px] border border-line bg-surface">
+            <div className="mx-auto max-w-[960px] overflow-hidden divide-y divide-line-subtle rounded-[9px] border border-line bg-surface">
               {filteredPrompts.map((prompt) => (
                 <div
                   key={prompt.public_name}
@@ -923,13 +1080,13 @@ export function ToolsView() {
                       aria-hidden="true"
                     />
                     <div className="min-w-0">
-                      <div className="font-mono text-[12.5px] font-medium text-ink">
+                      <div className="font-mono type-meta font-medium text-ink">
                         {prompt.public_name}
                       </div>
-                      <div className="mt-0.5 text-[12px] text-ink-muted">{prompt.description}</div>
+                      <div className="mt-0.5 type-meta text-ink-muted">{prompt.description}</div>
                     </div>
                   </div>
-                  <span className="shrink-0 text-[12px] text-ink-muted">{prompt.server_name}</span>
+                  <span className="shrink-0 type-meta text-ink-muted">{prompt.server_name}</span>
                 </div>
               ))}
             </div>
@@ -967,49 +1124,48 @@ export function ToolsView() {
           <div>
             <label
               htmlFor="profile-name-input"
-              className="mb-1 block text-[12px] font-medium text-ink-secondary"
+              className="mb-1 block type-meta font-medium text-ink-secondary"
             >
               Profile name
             </label>
-            <input
+            <TextField
               id="profile-name-input"
-              type="text"
+              size="md"
               autoFocus
               value={newProfileName}
               onChange={(ev) => setNewProfileName(ev.target.value)}
               placeholder="Coding, Design, Support…"
-              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
             />
           </div>
 
           <div>
-            <div className="mb-1 text-[12px] font-medium text-ink-secondary">Discovery mode</div>
+            <div className="mb-1 type-meta font-medium text-ink-secondary">Discovery mode</div>
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
                 onClick={() => setNewProfileMode('explicit')}
-                className={`rounded-[7px] border p-2.5 text-left text-[12px] transition-colors ${
+                className={`rounded-[7px] border p-2.5 text-left type-meta transition-colors ${
                   newProfileMode === 'explicit'
                     ? 'border-line-strong bg-active text-ink'
                     : 'border-line bg-surface text-ink-muted hover:text-ink'
                 }`}
               >
                 <div className="font-medium text-ink">Explicit tools</div>
-                <div className="mt-0.5 text-[11.5px] text-ink-muted">
+                <div className="mt-0.5 type-caption text-ink-muted">
                   Expose selected tools directly
                 </div>
               </button>
               <button
                 type="button"
                 onClick={() => setNewProfileMode('dynamic')}
-                className={`rounded-[7px] border p-2.5 text-left text-[12px] transition-colors ${
+                className={`rounded-[7px] border p-2.5 text-left type-meta transition-colors ${
                   newProfileMode === 'dynamic'
                     ? 'border-line-strong bg-active text-ink'
                     : 'border-line bg-surface text-ink-muted hover:text-ink'
                 }`}
               >
                 <div className="font-medium text-ink">Dynamic discovery</div>
-                <div className="mt-0.5 text-[11.5px] text-ink-muted">
+                <div className="mt-0.5 type-caption text-ink-muted">
                   2 meta-tools (~620 tok total)
                 </div>
               </button>
@@ -1017,7 +1173,7 @@ export function ToolsView() {
           </div>
 
           <div>
-            <div className="mb-1 text-[12px] font-medium text-ink-secondary">
+            <div className="mb-1 type-meta font-medium text-ink-secondary">
               Included connections (leave empty for all)
             </div>
             <div className="max-h-[160px] space-y-1 overflow-y-auto rounded-[7px] border border-line bg-surface p-2">
@@ -1026,7 +1182,7 @@ export function ToolsView() {
                 return (
                   <label
                     key={acct.id}
-                    className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-[12.5px] hover:bg-hover"
+                    className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 type-meta hover:bg-hover"
                   >
                     <input
                       type="checkbox"

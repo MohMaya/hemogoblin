@@ -583,9 +583,19 @@ int32_t hemo_webview_recv_rpc_u64(
 // ============================================================================
 
 @interface HemoTrackedWindow : NSWindow
+@property(nonatomic, strong, nullable) NSEvent *lastLeftMouseDownEvent;
 @end
 
 @implementation HemoTrackedWindow
+- (void)sendEvent:(NSEvent *)event {
+    if (event.type == NSEventTypeLeftMouseDown) {
+        self.lastLeftMouseDownEvent = event;
+    } else if (event.type == NSEventTypeLeftMouseUp) {
+        self.lastLeftMouseDownEvent = nil;
+    }
+    [super sendEvent:event];
+}
+
 - (void)dealloc {
     atomic_fetch_add(&g_windows_deallocated, 1);
 }
@@ -1710,11 +1720,39 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     WKWebViewConfiguration *wvConfig = [[WKWebViewConfiguration alloc] init];
     wvConfig.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
 
+    NSString *devURLStr = hemo_resolve_dev_url();
+    const char *dbgEnv = getenv("HEMOGOBLIN_DEBUG");
+    BOOL debugOn = (dbgEnv != NULL && strcmp(dbgEnv, "1") == 0);
+
     WKUserContentController *ucc = [[WKUserContentController alloc] init];
     HemoWeakScriptMessageHandler *weakHandler = [[HemoWeakScriptMessageHandler alloc] initWithTarget:self];
     [ucc addScriptMessageHandlerWithReply:weakHandler
                              contentWorld:WKContentWorld.pageWorld
                                      name:@"hemo"];
+    [ucc addScriptMessageHandlerWithReply:weakHandler
+                             contentWorld:WKContentWorld.pageWorld
+                                     name:@"hemoWindow"];
+    if (debugOn) {
+        [ucc addScriptMessageHandlerWithReply:weakHandler
+                                 contentWorld:WKContentWorld.pageWorld
+                                         name:@"hemoLog"];
+        NSString *logScriptSrc = @"(function(){"
+            "if(window.__hemoLogInstalled)return;window.__hemoLogInstalled=true;"
+            "function fmt(a){var o=[];for(var i=0;i<a.length;i++){var v=a[i];"
+            "if(typeof v==='string'){o.push(v);}else if(v instanceof Error){o.push(v.stack||v.message||String(v));}"
+            "else{try{o.push(JSON.stringify(v));}catch(_){o.push(String(v));}}}"
+            "return o.join(' ').replace(/\\r?\\n/g,'\\\\n').slice(0,1000);}"
+            "function send(lvl,msg){try{window.webkit.messageHandlers.hemoLog.postMessage(lvl+': '+msg).catch(function(){});}catch(_){}}"
+            "['log','info','warn','error'].forEach(function(lvl){"
+            "var orig=console[lvl];console[lvl]=function(){send(lvl,fmt(arguments));if(orig)return orig.apply(console,arguments);};});"
+            "window.addEventListener('error',function(e){send('uncaught',(e.message||'')+' @'+(e.filename||'')+':'+(e.lineno||0));});"
+            "window.addEventListener('unhandledrejection',function(e){send('rejection',fmt([e.reason]));});"
+            "})();";
+        WKUserScript *logScript = [[WKUserScript alloc] initWithSource:logScriptSrc
+                                                         injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                      forMainFrameOnly:YES];
+        [ucc addUserScript:logScript];
+    }
     wvConfig.userContentController = ucc;
 
     HemoSchemeHandler *schemeHandler = [[HemoSchemeHandler alloc] init];
@@ -1730,11 +1768,13 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     webView.UIDelegate = self;
     webView.underPageBackgroundColor = bgColor;
 
-    NSString *devURLStr = hemo_resolve_dev_url();
-    const char *dbgEnv = getenv("HEMOGOBLIN_DEBUG");
-    BOOL debugOn = (dbgEnv != NULL && strcmp(dbgEnv, "1") == 0);
     if (@available(macOS 13.3, *)) {
         webView.inspectable = (cfg.inspectable || devURLStr != nil || debugOn);
+    }
+    if (debugOn) {
+        fprintf(stderr, "[hemo-webview] createWindowAndWebView inspectable=%d\n",
+                (cfg.inspectable || devURLStr != nil || debugOn) ? 1 : 0);
+        fflush(stderr);
     }
 
     self.drawsBgKvcAttempted = NO;
@@ -1834,6 +1874,8 @@ static NSString *hemo_json_string_literal(NSString *raw) {
         }
         WKUserContentController *ucc = wv.configuration.userContentController;
         [ucc removeScriptMessageHandlerForName:@"hemo" contentWorld:WKContentWorld.pageWorld];
+        [ucc removeScriptMessageHandlerForName:@"hemoWindow" contentWorld:WKContentWorld.pageWorld];
+        [ucc removeScriptMessageHandlerForName:@"hemoLog" contentWorld:WKContentWorld.pageWorld];
         [ucc removeAllScriptMessageHandlers];
         [ucc removeAllUserScripts];
         wv.navigationDelegate = nil;
@@ -1864,6 +1906,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
         HemoTrackedWindow *win = self.window;
         self.window = nil;
         if (win) {
+            win.lastLeftMouseDownEvent = nil;
             win.delegate = nil;
             [win makeFirstResponder:nil];
             win.contentView = [[NSView alloc] initWithFrame:NSZeroRect];
@@ -1903,6 +1946,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
         HemoTrackedWindow *win = self.window;
         self.window = nil;
         if (win) {
+            win.lastLeftMouseDownEvent = nil;
             win.delegate = nil;
             [win makeFirstResponder:nil];
             win.contentView = [[NSView alloc] initWithFrame:NSZeroRect];
@@ -1964,6 +2008,12 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     self.pageFinished = YES;
     webView.alphaValue = 1.0;
 
+    const char *dbgEnv = getenv("HEMOGOBLIN_DEBUG");
+    if (dbgEnv != NULL && strcmp(dbgEnv, "1") == 0) {
+        fprintf(stderr, "[hemo-webview] didFinishNavigation %.1fms\n", self.lastOpenToFinishMs);
+        fflush(stderr);
+    }
+
     if (self.earlyEvents.count > 0) {
         NSArray<NSString *> *queued = [self.earlyEvents copy];
         [self.earlyEvents removeAllObjects];
@@ -2014,6 +2064,58 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     }
     if (!message.frameInfo.isMainFrame) {
         replyHandler(nil, @"forbidden_non_main_frame");
+        return;
+    }
+
+    if ([message.name isEqualToString:@"hemoWindow"]) {
+        NSString *action = [message.body isKindOfClass:[NSString class]]
+            ? (NSString *)message.body
+            : @"";
+        // Resolve the WebKit reply immediately before AppKit enters a modal drag loop.
+        replyHandler(@YES, nil);
+
+        const char *dbgEnv = getenv("HEMOGOBLIN_DEBUG");
+        BOOL debugOn = (dbgEnv != NULL && strcmp(dbgEnv, "1") == 0);
+        HemoTrackedWindow *win = self.window;
+        if (!win) return;
+
+        if ([action isEqualToString:@"drag"]) {
+            NSEvent *downEv = win.lastLeftMouseDownEvent;
+            win.lastLeftMouseDownEvent = nil;
+            if (downEv != nil &&
+                downEv.type == NSEventTypeLeftMouseDown &&
+                downEv.clickCount == 1 &&
+                ([NSEvent pressedMouseButtons] & 1) != 0) {
+                if (debugOn) {
+                    fprintf(stderr, "[hemo-webview] window drag\n");
+                    fflush(stderr);
+                }
+                [win performWindowDragWithEvent:downEv];
+            }
+        } else if ([action isEqualToString:@"dblclick"]) {
+            win.lastLeftMouseDownEvent = nil;
+            NSString *dblAction = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleActionOnDoubleClick"];
+            if (debugOn) {
+                fprintf(stderr, "[hemo-webview] window dblclick action=%s\n",
+                        (dblAction ?: @"Maximize").UTF8String);
+                fflush(stderr);
+            }
+            if ([dblAction isEqualToString:@"Minimize"]) {
+                [win performMiniaturize:nil];
+            } else if (![dblAction isEqualToString:@"None"]) {
+                [win performZoom:nil];
+            }
+        }
+        return;
+    }
+
+    if ([message.name isEqualToString:@"hemoLog"]) {
+        NSString *line = [message.body isKindOfClass:[NSString class]]
+            ? (NSString *)message.body
+            : [NSString stringWithFormat:@"%@", message.body ?: @""];
+        fprintf(stderr, "[hemo-js] %s\n", line.UTF8String);
+        fflush(stderr);
+        replyHandler(@YES, nil);
         return;
     }
 
@@ -2093,6 +2195,12 @@ static NSString *hemo_json_string_literal(NSString *raw) {
         (void)result;
         if (error != nil) {
             atomic_fetch_add(&g_events_js_errors, 1);
+            const char *dbgEnv = getenv("HEMOGOBLIN_DEBUG");
+            if (dbgEnv != NULL && strcmp(dbgEnv, "1") == 0) {
+                fprintf(stderr, "[hemo-webview] evaluateJavaScript error: %s\n",
+                        error.localizedDescription.UTF8String);
+                fflush(stderr);
+            }
         }
     }];
 }
@@ -2101,7 +2209,14 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     if (!self.webView) return;
     [self.webView evaluateJavaScript:script completionHandler:^(id _Nullable result, NSError * _Nullable error) {
         (void)result;
-        (void)error;
+        if (error != nil) {
+            const char *dbgEnv = getenv("HEMOGOBLIN_DEBUG");
+            if (dbgEnv != NULL && strcmp(dbgEnv, "1") == 0) {
+                fprintf(stderr, "[hemo-webview] evaluateJavaScript error: %s\n",
+                        error.localizedDescription.UTF8String);
+                fflush(stderr);
+            }
+        }
     }];
 }
 

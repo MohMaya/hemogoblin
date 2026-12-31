@@ -425,6 +425,65 @@ export function buildCommandPaletteItems(input: {
   return items;
 }
 
+export interface GroupedClients {
+  readonly connected: readonly ClientInfo[];
+  readonly available: readonly ClientInfo[];
+  readonly other: readonly ClientInfo[];
+  readonly connectedCount: number;
+  readonly mixedCount: number;
+  readonly liveCount: number;
+  readonly availableCount: number;
+}
+
+export function groupClients(clients: readonly ClientInfo[]): GroupedClients {
+  const connected: ClientInfo[] = [];
+  const available: ClientInfo[] = [];
+  const other: ClientInfo[] = [];
+  let mixedCount = 0;
+  let liveCount = 0;
+
+  for (const c of clients) {
+    if (c.status === 'connected' || c.status === 'mixed') {
+      connected.push(c);
+      if (c.status === 'mixed') mixedCount += 1;
+      if (c.live_sessions.length > 0) liveCount += 1;
+    } else if (c.status === 'standalone' || c.status === 'empty') {
+      available.push(c);
+    } else {
+      other.push(c);
+    }
+  }
+
+  connected.sort((a, b) => {
+    const aLive = a.live_sessions.length > 0 ? 0 : 1;
+    const bLive = b.live_sessions.length > 0 ? 0 : 1;
+    if (aLive !== bLive) return aLive - bLive;
+    const aMixed = a.status === 'mixed' ? 0 : 1;
+    const bMixed = b.status === 'mixed' ? 0 : 1;
+    if (aMixed !== bMixed) return aMixed - bMixed;
+    return a.label.localeCompare(b.label);
+  });
+
+  available.sort((a, b) => {
+    const aRank = a.status === 'standalone' ? 0 : 1;
+    const bRank = b.status === 'standalone' ? 0 : 1;
+    if (aRank !== bRank) return aRank - bRank;
+    return a.label.localeCompare(b.label);
+  });
+
+  other.sort((a, b) => a.label.localeCompare(b.label));
+
+  return {
+    connected,
+    available,
+    other,
+    connectedCount: connected.length,
+    mixedCount,
+    liveCount,
+    availableCount: available.length,
+  };
+}
+
 export function isEditableEventTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;

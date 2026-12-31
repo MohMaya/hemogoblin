@@ -1,8 +1,8 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
-  --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+  --font-sans: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
   --color-app: var(--bg-app);
   --color-sidebar: var(--bg-sidebar);
@@ -53,6 +53,13 @@
   --bg-hover: #1f2329;
   --bg-active: #252a32;
   --bg-code: #0f1114;
+  --dot-grid: rgba(255, 255, 255, 0.075);
+  --input-bg: #111317;
+  --input-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.32), 0 1px 0 rgba(255, 255, 255, 0.03);
+  --tooltip-bg: #22262e;
+  --tooltip-text: #f3f4f6;
+  --tooltip-border: rgba(255, 255, 255, 0.14);
+  --tooltip-kbd-bg: rgba(255, 255, 255, 0.11);
 
   --border-subtle: rgba(255, 255, 255, 0.08);
   --border-default: rgba(255, 255, 255, 0.13);
@@ -103,6 +110,7 @@
     0 8px 20px -6px rgba(0, 0, 0, 0.48);
 
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   color-scheme: dark;
 }
 
@@ -115,6 +123,13 @@
   --bg-hover: #f0f2f5;
   --bg-active: #e4e7ee;
   --bg-code: #f5f6f8;
+  --dot-grid: rgba(15, 23, 42, 0.11);
+  --input-bg: #ffffff;
+  --input-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.05), 0 1px 0 rgba(255, 255, 255, 0.9);
+  --tooltip-bg: #181a1f;
+  --tooltip-text: #f4f5f7;
+  --tooltip-border: rgba(255, 255, 255, 0.1);
+  --tooltip-kbd-bg: rgba(255, 255, 255, 0.16);
 
   --border-subtle: rgba(15, 23, 42, 0.08);
   --border-default: rgba(15, 23, 42, 0.14);
@@ -165,6 +180,7 @@
     0 8px 20px -6px rgba(15, 23, 42, 0.12);
 
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   color-scheme: light;
 }
 
@@ -184,12 +200,26 @@
     padding: 0;
     font-family: var(--font-sans);
     font-size: 13px;
-    line-height: 1.45;
+    line-height: 20px;
+    letter-spacing: -0.01em;
+    font-optical-sizing: auto;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     color: var(--text-primary);
     background-color: var(--bg-app);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     overflow: hidden;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--font-mono);
+    font-feature-settings: "liga" 0, "calt" 0;
+  }
+
+  svg.lucide {
+    flex-shrink: 0;
   }
 
   html.hemo-native,
@@ -219,6 +249,73 @@
   button:not(:disabled) {
     cursor: pointer;
   }
+
+  input[type="search"]::-webkit-search-decoration,
+  input[type="search"]::-webkit-search-cancel-button,
+  input[type="search"]::-webkit-search-results-button,
+  input[type="search"]::-webkit-search-results-decoration {
+    -webkit-appearance: none;
+    appearance: none;
+  }
+}
+
+@layer components {
+  .type-caption {
+    font-size: 11px;
+    line-height: 16px;
+    font-weight: 400;
+    letter-spacing: 0;
+  }
+
+  .type-meta {
+    font-size: 12px;
+    line-height: 16px;
+    font-weight: 400;
+    letter-spacing: 0;
+  }
+
+  .type-label {
+    font-size: 13px;
+    line-height: 20px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+  }
+
+  .type-body {
+    font-size: 14px;
+    line-height: 22px;
+    font-weight: 400;
+    letter-spacing: -0.01em;
+  }
+
+  .type-section {
+    font-size: 16px;
+    line-height: 24px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+
+  .type-page {
+    font-size: 24px;
+    line-height: 32px;
+    font-weight: 600;
+    letter-spacing: -0.025em;
+  }
+
+  .type-display {
+    font-size: 40px;
+    line-height: 48px;
+    font-weight: 600;
+    letter-spacing: -0.04em;
+  }
+}
+
+.hemo-sidebar-traffic-spacer {
+  height: 12px;
+}
+
+html.hemo-native .hemo-sidebar-traffic-spacer {
+  height: 38px;
 }
 
 .hemo-sidebar {
@@ -227,6 +324,13 @@
 
 html.hemo-native .hemo-sidebar {
   background-color: var(--bg-sidebar-native);
+}
+
+.hemo-dot-canvas {
+  background-color: var(--bg-app);
+  background-image: radial-gradient(circle, var(--dot-grid) 1px, transparent 1px);
+  background-size: 20px 20px;
+  background-position: 10px 10px;
 }
 
 .hemo-drag-region {
@@ -265,38 +369,7 @@ html.hemo-native .hemo-sidebar {
   background-clip: padding-box;
 }
 
-/* Motion discipline: calm, fast, compositor-only, reduced-motion compliant */
-@keyframes hemo-fade-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-
-@keyframes hemo-dialog-in {
-  from {
-    opacity: 0;
-    transform: translate(-50%, -48%) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
-  }
-}
-
-@keyframes hemo-drawer-in {
-  from {
-    opacity: 0;
-    transform: translateX(16px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
-}
-
+/* Motion discipline: calm, fast, compositor-only, interruptible, reduced-motion compliant */
 @keyframes hemo-toast-in {
   from {
     opacity: 0;
@@ -309,15 +382,123 @@ html.hemo-native .hemo-sidebar {
 }
 
 .hemo-backdrop {
-  animation: hemo-fade-in 140ms var(--ease-out);
+  opacity: 1;
+  transition: opacity 150ms var(--ease-out);
+}
+
+.hemo-backdrop[data-starting-style],
+.hemo-backdrop[data-ending-style] {
+  opacity: 0;
+}
+
+.hemo-backdrop[data-ending-style] {
+  transition-duration: 120ms;
+  pointer-events: none;
 }
 
 .hemo-dialog {
-  animation: hemo-dialog-in 160ms var(--ease-out);
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity 160ms var(--ease-out),
+    transform 160ms var(--ease-out);
+}
+
+.hemo-dialog[data-starting-style],
+.hemo-dialog[data-ending-style] {
+  opacity: 0;
+  transform: translate3d(0, 6px, 0) scale(0.97);
+}
+
+.hemo-dialog[data-ending-style] {
+  transition-duration: 120ms;
+  pointer-events: none;
+}
+
+.hemo-palette {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity 110ms var(--ease-out),
+    transform 110ms var(--ease-out);
+}
+
+.hemo-palette[data-starting-style],
+.hemo-palette[data-ending-style] {
+  opacity: 0;
+  transform: translate3d(0, -4px, 0) scale(0.985);
+}
+
+.hemo-palette[data-ending-style] {
+  transition-duration: 90ms;
+  pointer-events: none;
 }
 
 .hemo-drawer {
-  animation: hemo-drawer-in 180ms var(--ease-out);
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition:
+    opacity 200ms var(--ease-drawer),
+    transform 200ms var(--ease-drawer);
+}
+
+.hemo-drawer[data-starting-style],
+.hemo-drawer[data-ending-style] {
+  opacity: 0;
+  transform: translate3d(24px, 0, 0);
+}
+
+.hemo-drawer[data-ending-style] {
+  transition-duration: 150ms;
+  pointer-events: none;
+}
+
+.hemo-menu {
+  opacity: 1;
+  transform: scale(1);
+  transform-origin: var(--transform-origin, top right);
+  transition:
+    opacity 120ms var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+
+.hemo-menu[data-starting-style],
+.hemo-menu[data-ending-style] {
+  opacity: 0;
+  transform: scale(0.96);
+}
+
+.hemo-menu[data-ending-style] {
+  transition-duration: 90ms;
+  pointer-events: none;
+}
+
+.hemo-menu[data-instant] {
+  transition-duration: 0ms;
+}
+
+.hemo-tooltip {
+  opacity: 1;
+  transform: scale(1);
+  transform-origin: var(--transform-origin, top center);
+  transition:
+    opacity 110ms var(--ease-out),
+    transform 110ms var(--ease-out);
+}
+
+.hemo-tooltip[data-starting-style],
+.hemo-tooltip[data-ending-style] {
+  opacity: 0;
+  transform: scale(0.96);
+}
+
+.hemo-tooltip[data-ending-style] {
+  transition-duration: 80ms;
+  pointer-events: none;
+}
+
+.hemo-tooltip[data-instant] {
+  transition-duration: 0ms;
 }
 
 .hemo-toast {
@@ -332,5 +513,18 @@ html.hemo-native .hemo-sidebar {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+
+  .hemo-dialog[data-starting-style],
+  .hemo-dialog[data-ending-style],
+  .hemo-palette[data-starting-style],
+  .hemo-palette[data-ending-style],
+  .hemo-drawer[data-starting-style],
+  .hemo-drawer[data-ending-style],
+  .hemo-menu[data-starting-style],
+  .hemo-menu[data-ending-style],
+  .hemo-tooltip[data-starting-style],
+  .hemo-tooltip[data-ending-style] {
+    transform: none !important;
   }
 }

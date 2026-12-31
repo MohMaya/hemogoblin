@@ -44,11 +44,11 @@ export function JsonView(props: JsonViewProps) {
     <div className="overflow-hidden rounded-[8px] border border-line bg-[var(--bg-code)]">
       {props.label !== undefined && (
         <div className="flex items-center justify-between border-b border-line-subtle px-3 py-1.5">
-          <span className="text-[12px] font-medium text-ink-secondary">{props.label}</span>
+          <span className="type-meta font-medium text-ink-secondary">{props.label}</span>
           <button
             type="button"
             onClick={() => void handleCopy()}
-            className="inline-flex items-center gap-1 rounded-[5px] px-2 py-0.5 text-[12px] text-ink-muted transition-colors hover:bg-hover hover:text-ink"
+            className="inline-flex items-center gap-1.5 rounded-[5px] px-2 py-0.5 type-meta text-ink-muted transition-colors hover:bg-hover hover:text-ink"
             aria-label={`Copy ${props.label}`}
           >
             {copied ? (
@@ -66,7 +66,7 @@ export function JsonView(props: JsonViewProps) {
         </div>
       )}
       <pre
-        className={`m-0 overflow-auto p-3 font-mono text-[12px] leading-[1.55] select-text whitespace-pre-wrap break-words ${props.maxHeightClass ?? 'max-h-[300px]'}`}
+        className={`m-0 overflow-auto p-3 font-mono type-meta leading-[18px] select-text whitespace-pre-wrap break-words ${props.maxHeightClass ?? 'max-h-[300px]'}`}
       >
         {tokens !== null
           ? tokens.map((tok, i) => (

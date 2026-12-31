@@ -8,15 +8,21 @@
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
+    "lint:design": "bun test src/__tests__/typographyAndIcons.test.ts src/__tests__/designSystem.test.ts src/__tests__/surfaceCraft.test.ts src/__tests__/contrast.test.ts src/__tests__/motionCraft.test.ts",
+    "lint": "bun run typecheck && bun run lint:design",
     "test": "bun test"
   },
   "dependencies": {
     "@base-ui/react": "^1.10.0",
+    "@fontsource-variable/geist-mono": "^6.0.2",
+    "@fontsource-variable/inter": "^6.0.2",
     "@tanstack/react-virtual": "^3.15.6",
     "cmdk": "^1.1.1",
     "lucide-react": "^1.97.0",
+    "motion": "^15.0.4",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "simple-icons": "^16.42.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",

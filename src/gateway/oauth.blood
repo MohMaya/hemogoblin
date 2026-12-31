@@ -1978,12 +1978,94 @@ pub fn html_escape(s: str) -> str {
     buf.to_str() ?? ""
 }
 
-priv fn oauth_callback_html(title: str, detail: str, ok: bool) -> str {
-    let badge_color = if ok { "#a5b4fc" } else { "#e5615b" }
-    let badge_text = if ok { "Hemogoblin" } else { "Sign-in failed" }
+priv fn oauth_callback_html(server_name: str, title: str, detail: str, ok: bool) -> str {
+    let esc_name = html_escape(server_name)
     let esc_title = html_escape(title)
     let esc_detail = html_escape(detail)
-    "<!doctype html><html lang=\"en\"><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta charset=\"utf-8\"><title>Hemogoblin — $esc_title</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0a0c;color:#f5f5f5;font-family:-apple-system,BlinkMacSystemFont,sans-serif}.card{overflow-wrap:anywhere;margin:16px;max-width:420px;padding:28px 32px;border:1px solid rgba(255,255,255,.12);border-radius:14px;background:#141417}.pill{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;color:$badge_color;background:rgba(255,255,255,.06);margin-bottom:12px}h1{margin:0 0 8px;font-size:20px}p{margin:0;color:#a1a1aa;font-size:14px;line-height:1.5}</style></head><body><div class=\"card\"><div class=\"pill\">$badge_text</div><h1>$esc_title</h1><p>$esc_detail</p></div></body></html>"
+    let tab_title = if ok {
+        "Hemogoblin — Authorization received for $esc_name"
+    } else {
+        "Hemogoblin — Could not sign in to $esc_name"
+    }
+    let pill_class = if ok { "pill ok" } else { "pill err" }
+    let pill_text = if ok { "Hemogoblin · Fresh handoff" } else { "Hemogoblin · Sign-in tripped" }
+    let mascot_class = if ok { "mascot-tile ok" } else { "mascot-tile err" }
+    let badge_class = if ok { "badge ok" } else { "badge err" }
+    let badge_svg = if ok {
+        "<svg viewBox=\"0 0 16 16\" width=\"13\" height=\"13\" fill=\"none\" aria-hidden=\"true\"><path d=\"M3.5 8.5L6.5 11.5L12.5 4.8\" stroke=\"#ffffff\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
+    } else {
+        "<svg viewBox=\"0 0 16 16\" width=\"13\" height=\"13\" fill=\"none\" aria-hidden=\"true\"><path d=\"M8 4V8.8M8 11.6V11.8\" stroke=\"#ffffff\" stroke-width=\"2.2\" stroke-linecap=\"round\"/></svg>"
+    }
+    let face_svg = if ok {
+        "<g class=\"eyes\"><circle cx=\"27.5\" cy=\"39.5\" r=\"2.1\" fill=\"#fde8e8\"/><circle cx=\"36.5\" cy=\"39.5\" r=\"2.1\" fill=\"#fde8e8\"/></g><path d=\"M28.2 44.6C29.5 46.5 34.5 46.5 35.8 44.6\" stroke=\"#fde8e8\" stroke-width=\"2.0\" stroke-linecap=\"round\" fill=\"none\"/>"
+    } else {
+        "<path d=\"M25.7 37.7L29.3 41.3M29.3 37.7L25.7 41.3M34.7 37.7L38.3 41.3M38.3 37.7L34.7 41.3\" stroke=\"#fde8e8\" stroke-width=\"2.0\" stroke-linecap=\"round\"/><path d=\"M28.6 46.2C30.2 44.8 33.8 44.8 35.4 46.2\" stroke=\"#fde8e8\" stroke-width=\"2.0\" stroke-linecap=\"round\" fill=\"none\"/>"
+    }
+    let receipt_row_2 = if ok {
+        "<div class=\"row\"><span class=\"k\">This tab</span><span class=\"v\">Dismissed <span class=\"keys\" aria-label=\"Command W\"><kbd>⌘</kbd><kbd>W</kbd></span></span></div>"
+    } else {
+        "<div class=\"row\"><span class=\"k\">Next step</span><span class=\"v\">Retry in Hemogoblin</span></div>"
+    }
+    let foot_text = if ok {
+        "Tokens stay strictly on this Mac. This tab’s shift is over."
+    } else {
+        "Nothing changed in your config. Close this tab and try again in Hemogoblin."
+    }
+    let pulse_el = if ok {
+        "<span class=\"pulse\" aria-hidden=\"true\"></span>"
+    } else {
+        ""
+    }
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("<!doctype html><html lang=\"en\"><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta charset=\"utf-8\"><title>$tab_title</title><style>")
+    buf.push_str(":root{--bg:#0c0d0f;--dot:rgba(255,255,255,.08);--card:#131417;--inset:rgba(255,255,255,.03);--border:rgba(255,255,255,.10);--border-subtle:rgba(255,255,255,.07);--ink:#f4f5f7;--ink-2:#a0a6b3;--ink-3:#6e7585;--ok-bg:#11261d;--ok-text:#4cc38a;--ok-dot:#30a46c;--err-bg:#2d1417;--err-text:#ff7b7f;--err-dot:#e5484d;--glow:rgba(229,72,77,.13);--kbd-bg:rgba(255,255,255,.06);--shadow:0 0 0 1px rgba(255,255,255,.08),0 24px 64px -12px rgba(0,0,0,.72),0 8px 20px -6px rgba(0,0,0,.48)}")
+    buf.push_str("@media (prefers-color-scheme: light){:root{--bg:#fff;--dot:rgba(15,23,42,.11);--card:#fff;--inset:#f7f8f9;--border:rgba(15,23,42,.12);--border-subtle:rgba(15,23,42,.07);--ink:#111318;--ink-2:#3c4250;--ink-3:#555c6b;--ok-bg:#e8f6ee;--ok-text:#136641;--ok-dot:#18794e;--err-bg:#fdecec;--err-text:#b42329;--err-dot:#d93036;--glow:rgba(229,72,77,.09);--kbd-bg:#fff;--shadow:0 0 0 1px rgba(15,23,42,.08),0 24px 64px -12px rgba(15,23,42,.18),0 8px 20px -6px rgba(15,23,42,.08)}}")
+    buf.push_str("*{box-sizing:border-box}body{margin:0;min-height:100vh;padding:24px;display:flex;align-items:center;justify-content:center;background-color:var(--bg);background-image:radial-gradient(ellipse 460px 260px at 50% 42%,var(--glow),transparent 70%),radial-gradient(circle,var(--dot) 1px,transparent 1px);background-size:100% 100%,20px 20px;background-position:0 0,10px 10px;color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,\"SF Pro Text\",system-ui,sans-serif;-webkit-font-smoothing:antialiased}")
+    buf.push_str(".card{width:100%;max-width:440px;padding:32px;border-radius:16px;background:var(--card);border:1px solid var(--border);box-shadow:var(--shadow);animation:card-in .36s cubic-bezier(.23,1,.32,1) both}")
+    buf.push_str(".top{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:22px}")
+    buf.push_str(".mascot-wrap{position:relative;display:inline-flex;flex-shrink:0}")
+    buf.push_str(".mascot-tile{position:relative;width:68px;height:68px;border-radius:16px;background:#0c0d10;border:1px solid rgba(229,97,91,.30);display:flex;align-items:center;justify-content:center;box-shadow:0 10px 28px -10px rgba(229,72,77,.45),inset 0 1px 0 rgba(255,255,255,.08)}")
+    buf.push_str(".mascot-tile.ok{animation:float 3.4s ease-in-out infinite}")
+    buf.push_str(".mascot-tile.err{transform:rotate(-5deg);animation:nudge .42s cubic-bezier(.23,1,.32,1) .14s both}")
+    buf.push_str(".pulse{position:absolute;inset:-4px;border-radius:20px;border:1.5px solid rgba(229,97,91,.55);opacity:0;animation:pulse-ring .9s cubic-bezier(.23,1,.32,1) .18s both;pointer-events:none}")
+    buf.push_str(".eyes{transform-origin:32px 39.5px;animation:blink 4.2s infinite}")
+    buf.push_str(".badge{position:absolute;right:-5px;bottom:-5px;width:24px;height:24px;border-radius:999px;display:flex;align-items:center;justify-content:center;box-shadow:0 0 0 2.5px var(--card),0 4px 10px rgba(0,0,0,.32);animation:badge-pop .4s cubic-bezier(.34,1.56,.64,1) .18s both}")
+    buf.push_str(".badge.ok{background:var(--ok-dot)}.badge.err{background:var(--err-dot)}")
+    buf.push_str(".pill{display:inline-flex;align-items:center;gap:7px;flex-shrink:0;margin-top:2px;padding:4px 10px;border-radius:999px;font-size:11.5px;font-weight:600;letter-spacing:.01em}")
+    buf.push_str(".pill.ok{background:var(--ok-bg);color:var(--ok-text)}.pill.err{background:var(--err-bg);color:var(--err-text)}")
+    buf.push_str(".dot{width:6px;height:6px;border-radius:999px;background:currentColor}")
+    buf.push_str("h1{margin:0 0 8px;font-size:21px;font-weight:650;letter-spacing:-.025em;line-height:1.25;color:var(--ink)}")
+    buf.push_str(".desc{margin:0 0 20px;font-size:13.5px;line-height:1.55;color:var(--ink-2);overflow-wrap:anywhere}")
+    buf.push_str(".receipt{border-radius:10px;background:var(--inset);border:1px solid var(--border-subtle);overflow:hidden}")
+    buf.push_str(".row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:10px 14px;font-size:12.5px}")
+    buf.push_str(".row+.row{border-top:1px solid var(--border-subtle)}")
+    buf.push_str(".k{color:var(--ink-3);flex-shrink:0}.v{color:var(--ink);font-weight:500;display:inline-flex;align-items:center;gap:7px;text-align:right;overflow-wrap:anywhere}")
+    buf.push_str(".keys{display:inline-flex;align-items:center;gap:3px;margin-left:2px}")
+    buf.push_str("kbd{display:inline-flex;align-items:center;justify-content:center;min-width:21px;height:21px;padding:0 5px;border-radius:5px;border:1px solid var(--border);background:var(--kbd-bg);box-shadow:0 1px 0 var(--border);font-family:-apple-system,BlinkMacSystemFont,\"SF Pro Text\",system-ui,sans-serif;font-size:11px;font-weight:500;color:var(--ink-2);line-height:1}")
+    buf.push_str(".foot{margin:16px 0 0;font-size:12px;line-height:1.45;color:var(--ink-3)}")
+    buf.push_str("@keyframes card-in{from{opacity:0;transform:translateY(10px) scale(.985)}to{opacity:1;transform:none}}")
+    buf.push_str("@keyframes float{0%,100%{transform:translateY(0)}50%{transform:translateY(-3px)}}")
+    buf.push_str("@keyframes pulse-ring{0%{opacity:.75;transform:scale(.94)}100%{opacity:0;transform:scale(1.22)}}")
+    buf.push_str("@keyframes blink{0%,44%,48%,100%{transform:scaleY(1)}46%{transform:scaleY(.12)}}")
+    buf.push_str("@keyframes badge-pop{from{opacity:0;transform:scale(.55)}to{opacity:1;transform:scale(1)}}")
+    buf.push_str("@keyframes nudge{0%{transform:rotate(-5deg) translateX(0)}22%{transform:rotate(-8deg) translateX(-4px)}50%{transform:rotate(-2deg) translateX(4px)}76%{transform:rotate(-6deg) translateX(-2px)}100%{transform:rotate(-5deg) translateX(0)}}")
+    buf.push_str("@media (prefers-reduced-motion: reduce){*,*::before,*::after{animation:none!important;transition:none!important}}")
+    buf.push_str("</style></head><body><main class=\"card\">")
+    buf.push_str("<div class=\"top\"><div class=\"mascot-wrap\">$pulse_el<div class=\"$mascot_class\">")
+    buf.push_str("<svg viewBox=\"0 0 64 64\" width=\"54\" height=\"54\" fill=\"none\" aria-hidden=\"true\">")
+    buf.push_str("<path d=\"M23.8 20.6L18.0 16.5L15.5 8.2L12.6 16.4L14.8 23.5L19.0 28.8\" stroke=\"#e5615b\" stroke-width=\"2.6\" stroke-linejoin=\"miter\" stroke-miterlimit=\"6\"/>")
+    buf.push_str("<path d=\"M40.2 20.6L46.0 16.5L48.5 8.2L51.4 16.4L49.2 23.5L45.0 28.8\" stroke=\"#e5615b\" stroke-width=\"2.6\" stroke-linejoin=\"miter\" stroke-miterlimit=\"6\"/>")
+    buf.push_str("<path d=\"M32.0 6.8L47.07 32.30C48.65 34.97 49.5 38.01 49.5 41.2C49.5 50.865 41.665 58.7 32.0 58.7C22.335 58.7 14.5 50.865 14.5 41.2C14.5 38.01 15.35 34.97 16.93 32.30Z\" stroke=\"#e5615b\" stroke-width=\"2.7\" stroke-linejoin=\"miter\" stroke-miterlimit=\"6\"/>")
+    buf.push_str("<path d=\"M32.0 16.4L42.74 35.0C43.82 36.87 44.4 39.0 44.4 41.2C44.4 48.05 38.85 53.6 32.0 53.6C25.15 53.6 19.6 48.05 19.6 41.2C19.6 39.0 20.18 36.87 21.26 35.0Z\" fill=\"#451b1a\"/>")
+    buf.push_str("<path d=\"M32.0 16.4L21.26 35.0C20.18 36.87 19.6 39.0 19.6 41.2C19.6 45.2 21.45 48.75 24.4 51.0C22.7 48.1 21.6 44.8 21.6 41.2C21.6 39.3 22.1 37.5 23.05 35.85L32.0 20.2Z\" fill=\"#e5615b\"/>")
+    buf.push_str("<path d=\"M40.1 38.2C41.5 43.2 38.5 48.4 32.4 49.4C36.6 47.4 39.2 43.1 40.1 38.2Z\" fill=\"#e5615b\"/>")
+    buf.push_str("$face_svg</svg></div><span class=\"$badge_class\" aria-hidden=\"true\">$badge_svg</span></div>")
+    buf.push_str("<div class=\"$pill_class\"><span class=\"dot\" aria-hidden=\"true\"></span>$pill_text</div></div>")
+    buf.push_str("<h1>$esc_title</h1><p class=\"desc\">$esc_detail</p>")
+    buf.push_str("<div class=\"receipt\"><div class=\"row\"><span class=\"k\">Service</span><span class=\"v\">$esc_name</span></div>$receipt_row_2</div>")
+    buf.push_str("<p class=\"foot\">$foot_text</p></main></body></html>")
+    buf.to_str() ?? ""
 }
 
 priv fn oauth_is_valid_callback_host(host_hdr: Option<str>, expected_port: u16) -> bool {
@@ -2064,13 +2146,15 @@ priv layer OAuthCallbackApp(
         }
         let response = if ok {
             http.Response.ok(oauth_callback_html(
-                "Authorization received for $sname",
-                "You can close this tab. Return to Hemogoblin to check whether the connection succeeded.",
+                sname,
+                "The goblin has the keys.",
+                "Authorization received for $sname. Hemogoblin is finishing the handshake in the app — check back there to confirm it’s live.",
                 true
             ))
         } else {
             http.Response.text(400u16, oauth_callback_html(
-                "Could not sign in to $sname",
+                sname,
+                "The goblin came back empty-handed.",
                 err_txt,
                 false
             ))

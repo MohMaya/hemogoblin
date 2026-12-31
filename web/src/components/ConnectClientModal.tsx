@@ -2,7 +2,12 @@ import { AlertTriangle, CheckCircle2, History, RotateCcw, ShieldCheck } from 'lu
 import { useEffect, useState } from 'react';
 import { formatBytes, pluralize } from '../lib/format';
 import { useAppStore } from '../lib/store';
-import type { PreviewClientSyncResult, SyncMode, WorkspacePolicy } from '../types/protocol';
+import type {
+  ClientInfo,
+  PreviewClientSyncResult,
+  SyncMode,
+  WorkspacePolicy,
+} from '../types/protocol';
 import { Button } from './ui/Button';
 import { ClientIcon } from './ui/BrandMark';
 import { DialogShell } from './ui/DialogShell';
@@ -22,6 +27,7 @@ export function ConnectClientModal() {
 
   const client = clients.find((c) => c.slug === connectClientSlug) ?? null;
 
+  const [cachedClient, setCachedClient] = useState<ClientInfo | null>(null);
   const [mode, setMode] = useState<SyncMode>('connect_and_migrate');
   const [profile, setProfile] = useState<string>('default');
   const [workspacePolicy, setWorkspacePolicy] = useState<WorkspacePolicy>('skip_repo_local');
@@ -32,6 +38,7 @@ export function ConnectClientModal() {
 
   useEffect(() => {
     if (!client) return;
+    setCachedClient(client);
     setMode(client.importable_servers.length > 0 ? 'connect_and_migrate' : 'connect_only');
     setProfile(client.assigned_profile ?? bootstrap?.default_profile ?? 'default');
     setWorkspacePolicy('skip_repo_local');
@@ -67,14 +74,16 @@ export function ConnectClientModal() {
     };
   }, [rpc, client, mode, profile, workspacePolicy, filePath, reportError]);
 
-  if (!client) return null;
+  const activeClient = client ?? cachedClient;
+  if (!activeClient) return null;
 
   const hasWorkspaceWarning =
-    client.primary_scope === 'workspace' ||
-    client.files.some((f) => f.workspace_scoped_server_ids.length > 0) ||
-    client.importable_servers.some((s) => s.workspace_bound);
+    activeClient.primary_scope === 'workspace' ||
+    activeClient.files.some((f) => f.workspace_scoped_server_ids.length > 0) ||
+    activeClient.importable_servers.some((s) => s.workspace_bound);
 
   const handleApply = async () => {
+    if (!client) return;
     setSubmitting(true);
     try {
       const res = await rpc.call('connect_client', {
@@ -100,6 +109,7 @@ export function ConnectClientModal() {
   };
 
   const handleDisconnect = async () => {
+    if (!client) return;
     setSubmitting(true);
     try {
       await rpc.call('disconnect_client', {
@@ -117,6 +127,7 @@ export function ConnectClientModal() {
   };
 
   const handleRestore = async (backupPath: string) => {
+    if (!client) return;
     setSubmitting(true);
     try {
       await rpc.call('restore_client_backup', {
@@ -124,7 +135,7 @@ export function ConnectClientModal() {
         target_path: filePath,
       });
       await refreshAll();
-      showToast(`Restored ${client.label} backup byte-for-byte`, { tone: 'ok' });
+      showToast(`Restored ${activeClient.label} backup byte-for-byte`, { tone: 'ok' });
       openConnectClientModal(null);
     } catch (err) {
       reportError(err, 'Could not restore backup.');
@@ -137,18 +148,18 @@ export function ConnectClientModal() {
 
   return (
     <DialogShell
-      open={connectClientSlug !== null}
+      open={client !== null}
       onOpenChange={(open) => {
         if (!open) openConnectClientModal(null);
       }}
-      title={`${client.status === 'connected' ? 'Manage' : 'Connect'} ${client.label}`}
-      description={preview?.target_path ?? client.primary_path}
+      title={`${activeClient.status === 'connected' ? 'Manage' : 'Connect'} ${activeClient.label}`}
+      description={preview?.target_path ?? activeClient.primary_path}
       widthClass="max-w-[660px]"
-      headerExtra={<ClientIcon slug={client.slug} size={16} />}
+      headerExtra={<ClientIcon slug={activeClient.slug} size={16} />}
       footer={
         <>
           <div className="flex items-center gap-2">
-            {(client.status === 'connected' || client.status === 'mixed') && (
+            {(activeClient.status === 'connected' || activeClient.status === 'mixed') && (
               <Button
                 variant="ghost"
                 size="sm"
@@ -179,7 +190,7 @@ export function ConnectClientModal() {
                 ? 'Applying…'
                 : mode === 'connect_and_migrate' && (preview?.migrated_server_ids.length ?? 0) > 0
                   ? 'Connect & migrate'
-                  : client.status === 'connected'
+                  : activeClient.status === 'connected'
                     ? 'Update connection'
                     : 'Connect'}
             </Button>
@@ -193,7 +204,7 @@ export function ConnectClientModal() {
           <div>
             <label
               htmlFor="sync-mode-select"
-              className="mb-1 block text-[12px] font-medium text-ink-secondary"
+              className="mb-1 block type-meta font-medium text-ink-secondary"
             >
               Sync mode
             </label>
@@ -204,7 +215,7 @@ export function ConnectClientModal() {
                 const v = ev.target.value;
                 if (v === 'connect_and_migrate' || v === 'connect_only') setMode(v);
               }}
-              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
+              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 type-meta text-ink focus:border-line-strong focus:outline-none"
             >
               <option value="connect_and_migrate">Connect &amp; migrate existing servers</option>
               <option value="connect_only">Connect only (keep standalone servers)</option>
@@ -214,7 +225,7 @@ export function ConnectClientModal() {
           <div>
             <label
               htmlFor="sync-profile-select"
-              className="mb-1 block text-[12px] font-medium text-ink-secondary"
+              className="mb-1 block type-meta font-medium text-ink-secondary"
             >
               Tool profile
             </label>
@@ -222,7 +233,7 @@ export function ConnectClientModal() {
               id="sync-profile-select"
               value={profile}
               onChange={(ev) => setProfile(ev.target.value)}
-              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
+              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 type-meta text-ink focus:border-line-strong focus:outline-none"
             >
               {profiles.map((p) => (
                 <option key={p.name} value={p.name}>
@@ -234,11 +245,11 @@ export function ConnectClientModal() {
         </div>
 
         {/* File selector when multiple config files exist */}
-        {client.files.length > 1 && (
+        {activeClient.files.length > 1 && (
           <div>
             <label
               htmlFor="sync-file-select"
-              className="mb-1 block text-[12px] font-medium text-ink-secondary"
+              className="mb-1 block type-meta font-medium text-ink-secondary"
             >
               Target config file
             </label>
@@ -246,9 +257,9 @@ export function ConnectClientModal() {
               id="sync-file-select"
               value={filePath ?? ''}
               onChange={(ev) => setFilePath(ev.target.value)}
-              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
+              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 font-mono type-meta text-ink focus:border-line-strong focus:outline-none"
             >
-              {client.files.map((f) => (
+              {activeClient.files.map((f) => (
                 <option key={f.path} value={f.path}>
                   [{f.scope}] {f.path}
                 </option>
@@ -262,7 +273,7 @@ export function ConnectClientModal() {
           <div className="rounded-[8px] border border-line bg-warn-bg/60 p-3 space-y-2">
             <div className="flex items-start gap-2">
               <AlertTriangle size={15} className="mt-0.5 shrink-0 text-warn" aria-hidden="true" />
-              <div className="min-w-0 text-[12.5px]">
+              <div className="min-w-0 type-meta">
                 <div className="font-medium text-warn">Workspace-scoped servers detected</div>
                 <p className="mt-0.5 text-ink-secondary">
                   Repo-local servers using relative paths or workspace variables stay in this file by
@@ -274,7 +285,7 @@ export function ConnectClientModal() {
               <button
                 type="button"
                 onClick={() => setWorkspacePolicy('skip_repo_local')}
-                className={`rounded-[5px] border px-2.5 py-1 text-[12px] transition-colors ${
+                className={`rounded-[5px] border px-2.5 py-1 type-meta transition-colors ${
                   workspacePolicy === 'skip_repo_local'
                     ? 'border-line-strong bg-elevated font-medium text-ink'
                     : 'border-transparent text-ink-muted hover:text-ink'
@@ -285,7 +296,7 @@ export function ConnectClientModal() {
               <button
                 type="button"
                 onClick={() => setWorkspacePolicy('pin_absolute_paths')}
-                className={`rounded-[5px] border px-2.5 py-1 text-[12px] transition-colors ${
+                className={`rounded-[5px] border px-2.5 py-1 type-meta transition-colors ${
                   workspacePolicy === 'pin_absolute_paths'
                     ? 'border-line-strong bg-elevated font-medium text-ink'
                     : 'border-transparent text-ink-muted hover:text-ink'
@@ -299,7 +310,7 @@ export function ConnectClientModal() {
 
         {/* Warnings from preview */}
         {preview && preview.warnings.length > 0 && (
-          <div className="space-y-1 rounded-[8px] border border-line bg-surface p-3 text-[12px] text-warn">
+          <div className="space-y-1 rounded-[8px] border border-line bg-surface p-3 type-meta text-warn">
             {preview.warnings.map((w, idx) => (
               <div key={idx} className="flex items-start gap-2">
                 <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
@@ -311,14 +322,14 @@ export function ConnectClientModal() {
 
         {/* Unified diff preview */}
         <div>
-          <div className="mb-1.5 flex items-center justify-between text-[12px]">
+          <div className="mb-1.5 flex items-center justify-between type-meta">
             <span className="font-medium text-ink-secondary">Diff preview</span>
             <span className="inline-flex items-center gap-1.5 text-ink-muted">
               <ShieldCheck size={13} className="text-ok" aria-hidden="true" />
               <span>Timestamped .bak created automatically before editing</span>
             </span>
           </div>
-          <div className="max-h-[240px] overflow-auto rounded-[8px] border border-line bg-[var(--bg-code)] p-3 font-mono text-[12px] leading-[1.55] select-text">
+          <div className="max-h-[240px] min-h-[160px] overflow-auto rounded-[8px] border border-line bg-[var(--bg-code)] p-3 font-mono type-meta leading-[18px] select-text">
             {loadingPreview ? (
               <span className="text-ink-muted">Computing configuration diff…</span>
             ) : preview && preview.diff.trim().length > 0 ? (
@@ -346,21 +357,21 @@ export function ConnectClientModal() {
         </div>
 
         {/* Timestamped Backups */}
-        {client.backups.length > 0 && (
+        {activeClient.backups.length > 0 && (
           <div className="rounded-[8px] border border-line-subtle bg-surface p-3">
-            <div className="mb-2 flex items-center gap-1.5 text-[12px] font-medium text-ink-secondary">
+            <div className="mb-2 flex items-center gap-1.5 type-meta font-medium text-ink-secondary">
               <History size={13} aria-hidden="true" />
-              <span>Saved backups ({client.backups.length})</span>
+              <span>Saved backups ({activeClient.backups.length})</span>
             </div>
             <div className="divide-y divide-line-subtle">
-              {client.backups.slice(0, 4).map((b) => (
+              {activeClient.backups.slice(0, 4).map((b) => (
                 <div
                   key={b.backup_path}
-                  className="flex items-center justify-between gap-2 py-1.5 text-[12px]"
+                  className="flex items-center justify-between gap-2 py-1.5 type-meta"
                 >
                   <div className="min-w-0">
                     <div className="truncate font-mono text-ink">{b.file_name}</div>
-                    <div className="text-[11.5px] text-ink-muted tabular-nums">
+                    <div className="type-caption text-ink-muted tabular-nums">
                       {b.timestamp} · {formatBytes(b.size_bytes)}
                     </div>
                   </div>

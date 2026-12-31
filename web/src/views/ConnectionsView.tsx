@@ -2,7 +2,6 @@ import { Menu } from '@base-ui/react/menu';
 import {
   AlertTriangle,
   Check,
-  ChevronDown,
   ChevronRight,
   Copy,
   FolderOpen,
@@ -12,13 +11,21 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  Search,
   ShieldAlert,
   Terminal,
   Trash2,
   UserPlus,
 } from 'lucide-react';
+import { motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { SPRING_PILL } from '../lib/motion';
+import {
+  buildConnectionsSidebarItems,
+  hasBlockingOverlay,
+  isInteractiveEventTarget,
+  isMultiAccountGroup,
+  stepLinearIndex,
+} from '../lib/keyboardNav';
 import {
   deriveAccountToolPrefix,
   displayConnectionTitle,
@@ -41,7 +48,10 @@ import { Button } from '../components/ui/Button';
 import { IntegrationIcon } from '../components/ui/BrandMark';
 import { DialogShell } from '../components/ui/DialogShell';
 import { KeyValueEditor } from '../components/ui/KeyValueEditor';
+import { CollapsiblePanel } from '../components/ui/MotionPrimitives';
 import { ToggleSwitch } from '../components/ui/Switch';
+import { SearchField, TextField } from '../components/ui/TextField';
+import { AppTooltip } from '../components/ui/Tooltip';
 
 function statusDotClass(status: ConnectionAccount['status']): string {
   switch (status) {
@@ -58,6 +68,77 @@ function statusDotClass(status: ConnectionAccount['status']): string {
   }
 }
 
+function summarizeGroup(group: ConnectionGroup): {
+  readonly dotClass: string;
+  readonly subtitle: string;
+  readonly subtitleTone: string;
+  readonly activeTools: number;
+  readonly totalTools: number;
+} {
+  let activeTools = 0;
+  let totalTools = 0;
+  let errorCount = 0;
+  let needsAuthCount = 0;
+  let connectedCount = 0;
+  for (const acct of group.accounts) {
+    activeTools += acct.active_tool_count;
+    totalTools += acct.tool_count;
+    if (acct.status === 'error') errorCount += 1;
+    else if (
+      acct.status === 'needs_auth' ||
+      acct.status === 'authorizing' ||
+      acct.status === 'starting'
+    ) {
+      needsAuthCount += 1;
+    } else if (acct.status === 'connected') {
+      connectedCount += 1;
+    }
+  }
+  const acctSummary = pluralize(group.accounts.length, 'account');
+  if (errorCount > 0) {
+    return {
+      dotClass: 'bg-err-dot',
+      subtitle: `${acctSummary} · ${errorCount} error`,
+      subtitleTone: 'text-err',
+      activeTools,
+      totalTools,
+    };
+  }
+  if (needsAuthCount > 0) {
+    return {
+      dotClass: 'bg-warn-dot',
+      subtitle: `${acctSummary} · ${needsAuthCount} needs sign-in`,
+      subtitleTone: 'text-warn',
+      activeTools,
+      totalTools,
+    };
+  }
+  if (connectedCount > 0) {
+    return {
+      dotClass: 'bg-ok-dot',
+      subtitle: acctSummary,
+      subtitleTone: 'text-ink-muted',
+      activeTools,
+      totalTools,
+    };
+  }
+  return {
+    dotClass: 'bg-ink-disabled',
+    subtitle: `${acctSummary} · Paused`,
+    subtitleTone: 'text-ink-muted',
+    activeTools,
+    totalTools,
+  };
+}
+
+function formatIssuerHost(issuer: string): string {
+  try {
+    return new URL(issuer).host;
+  } catch {
+    return issuer;
+  }
+}
+
 export function ConnectionsView() {
   const {
     rpc,
@@ -70,6 +151,7 @@ export function ConnectionsView() {
     openAddModal,
     renameConnectionId,
     closeRenameConnection,
+    anyOverlayOpen,
     refreshAll,
     showToast,
     reportError,
@@ -78,8 +160,12 @@ export function ConnectionsView() {
 
   const [search, setSearch] = useState('');
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const sidebarItemRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const [stderrOpen, setStderrOpen] = useState(false);
+  const [authDetailsOpen, setAuthDetailsOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const prevSelectedGroupKeyRef = useRef<string | null>(null);
   const [repairCmd, setRepairCmd] = useState('');
   const [repairing, setRepairing] = useState(false);
   const [restarting, setRestarting] = useState(false);
@@ -107,19 +193,62 @@ export function ConnectionsView() {
     [connectionGroups, search],
   );
 
+  const hasMultiGroup = useMemo(
+    () =>
+      filtered.groups.some(
+        (g) =>
+          g.accounts.length > 1 ||
+          g.accounts.some((a) => a.account_label !== null && a.account_label.trim().length > 0),
+      ),
+    [filtered.groups],
+  );
+
   const selectedAccount = useMemo(() => {
+    const inFiltered = filtered.flatAccounts.find((a) => a.id === selectedConnectionId);
+    if (inFiltered) return inFiltered;
+    if (search.trim().length > 0 && filtered.flatAccounts.length > 0) {
+      return filtered.flatAccounts[0] ?? null;
+    }
     for (const g of connectionGroups) {
       for (const a of g.accounts) {
         if (a.id === selectedConnectionId) return a;
       }
     }
     return filtered.flatAccounts[0] ?? null;
-  }, [connectionGroups, selectedConnectionId, filtered.flatAccounts]);
+  }, [connectionGroups, selectedConnectionId, filtered.flatAccounts, search]);
 
   const selectedGroup: ConnectionGroup | null = useMemo(() => {
     if (!selectedAccount) return null;
     return connectionGroups.find((g) => g.accounts.some((a) => a.id === selectedAccount.id)) ?? null;
   }, [connectionGroups, selectedAccount]);
+
+  useEffect(() => {
+    const nextKey = selectedGroup?.group_key ?? null;
+    const prevKey = prevSelectedGroupKeyRef.current;
+    if (prevKey !== null && nextKey !== null && prevKey !== nextKey) {
+      setExpandedGroups((prev) =>
+        prev[nextKey] === false ? prev : { ...prev, [nextKey]: true },
+      );
+    }
+    prevSelectedGroupKeyRef.current = nextKey;
+  }, [selectedGroup?.group_key]);
+
+  const isGroupExpanded = (group: ConnectionGroup): boolean => {
+    if (search.trim().length > 0) return true;
+    const explicit = expandedGroups[group.group_key];
+    if (explicit !== undefined) return explicit;
+    return connectionGroups.length <= 4 && selectedGroup?.group_key === group.group_key;
+  };
+
+  const visibleSidebarItems = useMemo(
+    () =>
+      buildConnectionsSidebarItems(
+        filtered.groups,
+        isGroupExpanded,
+        selectedAccount?.id ?? null,
+      ),
+    [filtered.groups, expandedGroups, search, connectionGroups.length, selectedGroup?.group_key, selectedAccount?.id],
+  );
 
   const scopedTools = useMemo(() => {
     if (!selectedAccount || !toolsData) return [];
@@ -149,6 +278,7 @@ export function ConnectionsView() {
     setDraftAllowTools(selectedAccount.filters.allow_tools.join(', '));
     setDraftDenyTools(selectedAccount.filters.deny_tools.join(', '));
     setStderrOpen(false);
+    setAuthDetailsOpen(false);
     if (selectedAccount.transport.kind === 'http') {
       setDraftUrl(selectedAccount.transport.url);
       setDraftCommand('');
@@ -183,9 +313,23 @@ export function ConnectionsView() {
     }
   };
 
-  // Keyboard navigation: /, ↑/↓/J/K, Space
+  const stepSidebarSelection = (delta: -1 | 1) => {
+    if (visibleSidebarItems.length === 0) return;
+    const curIdx = visibleSidebarItems.findIndex(
+      (item) =>
+        item.account.id === selectedAccount?.id ||
+        (item.kind === 'collapsed-group' && item.groupKey === selectedGroup?.group_key),
+    );
+    const next = visibleSidebarItems[stepLinearIndex(curIdx, delta, visibleSidebarItems.length)];
+    if (!next) return;
+    openConnection(next.account.id, selectedConnectionSubtab);
+    sidebarItemRefs.current.get(next.key)?.scrollIntoView({ block: 'nearest' });
+  };
+
+  // Keyboard navigation: /, ↑/↓/J/K, ←/→ collapse/expand groups, Space toggle
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (hasBlockingOverlay(anyOverlayOpen)) return;
       if (isEditableEventTarget(ev.target)) return;
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
 
@@ -195,30 +339,53 @@ export function ConnectionsView() {
         return;
       }
 
-      const list = filtered.flatAccounts;
-      if (list.length === 0) return;
-      const curIdx = selectedAccount ? list.findIndex((a) => a.id === selectedAccount.id) : -1;
-
       if (ev.key === 'ArrowDown' || ev.key === 'j' || ev.key === 'J') {
+        if (visibleSidebarItems.length === 0) return;
         ev.preventDefault();
-        const next = list[Math.min(list.length - 1, curIdx + 1)];
-        if (next) openConnection(next.id, selectedConnectionSubtab);
+        stepSidebarSelection(1);
         return;
       }
       if (ev.key === 'ArrowUp' || ev.key === 'k' || ev.key === 'K') {
+        if (visibleSidebarItems.length === 0) return;
         ev.preventDefault();
-        const prev = list[Math.max(0, curIdx - 1)];
-        if (prev) openConnection(prev.id, selectedConnectionSubtab);
+        stepSidebarSelection(-1);
         return;
       }
-      if (ev.key === ' ' && selectedAccount) {
+      if (ev.key === 'ArrowRight' && selectedGroup && isMultiAccountGroup(selectedGroup)) {
+        if (!isGroupExpanded(selectedGroup)) {
+          ev.preventDefault();
+          setExpandedGroups((prev) => ({ ...prev, [selectedGroup.group_key]: true }));
+        }
+        return;
+      }
+      if (ev.key === 'ArrowLeft' && selectedGroup && isMultiAccountGroup(selectedGroup)) {
+        if (isGroupExpanded(selectedGroup) && search.trim().length === 0) {
+          ev.preventDefault();
+          setExpandedGroups((prev) => ({ ...prev, [selectedGroup.group_key]: false }));
+        }
+        return;
+      }
+      if (
+        ev.key === ' ' &&
+        selectedAccount &&
+        !isInteractiveEventTarget(ev.target)
+      ) {
         ev.preventDefault();
         void handleToggleEnabled(selectedAccount, !selectedAccount.enabled);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [filtered.flatAccounts, selectedAccount, selectedConnectionSubtab, openConnection]);
+  }, [
+    anyOverlayOpen,
+    visibleSidebarItems,
+    selectedAccount,
+    selectedGroup,
+    selectedConnectionSubtab,
+    expandedGroups,
+    search,
+    openConnection,
+  ]);
 
   const handleRestart = async (acct: ConnectionAccount) => {
     setRestarting(true);
@@ -310,7 +477,7 @@ export function ConnectionsView() {
   };
 
   const handleCreateAccount = async () => {
-    if (!addAccountBase || !newAccountLabel.trim()) return;
+    if (addingAccount || !addAccountBase || !newAccountLabel.trim()) return;
     setAddingAccount(true);
     try {
       const res = await rpc.call('add_server_account', {
@@ -565,7 +732,7 @@ export function ConnectionsView() {
   };
 
   const subtabs: readonly { readonly id: 'accounts' | 'tools' | 'settings'; readonly label: string }[] = [
-    { id: 'accounts', label: 'Accounts & Status' },
+    { id: 'accounts', label: 'Overview' },
     { id: 'tools', label: `Tools (${scopedTools.length})` },
     { id: 'settings', label: 'Settings' },
   ];
@@ -577,8 +744,8 @@ export function ConnectionsView() {
         className="hemo-drag-region flex h-[52px] shrink-0 items-center justify-between border-b border-line-subtle px-6"
       >
         <div className="hemo-no-drag flex items-baseline gap-2.5">
-          <h1 className="text-[15px] font-semibold tracking-[-0.015em] text-ink">Connections</h1>
-          <span className="text-[12.5px] text-ink-muted tabular-nums">
+          <h1 className="type-section text-ink">Connections</h1>
+          <span className="type-meta text-ink-muted tabular-nums">
             {pluralize(filtered.flatAccounts.length, 'connection')}
           </span>
         </div>
@@ -593,28 +760,37 @@ export function ConnectionsView() {
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* LEFT MASTER LIST — grouped by Integration */}
         <div className="flex w-[264px] shrink-0 flex-col border-r border-line-subtle bg-surface/50">
-          <div className="p-2.5 border-b border-line-subtle">
-            <div className="relative">
-              <Search
-                size={13}
-                aria-hidden="true"
-                className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-muted"
-              />
-              <input
-                ref={searchRef}
-                type="search"
-                value={search}
-                onChange={(ev) => setSearch(ev.target.value)}
-                placeholder="Filter connections… (/)"
-                aria-label="Filter connections"
-                className="h-7 w-full rounded-[6px] border border-line bg-elevated pl-7 pr-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
-              />
-            </div>
+          <div className="border-b border-line-subtle p-2.5">
+            <SearchField
+              ref={searchRef}
+              size="md"
+              value={search}
+              onChange={(ev) => setSearch(ev.target.value)}
+              onClear={() => setSearch('')}
+              onKeyDown={(ev) => {
+                if (ev.key === 'ArrowDown') {
+                  ev.preventDefault();
+                  stepSidebarSelection(1);
+                } else if (ev.key === 'ArrowUp') {
+                  ev.preventDefault();
+                  stepSidebarSelection(-1);
+                } else if (ev.key === 'Enter') {
+                  ev.preventDefault();
+                  if (selectedAccount) {
+                    openConnection(selectedAccount.id, selectedConnectionSubtab);
+                  }
+                  ev.currentTarget.blur();
+                }
+              }}
+              placeholder="Filter connections…"
+              shortcut="/"
+              aria-label="Filter connections"
+            />
           </div>
 
-          <div className="flex-1 overflow-y-auto p-2 space-y-2" role="listbox" aria-label="Connections">
+          <div className="flex-1 overflow-y-auto p-2 space-y-1" role="listbox" aria-label="Connections">
             {filtered.groups.length === 0 ? (
-              <div className="px-3 py-8 text-center text-[12.5px] text-ink-muted">
+              <div className="px-3 py-8 text-center type-meta text-ink-muted">
                 {search ? 'No matching connections.' : 'No connections yet.'}
               </div>
             ) : (
@@ -628,29 +804,48 @@ export function ConnectionsView() {
                   return (
                     <button
                       key={acct.id}
+                      ref={(el) => {
+                        if (el) sidebarItemRefs.current.set(acct.id, el);
+                        else sidebarItemRefs.current.delete(acct.id);
+                      }}
                       type="button"
                       role="option"
                       aria-selected={selected}
                       onClick={() => openConnection(acct.id, selectedConnectionSubtab)}
-                      className={`flex w-full items-center justify-between gap-2 rounded-[6px] px-2.5 py-2 text-left transition-colors ${
+                      className={`relative flex w-full items-center justify-between gap-2 rounded-[7px] px-2 py-2 text-left transition-colors ${
                         selected
-                          ? 'bg-active text-ink'
+                          ? 'text-ink'
                           : 'text-ink-secondary hover:bg-hover hover:text-ink'
                       }`}
                     >
-                      <div className="flex min-w-0 items-center gap-2.5">
+                      {selected && (
+                        <motion.span
+                          layoutId="conn-sidebar-active"
+                          aria-hidden="true"
+                          transition={SPRING_PILL}
+                          className="absolute inset-0 rounded-[7px] bg-active"
+                        />
+                      )}
+                      <div
+                        className={`relative z-10 flex min-w-0 items-center ${
+                          hasMultiGroup ? 'gap-1.5' : 'gap-2.5'
+                        }`}
+                      >
+                        {hasMultiGroup && (
+                          <span aria-hidden="true" className="w-[13px] shrink-0" />
+                        )}
                         <IntegrationIcon
                           slug={group.icon_slug}
                           transportKind={group.transport_kind}
-                          size={14}
+                          size={15}
                         />
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
-                            <span className="truncate text-[12.5px] font-medium text-ink">
+                            <span className="truncate type-meta font-medium text-ink">
                               {acct.name}
                             </span>
                           </div>
-                          <div className="flex items-center gap-1.5 text-[11px] text-ink-muted">
+                          <div className="flex items-center gap-1.5 type-caption text-ink-muted">
                             <span
                               aria-hidden="true"
                               className={`h-[6px] w-[6px] shrink-0 rounded-full ${statusDotClass(acct.status)}`}
@@ -661,85 +856,140 @@ export function ConnectionsView() {
                           </div>
                         </div>
                       </div>
-                      <span
-                        title={`${acct.active_tool_count} of ${acct.tool_count} tools active`}
-                        className="shrink-0 text-[11px] text-ink-muted tabular-nums"
+                      <AppTooltip
+                        label={`${acct.active_tool_count} of ${acct.tool_count} tools active`}
+                        side="right"
                       >
-                        {acct.active_tool_count}/{acct.tool_count}
-                      </span>
+                        <span className="relative z-10 shrink-0 type-caption text-ink-muted tabular-nums">
+                          {acct.active_tool_count}/{acct.tool_count}
+                        </span>
+                      </AppTooltip>
                     </button>
                   );
                 }
 
+                const expanded = isGroupExpanded(group);
+                const containsSelected = selectedGroup?.group_key === group.group_key;
+                const summary = summarizeGroup(group);
+
                 return (
-                  <div key={group.group_key} className="space-y-0.5 pt-1">
-                    <div className="flex items-center justify-between px-2 py-1">
-                      <div className="flex items-center gap-1.5 min-w-0">
+                  <div key={group.group_key} className="space-y-0.5">
+                    <button
+                      ref={(el) => {
+                        const groupNavKey = `group:${group.group_key}`;
+                        if (el) sidebarItemRefs.current.set(groupNavKey, el);
+                        else sidebarItemRefs.current.delete(groupNavKey);
+                      }}
+                      type="button"
+                      aria-expanded={expanded}
+                      onClick={() =>
+                        setExpandedGroups((prev) => ({
+                          ...prev,
+                          [group.group_key]: !expanded,
+                        }))
+                      }
+                      className={`relative flex w-full items-center justify-between gap-2 rounded-[7px] px-2 py-2 text-left transition-colors ${
+                        !expanded && containsSelected
+                          ? 'text-ink'
+                          : 'text-ink-secondary hover:bg-hover hover:text-ink'
+                      }`}
+                    >
+                      {!expanded && containsSelected && (
+                        <motion.span
+                          layoutId="conn-sidebar-active"
+                          aria-hidden="true"
+                          transition={SPRING_PILL}
+                          className="absolute inset-0 rounded-[7px] bg-active"
+                        />
+                      )}
+                      <div className="relative z-10 flex min-w-0 items-center gap-1.5">
+                        <ChevronRight
+                          size={13}
+                          aria-hidden="true"
+                          className={`shrink-0 text-ink-muted transition-transform duration-150 ${
+                            expanded ? 'rotate-90' : ''
+                          }`}
+                        />
                         <IntegrationIcon
                           slug={group.icon_slug}
                           transportKind={group.transport_kind}
-                          size={13}
+                          size={15}
                         />
-                        <span className="truncate text-[12px] font-medium text-ink-secondary">
-                          {group.display_name}
-                        </span>
-                      </div>
-                      <span className="text-[11px] text-ink-muted tabular-nums">
-                        {pluralize(group.accounts.length, 'account')}
-                      </span>
-                    </div>
-
-                    {group.accounts.map((acct) => {
-                      const selected = selectedAccount?.id === acct.id;
-                      const rowLabel = acct.account_label || acct.prefix || acct.id;
-                      return (
-                        <button
-                          key={acct.id}
-                          type="button"
-                          role="option"
-                          aria-selected={selected}
-                          onClick={() => openConnection(acct.id, selectedConnectionSubtab)}
-                          className={`flex w-full items-center justify-between gap-2 rounded-[6px] py-1.5 pr-2.5 pl-4 text-left transition-colors ${
-                            selected
-                              ? 'bg-active text-ink'
-                              : 'text-ink-secondary hover:bg-hover hover:text-ink'
-                          }`}
-                        >
-                          <div className="flex min-w-0 items-center gap-2">
+                        <div className="min-w-0">
+                          <div className="truncate type-meta font-medium text-ink">
+                            {group.display_name}
+                          </div>
+                          <div className={`flex items-center gap-1.5 type-caption ${summary.subtitleTone}`}>
                             <span
                               aria-hidden="true"
-                              className={`h-[6px] w-[6px] shrink-0 rounded-full ${statusDotClass(acct.status)}`}
+                              className={`h-[6px] w-[6px] shrink-0 rounded-full ${summary.dotClass}`}
                             />
-                            <div className="min-w-0">
-                              <div className="truncate text-[12.5px] font-medium text-ink">
-                                {rowLabel}
-                              </div>
-                              <div className="truncate text-[11px] text-ink-muted">
-                                {formatServerStatus(acct.status, acct.enabled)}
-                              </div>
-                            </div>
+                            <span className="truncate">{summary.subtitle}</span>
                           </div>
-                          <span className="shrink-0 text-[11px] text-ink-muted tabular-nums">
-                            {acct.active_tool_count}/{acct.tool_count}
-                          </span>
-                        </button>
-                      );
-                    })}
-
-                    {group.transport_kind === 'http' && group.accounts[0] && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAddAccountBase(group.accounts[0] ?? null);
-                          setNewAccountLabel('');
-                          setNewAccountPrefix('');
-                        }}
-                        className="flex w-full items-center gap-1.5 rounded-[6px] py-1 pr-2.5 pl-4 text-[11.5px] text-ink-muted transition-colors hover:bg-hover hover:text-ink"
+                        </div>
+                      </div>
+                      <AppTooltip
+                        label={`${summary.activeTools} of ${summary.totalTools} tools active across ${pluralize(group.accounts.length, 'account')}`}
+                        side="right"
                       >
-                        <Plus size={12} aria-hidden="true" />
-                        <span>Add account</span>
-                      </button>
-                    )}
+                        <span className="relative z-10 shrink-0 type-caption text-ink-muted tabular-nums">
+                          {summary.activeTools}/{summary.totalTools}
+                        </span>
+                      </AppTooltip>
+                    </button>
+
+                    <CollapsiblePanel open={expanded}>
+                      <div className="ml-[19px] mt-0.5 space-y-0.5 border-l border-line-subtle pl-2.5 py-0.5">
+                        {group.accounts.map((acct) => {
+                          const selected = selectedAccount?.id === acct.id;
+                          const rowLabel = acct.account_label || acct.prefix || acct.id;
+                          return (
+                            <button
+                              key={acct.id}
+                              ref={(el) => {
+                                if (el) sidebarItemRefs.current.set(acct.id, el);
+                                else sidebarItemRefs.current.delete(acct.id);
+                              }}
+                              type="button"
+                              role="option"
+                              aria-selected={selected}
+                              onClick={() => openConnection(acct.id, selectedConnectionSubtab)}
+                              className={`relative flex w-full items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left transition-colors ${
+                                selected
+                                  ? 'text-ink'
+                                  : 'text-ink-secondary hover:bg-hover hover:text-ink'
+                              }`}
+                            >
+                              {expanded && selected && (
+                                <motion.span
+                                  layoutId="conn-sidebar-active"
+                                  aria-hidden="true"
+                                  transition={SPRING_PILL}
+                                  className="absolute inset-0 rounded-[7px] bg-active"
+                                />
+                              )}
+                              <div className="relative z-10 flex min-w-0 items-center gap-2">
+                                <span
+                                  aria-hidden="true"
+                                  className={`h-[6px] w-[6px] shrink-0 rounded-full ${statusDotClass(acct.status)}`}
+                                />
+                                <div className="min-w-0">
+                                  <div className="truncate type-meta font-medium text-ink">
+                                    {rowLabel}
+                                  </div>
+                                  <div className="truncate type-caption text-ink-muted">
+                                    {formatServerStatus(acct.status, acct.enabled)}
+                                  </div>
+                                </div>
+                              </div>
+                              <span className="relative z-10 shrink-0 type-caption text-ink-muted tabular-nums">
+                                {acct.active_tool_count}/{acct.tool_count}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </CollapsiblePanel>
                   </div>
                 );
               })
@@ -752,6 +1002,7 @@ export function ConnectionsView() {
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
             {/* Detail Header */}
             <div className="border-b border-line-subtle px-6 pt-4 pb-0">
+              <div className="mx-auto w-full max-w-[820px]">
               <div className="flex flex-wrap items-center justify-between gap-3 pb-3.5">
                 <div className="flex min-w-0 items-center gap-3">
                   <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border border-line bg-surface">
@@ -763,7 +1014,7 @@ export function ConnectionsView() {
                   </div>
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-ink truncate">
+                      <h2 className="type-section text-ink truncate">
                         {displayConnectionTitle(
                           selectedAccount.name,
                           selectedAccount.account_label,
@@ -772,27 +1023,28 @@ export function ConnectionsView() {
                             : null,
                         )}
                       </h2>
-                      <button
-                        type="button"
-                        onClick={() => openRenameDialog(selectedAccount)}
-                        aria-label="Rename connection"
-                        title="Rename connection or account label"
-                        className="inline-flex h-6 w-6 items-center justify-center rounded-[5px] text-ink-muted transition-colors hover:bg-hover hover:text-ink"
-                      >
-                        <Pencil size={12.5} aria-hidden="true" />
-                      </button>
+                      <AppTooltip label="Rename connection" side="bottom">
+                        <button
+                          type="button"
+                          onClick={() => openRenameDialog(selectedAccount)}
+                          aria-label="Rename connection"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] text-ink-muted transition-colors hover:bg-hover hover:text-ink"
+                        >
+                          <Pencil size={13} aria-hidden="true" />
+                        </button>
+                      </AppTooltip>
                       {selectedGroup &&
                         selectedGroup.accounts.length > 1 &&
                         !selectedAccount.account_label && (
                           <button
                             type="button"
                             onClick={() => openRenameDialog(selectedAccount)}
-                            className="inline-flex items-center gap-1 rounded-full border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-hover hover:text-ink"
+                            className="inline-flex items-center gap-1 rounded-full border border-line bg-surface px-2 py-0.5 type-caption font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-hover hover:text-ink"
                           >
                             Name account
                           </button>
                         )}
-                      <span className="inline-flex items-center gap-1.5 rounded-full border border-line-subtle bg-surface px-2 py-0.5 text-[11.5px] text-ink-secondary">
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-line-subtle bg-surface px-2 py-0.5 type-caption text-ink-secondary">
                         <span
                           aria-hidden="true"
                           className={`h-[6px] w-[6px] rounded-full ${statusDotClass(selectedAccount.status)}`}
@@ -800,13 +1052,13 @@ export function ConnectionsView() {
                         <span>{formatServerStatus(selectedAccount.status, selectedAccount.enabled)}</span>
                       </span>
                       {savedNotice && (
-                        <span className="inline-flex items-center gap-1 text-[11.5px] text-ok">
+                        <span className="inline-flex items-center gap-1 type-caption text-ok">
                           <Check size={12} aria-hidden="true" />
                           <span>{savedNotice}</span>
                         </span>
                       )}
                     </div>
-                    <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[12px] text-ink-muted tabular-nums">
+                    <div className="mt-0.5 flex flex-wrap items-center gap-2 type-meta text-ink-muted tabular-nums">
                       <span>
                         {selectedAccount.active_tool_count} / {selectedAccount.tool_count} tools
                       </span>
@@ -849,14 +1101,14 @@ export function ConnectionsView() {
                   <Menu.Root>
                     <Menu.Trigger
                       aria-label="More connection actions"
-                      className="inline-flex h-7 w-7 items-center justify-center rounded-[6px] border border-line bg-elevated text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
+                      className="inline-flex h-[30px] w-[30px] items-center justify-center rounded-[7px] border border-line bg-elevated text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
                     >
                       <MoreHorizontal size={15} aria-hidden="true" />
                     </Menu.Trigger>
                     <Menu.Portal>
                       <Menu.Positioner sideOffset={6} align="end" className="z-50">
                         <Menu.Popup
-                          className="min-w-[180px] rounded-[8px] border border-line bg-elevated p-1 text-[12.5px] text-ink"
+                          className="hemo-menu min-w-[180px] rounded-[8px] border border-line bg-elevated p-1 type-meta text-ink"
                           style={{ boxShadow: 'var(--shadow-popover)' }}
                         >
                           <Menu.Item
@@ -866,7 +1118,8 @@ export function ConnectionsView() {
                             <Pencil size={13} aria-hidden="true" />
                             <span>Rename…</span>
                           </Menu.Item>
-                          {selectedAccount.transport_kind === 'http' && (
+                          {selectedAccount.transport_kind === 'http' &&
+                            selectedAccount.auth_kind === 'oauth' && (
                             <Menu.Item
                               onClick={() => {
                                 setAddAccountBase(selectedAccount);
@@ -876,9 +1129,20 @@ export function ConnectionsView() {
                               className="flex cursor-pointer items-center gap-2 rounded-[5px] px-2.5 py-1.5 text-ink-secondary outline-none hover:bg-hover hover:text-ink data-[highlighted]:bg-hover data-[highlighted]:text-ink"
                             >
                               <UserPlus size={13} aria-hidden="true" />
-                              <span>Add another account…</span>
+                              <span>Add another {selectedAccount.name} account…</span>
                             </Menu.Item>
                           )}
+                          <Menu.Separator className="my-1 h-px bg-line-subtle" />
+                          {selectedAccount.auth_kind === 'oauth' &&
+                            selectedAccount.auth_status === 'authenticated' && (
+                              <Menu.Item
+                                onClick={() => setSignOutTarget(selectedAccount)}
+                                className="flex cursor-pointer items-center gap-2 rounded-[5px] px-2.5 py-1.5 text-err outline-none hover:bg-err-bg/60 data-[highlighted]:bg-err-bg/60"
+                              >
+                                <LogOut size={13} aria-hidden="true" />
+                                <span>Sign out</span>
+                              </Menu.Item>
+                            )}
                           <Menu.Item
                             onClick={() => void handleDelete(selectedAccount)}
                             className="flex cursor-pointer items-center gap-2 rounded-[5px] px-2.5 py-1.5 text-err outline-none hover:bg-err-bg/60 data-[highlighted]:bg-err-bg/60"
@@ -904,24 +1168,48 @@ export function ConnectionsView() {
                       role="tab"
                       aria-selected={active}
                       onClick={() => setSelectedConnectionSubtab(st.id)}
-                      className={`relative pb-2.5 text-[12.5px] transition-colors ${
-                        active
-                          ? 'font-medium text-ink after:absolute after:right-0 after:bottom-0 after:left-0 after:h-[2px] after:rounded-full after:bg-ink'
-                          : 'text-ink-muted hover:text-ink'
+                      className={`relative pb-2.5 type-meta font-medium transition-colors ${
+                        active ? 'text-ink' : 'text-ink-muted hover:text-ink'
                       }`}
                     >
                       {st.label}
+                      {active && (
+                        <motion.span
+                          layoutId="conn-subtab-underline"
+                          aria-hidden="true"
+                          transition={SPRING_PILL}
+                          className="absolute right-0 bottom-0 left-0 h-[2px] rounded-full bg-ink"
+                        />
+                      )}
                     </button>
                   );
                 })}
               </div>
+              </div>
             </div>
 
             {/* Tab Content */}
-            <div className="flex-1 overflow-y-auto px-6 py-5">
-              <div className="max-w-[740px] space-y-5">
-                {/* SUBTAB 1: ACCOUNTS & STATUS */}
-                {selectedConnectionSubtab === 'accounts' && (
+            <div className="hemo-dot-canvas flex-1 overflow-y-auto px-6 py-5">
+              <div className="mx-auto w-full max-w-[820px] space-y-5">
+                {/* SUBTAB 1: OVERVIEW */}
+                {selectedConnectionSubtab === 'accounts' && (() => {
+                  const authNeedsAttention =
+                    selectedAccount.auth_status !== 'authenticated' ||
+                    Boolean(selectedAccount.auth_last_error) ||
+                    selectedAccount.status === 'authorizing' ||
+                    selectedAccount.status === 'needs_auth';
+                  const endpointDisplay =
+                    selectedAccount.transport.kind === 'http'
+                      ? selectedAccount.transport.url
+                      : `${selectedAccount.transport.command}${
+                          selectedAccount.transport.args.length > 0
+                            ? ` ${selectedAccount.transport.args.join(' ')}`
+                            : ''
+                        }`;
+                  const endpointLabel =
+                    selectedAccount.transport.kind === 'http' ? 'Endpoint' : 'Command';
+                  const authKindLabel = formatAuthKind(selectedAccount.auth_kind);
+                  return (
                   <>
                     {/* Diagnostic / Missing-Command Inline Repair */}
                     {(selectedAccount.diagnostic_cause !== 'none' ||
@@ -929,7 +1217,7 @@ export function ConnectionsView() {
                       selectedAccount.status === 'error') && (
                       <section
                         aria-label="Connection diagnostics"
-                        className="rounded-[9px] border border-line bg-err-bg/45 p-4 space-y-3"
+                        className="rounded-[10px] border border-line bg-err-bg/45 p-4 space-y-3"
                       >
                         <div className="flex items-start gap-2.5">
                           <AlertTriangle
@@ -938,16 +1226,16 @@ export function ConnectionsView() {
                             aria-hidden="true"
                           />
                           <div className="min-w-0">
-                            <div className="text-[13px] font-semibold text-ink">
+                            <div className="type-label font-semibold text-ink">
                               {selectedAccount.diagnostic_label ?? 'Connection issue'}
                             </div>
-                            <p className="mt-0.5 text-[12.5px] text-ink-secondary">
+                            <p className="mt-0.5 type-meta text-ink-secondary">
                               {selectedAccount.diagnostic_message ??
                                 selectedAccount.status_message ??
                                 'This server could not connect cleanly.'}
                             </p>
                             {selectedAccount.suggested_fix && (
-                              <p className="mt-1 text-[12px] text-ink-muted">
+                              <p className="mt-1 type-meta text-ink-muted">
                                 {selectedAccount.suggested_fix}
                               </p>
                             )}
@@ -956,8 +1244,10 @@ export function ConnectionsView() {
 
                         {selectedAccount.missing_command && (
                           <div className="flex flex-wrap items-center gap-2 pl-6">
-                            <input
-                              type="text"
+                            <TextField
+                              size="md"
+                              mono
+                              containerClassName="min-w-[240px] flex-1"
                               value={repairCmd}
                               onChange={(ev) => setRepairCmd(ev.target.value)}
                               onKeyDown={(ev) => {
@@ -968,7 +1258,6 @@ export function ConnectionsView() {
                               }}
                               aria-label="Replacement command path"
                               placeholder="/opt/homebrew/bin/uvx"
-                              className="h-8 min-w-[240px] flex-1 rounded-[6px] border border-line bg-elevated px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
                             />
                             <Button
                               variant="primary"
@@ -983,212 +1272,260 @@ export function ConnectionsView() {
                       </section>
                     )}
 
-                    {/* Account & Authentication Card */}
-                    <section
-                      aria-label="Account and authentication"
-                      className="rounded-[9px] border border-line bg-surface p-4 space-y-3"
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <KeyRound size={14} className="text-ink-muted" aria-hidden="true" />
-                            <h3 className="text-[13px] font-medium text-ink">
-                              {selectedAccount.account_label
-                                ? `${selectedAccount.account_label} account`
-                                : 'Authentication'}
-                            </h3>
-                            <span
-                              className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                                selectedAccount.auth_status === 'authenticated'
-                                  ? 'bg-ok-bg text-ok'
-                                  : selectedAccount.auth_status === 'expired' ||
-                                      selectedAccount.auth_status === 'needs_auth'
-                                    ? 'bg-warn-bg text-warn'
-                                    : 'bg-elevated text-ink-muted'
-                              }`}
-                            >
-                              {selectedAccount.auth_status_label}
-                            </span>
-                          </div>
-                          <div className="mt-1 text-[12px] text-ink-muted break-all">
-                            {selectedAccount.auth_issuer
-                              ? `Issuer: ${selectedAccount.auth_issuer}`
-                              : selectedAccount.transport.kind === 'http'
-                                ? selectedAccount.transport.url
-                                : `${selectedAccount.transport.command} ${selectedAccount.transport.args.join(' ')}`}
-                          </div>
-                          {selectedAccount.auth_scope && (
-                            <div className="mt-0.5 text-[11.5px] text-ink-muted">
-                              Scopes: <span className="font-mono">{selectedAccount.auth_scope}</span>
-                            </div>
-                          )}
-                          {selectedAccount.auth_last_error && (
-                            <div className="mt-1.5 text-[12px] text-err">
-                              {selectedAccount.auth_last_error}
-                            </div>
-                          )}
-                          {selectedAccount.status === 'authorizing' && (
-                            <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[12px] text-accent">
-                              <span>Waiting for browser sign-in to complete…</span>
-                              {selectedAccount.auth_url && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void rpc.call('open_external', {
-                                      url: selectedAccount.auth_url ?? '',
-                                    })
-                                  }
-                                  className="font-medium underline"
+                    {/* Progressive Disclosure OAuth Authentication Card */}
+                    {selectedAccount.auth_kind === 'oauth' &&
+                      (authNeedsAttention ? (
+                        <section
+                          aria-label="Account authentication"
+                          className="rounded-[10px] border border-line bg-surface p-4 space-y-3"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <KeyRound size={14} className="shrink-0 text-ink-muted" aria-hidden="true" />
+                                <h3 className="type-label font-medium text-ink">Authentication</h3>
+                                <span
+                                  className={`rounded-full px-2 py-0.5 type-caption font-medium ${
+                                    selectedAccount.auth_status === 'expired' ||
+                                    selectedAccount.auth_status === 'needs_auth'
+                                      ? 'bg-warn-bg text-warn'
+                                      : 'bg-elevated text-ink-muted'
+                                  }`}
                                 >
-                                  Re-open browser
-                                </button>
+                                  {selectedAccount.auth_status_label}
+                                </span>
+                              </div>
+                              {selectedAccount.auth_issuer && (
+                                <div className="type-meta text-ink-muted break-all">
+                                  Issuer: {selectedAccount.auth_issuer}
+                                </div>
+                              )}
+                              {selectedAccount.auth_scope && (
+                                <div className="type-caption text-ink-muted">
+                                  Scopes: <span className="font-mono">{selectedAccount.auth_scope}</span>
+                                </div>
+                              )}
+                              {selectedAccount.auth_last_error && (
+                                <div className="pt-0.5 type-meta text-err">
+                                  {selectedAccount.auth_last_error}
+                                </div>
+                              )}
+                              {selectedAccount.status === 'authorizing' && (
+                                <div className="flex flex-wrap items-center gap-2 pt-0.5 type-meta text-accent">
+                                  <span>Waiting for browser sign-in to complete…</span>
+                                  {selectedAccount.auth_url && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void rpc.call('open_external', {
+                                          url: selectedAccount.auth_url ?? '',
+                                        })
+                                      }
+                                      className="font-medium underline"
+                                    >
+                                      Re-open browser
+                                    </button>
+                                  )}
+                                </div>
                               )}
                             </div>
-                          )}
+
+                            <div className="flex shrink-0 flex-wrap items-center gap-2">
+                              <Button
+                                variant="primary"
+                                size="sm"
+                                onClick={() => void handleStartOauth(selectedAccount)}
+                              >
+                                {selectedAccount.auth_status === 'expired' ? 'Reconnect' : 'Sign in'}
+                              </Button>
+                              <AppTooltip label="Open in another browser profile" side="bottom">
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  onClick={() => void handleCopyOauthLink(selectedAccount)}
+                                >
+                                  <Copy size={12} aria-hidden="true" />
+                                  <span>Copy sign-in link</span>
+                                </Button>
+                              </AppTooltip>
+                            </div>
+                          </div>
+                        </section>
+                      ) : (
+                        <section
+                          aria-label="Account authentication"
+                          className="overflow-hidden rounded-[10px] border border-line bg-surface"
+                        >
+                          <button
+                            type="button"
+                            aria-expanded={authDetailsOpen}
+                            onClick={() => setAuthDetailsOpen((prev) => !prev)}
+                            className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-hover/50"
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <KeyRound size={14} className="shrink-0 text-ink-muted" aria-hidden="true" />
+                              <span className="type-label font-medium text-ink">Authentication</span>
+                              <span className="rounded-full bg-ok-bg px-2 py-0.5 type-caption font-medium text-ok">
+                                {selectedAccount.auth_status_label}
+                              </span>
+                              {selectedAccount.auth_issuer && (
+                                <span className="truncate type-meta text-ink-muted">
+                                  {formatIssuerHost(selectedAccount.auth_issuer)}
+                                </span>
+                              )}
+                            </div>
+                            <span className="inline-flex shrink-0 items-center gap-1 type-meta text-ink-muted">
+                              <span>Details</span>
+                              <ChevronRight
+                                size={14}
+                                className={`transition-transform duration-150 ${authDetailsOpen ? 'rotate-90' : ''}`}
+                                aria-hidden="true"
+                              />
+                            </span>
+                          </button>
+                          <CollapsiblePanel open={authDetailsOpen}>
+                            <div className="space-y-3 border-t border-line-subtle bg-app/35 px-4 py-3.5">
+                              {(selectedAccount.auth_issuer || selectedAccount.auth_scope) && (
+                                <div className="space-y-1.5 type-meta">
+                                  {selectedAccount.auth_issuer && (
+                                    <div className="flex flex-wrap items-baseline gap-2">
+                                      <span className="w-16 shrink-0 text-ink-muted">Issuer</span>
+                                      <span className="break-all font-mono type-caption text-ink-secondary select-text">
+                                        {selectedAccount.auth_issuer}
+                                      </span>
+                                    </div>
+                                  )}
+                                  {selectedAccount.auth_scope && (
+                                    <div className="flex flex-wrap items-baseline gap-2">
+                                      <span className="w-16 shrink-0 text-ink-muted">Scopes</span>
+                                      <span className="font-mono type-caption text-ink-secondary select-text">
+                                        {selectedAccount.auth_scope}
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  onClick={() => void handleStartOauth(selectedAccount)}
+                                >
+                                  Re-authenticate
+                                </Button>
+                                <AppTooltip label="Open in another browser profile" side="bottom">
+                                  <Button
+                                    variant="secondary"
+                                    size="sm"
+                                    onClick={() => void handleCopyOauthLink(selectedAccount)}
+                                  >
+                                    <Copy size={12} aria-hidden="true" />
+                                    <span>Copy sign-in link</span>
+                                  </Button>
+                                </AppTooltip>
+                              </div>
+                            </div>
+                          </CollapsiblePanel>
+                        </section>
+                      ))}
+
+                    {/* Calm Connection Details Summary */}
+                    <section
+                      aria-label="Connection details"
+                      className="overflow-hidden divide-y divide-line-subtle rounded-[10px] border border-line bg-surface"
+                    >
+                      <div className="flex items-center justify-between gap-4 px-4 py-2.5">
+                        <span className="shrink-0 type-meta text-ink-muted">Tool prefix</span>
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate font-mono type-meta text-ink-secondary select-text">
+                            {selectedAccount.prefix}__*
+                          </span>
+                          <AppTooltip label="Copy tool prefix" side="top">
+                            <button
+                              type="button"
+                              aria-label="Copy tool prefix"
+                              onClick={() =>
+                                void copyWithToast(`${selectedAccount.prefix}__*`, 'tool prefix')
+                              }
+                              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-ink-muted transition-colors hover:bg-hover hover:text-ink"
+                            >
+                              <Copy size={12} aria-hidden="true" />
+                            </button>
+                          </AppTooltip>
                         </div>
                       </div>
-
-                      {selectedAccount.auth_kind === 'oauth' && (
-                        <div className="flex flex-wrap items-center gap-2 border-t border-line-subtle pt-3">
-                          <Button
-                            variant={
-                              selectedAccount.auth_status === 'authenticated'
-                                ? 'secondary'
-                                : 'primary'
-                            }
-                            size="sm"
-                            onClick={() => void handleStartOauth(selectedAccount)}
-                          >
-                            {selectedAccount.auth_status === 'authenticated'
-                              ? 'Re-authenticate'
-                              : 'Sign in'}
-                          </Button>
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => void handleCopyOauthLink(selectedAccount)}
-                            title="Open in another browser profile"
-                          >
-                            <Copy size={12} aria-hidden="true" />
-                            <span>Copy sign-in link</span>
-                          </Button>
-                          {selectedAccount.auth_status === 'authenticated' && (
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="text-err hover:text-err"
-                              onClick={() => setSignOutTarget(selectedAccount)}
+                      <div className="flex items-center justify-between gap-4 px-4 py-2.5">
+                        <span className="shrink-0 type-meta text-ink-muted">{endpointLabel}</span>
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate font-mono type-meta text-ink-muted select-text">
+                            {endpointDisplay}
+                          </span>
+                          <AppTooltip label={`Copy ${endpointLabel.toLowerCase()}`} side="top">
+                            <button
+                              type="button"
+                              aria-label={`Copy ${endpointLabel.toLowerCase()}`}
+                              onClick={() =>
+                                void copyWithToast(endpointDisplay, endpointLabel.toLowerCase())
+                              }
+                              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-ink-muted transition-colors hover:bg-hover hover:text-ink"
                             >
-                              <LogOut size={12} aria-hidden="true" />
-                              <span>Sign out</span>
-                            </Button>
-                          )}
+                              <Copy size={12} aria-hidden="true" />
+                            </button>
+                          </AppTooltip>
+                        </div>
+                      </div>
+                      {selectedAccount.auth_kind !== 'oauth' && (
+                        <div className="flex items-center justify-between gap-4 px-4 py-2.5">
+                          <span className="shrink-0 type-meta text-ink-muted">Authentication</span>
+                          <span className="type-meta text-ink-secondary">
+                            {selectedAccount.auth_kind === 'none'
+                              ? 'No auth required'
+                              : selectedAccount.auth_status_label &&
+                                  !selectedAccount.auth_status_label
+                                    .toLowerCase()
+                                    .startsWith(authKindLabel.toLowerCase())
+                                ? `${authKindLabel} · ${selectedAccount.auth_status_label}`
+                                : authKindLabel}
+                          </span>
                         </div>
                       )}
                     </section>
 
-                    {/* Other accounts in this Integration */}
-                    {selectedGroup && selectedGroup.accounts.length > 1 && (
-                      <section aria-label="Accounts in this integration" className="space-y-2">
-                        <div className="flex items-center justify-between">
-                          <h3 className="text-[12.5px] font-medium text-ink-secondary">
-                            {selectedGroup.display_name} accounts ({selectedGroup.accounts.length})
-                          </h3>
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            onClick={() => {
-                              setAddAccountBase(selectedAccount);
-                              setNewAccountLabel('');
-                              setNewAccountPrefix('');
-                            }}
-                          >
-                            <Plus size={12} aria-hidden="true" />
-                            <span>Add account</span>
-                          </Button>
-                        </div>
-                        <div className="divide-y divide-line-subtle rounded-[9px] border border-line bg-surface">
-                          {selectedGroup.accounts.map((peer) => (
-                            <div
-                              key={peer.id}
-                              className={`flex w-full items-center justify-between gap-2 px-3.5 py-2 transition-colors hover:bg-hover ${
-                                peer.id === selectedAccount.id ? 'bg-active/60' : ''
-                              }`}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => openConnection(peer.id, 'accounts')}
-                                className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left text-[12.5px]"
-                              >
-                                <span
-                                  aria-hidden="true"
-                                  className={`h-[7px] w-[7px] shrink-0 rounded-full ${statusDotClass(peer.status)}`}
-                                />
-                                <span className="truncate font-medium text-ink">
-                                  {peer.account_label || peer.id}
-                                </span>
-                                <span className="truncate font-mono text-[11.5px] text-ink-muted">
-                                  {peer.prefix}__*
-                                </span>
-                              </button>
-                              <div className="flex shrink-0 items-center gap-2">
-                                <button
-                                  type="button"
-                                  onClick={(ev) => {
-                                    ev.stopPropagation();
-                                    openRenameDialog(peer);
-                                  }}
-                                  aria-label={`Rename ${peer.account_label || peer.id}`}
-                                  title="Rename account label and tool prefix"
-                                  className="inline-flex h-6 items-center gap-1 rounded-[5px] px-1.5 text-[11.5px] text-ink-muted transition-colors hover:bg-elevated hover:text-ink"
-                                >
-                                  <Pencil size={11} aria-hidden="true" />
-                                  <span>Rename</span>
-                                </button>
-                                <span className="text-[12px] text-ink-muted">
-                                  {formatServerStatus(peer.status, peer.enabled)}
-                                </span>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </section>
-                    )}
-
                     {/* Bounded Redacted Stderr Disclosure */}
                     {selectedAccount.stderr_tail && (
-                      <section className="overflow-hidden rounded-[9px] border border-line-subtle bg-surface">
+                      <section className="overflow-hidden rounded-[10px] border border-line-subtle bg-surface">
                         <button
                           type="button"
                           onClick={() => setStderrOpen((prev) => !prev)}
                           aria-expanded={stderrOpen}
-                          className="flex w-full items-center justify-between px-3.5 py-2.5 text-[12.5px] font-medium text-ink-secondary hover:bg-hover/60 hover:text-ink"
+                          className="flex w-full items-center justify-between px-3.5 py-2.5 type-meta font-medium text-ink-secondary hover:bg-hover/60 hover:text-ink"
                         >
                           <span className="inline-flex items-center gap-2">
-                            {stderrOpen ? (
-                              <ChevronDown size={14} aria-hidden="true" />
-                            ) : (
-                              <ChevronRight size={14} aria-hidden="true" />
-                            )}
+                            <ChevronRight
+                              size={14}
+                              className={`transition-transform duration-150 ${stderrOpen ? 'rotate-90' : ''}`}
+                              aria-hidden="true"
+                            />
                             <Terminal size={13} aria-hidden="true" />
                             <span>Recent stderr output (redacted)</span>
                           </span>
                         </button>
-                        {stderrOpen && (
-                          <pre className="m-0 max-h-[220px] overflow-auto border-t border-line-subtle bg-[var(--bg-code)] p-3 font-mono text-[11.5px] leading-relaxed text-ink-secondary select-text whitespace-pre-wrap">
+                        <CollapsiblePanel open={stderrOpen}>
+                          <pre className="m-0 max-h-[220px] overflow-auto border-t border-line-subtle bg-[var(--bg-code)] p-3 font-mono type-caption leading-relaxed text-ink-secondary select-text whitespace-pre-wrap">
                             {selectedAccount.stderr_tail}
                           </pre>
-                        )}
+                        </CollapsiblePanel>
                       </section>
                     )}
                   </>
-                )}
+                  );
+                })()}
 
                 {/* SUBTAB 2: SCOPED TOOLS */}
                 {selectedConnectionSubtab === 'tools' && (
                   <div className="space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[12.5px] text-ink-muted tabular-nums">
+                      <span className="type-meta text-ink-muted tabular-nums">
                         {selectedAccount.active_tool_count} of {scopedTools.length} tools active ·{' '}
                         {formatTokens(selectedAccount.active_tokens)}
                       </span>
@@ -1218,7 +1555,7 @@ export function ConnectionsView() {
                     </div>
 
                     {scopedTools.some((t) => t.schema_changed) && (
-                      <div className="rounded-[8px] border border-line bg-warn-bg/60 p-3 text-[12.5px]">
+                      <div className="rounded-[8px] border border-line bg-warn-bg/60 p-3 type-meta">
                         <div className="flex items-center gap-2 font-medium text-warn">
                           <ShieldAlert size={14} aria-hidden="true" />
                           <span>Tool schema changed upstream</span>
@@ -1230,11 +1567,11 @@ export function ConnectionsView() {
                     )}
 
                     {scopedTools.length === 0 ? (
-                      <p className="rounded-[8px] border border-line-subtle bg-surface p-4 text-[12.5px] text-ink-muted">
+                      <p className="rounded-[8px] border border-line-subtle bg-surface p-4 type-meta text-ink-muted">
                         No tools discovered for this connection yet.
                       </p>
                     ) : (
-                      <div className="divide-y divide-line-subtle rounded-[9px] border border-line bg-surface">
+                      <div className="overflow-hidden divide-y divide-line-subtle rounded-[10px] border border-line bg-surface">
                         {scopedTools.map((tool) => (
                           <div
                             key={tool.public_name}
@@ -1242,28 +1579,28 @@ export function ConnectionsView() {
                           >
                             <div className="min-w-0">
                               <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-mono text-[12.5px] font-medium text-ink">
+                                <span className="font-mono type-meta font-medium text-ink">
                                   {tool.upstream_name}
                                 </span>
                                 {tool.annotations?.read_only && (
-                                  <span className="rounded bg-elevated px-1.5 py-0.5 text-[10.5px] text-ink-muted border border-line-subtle">
+                                  <span className="rounded bg-elevated px-1.5 py-0.5 type-caption text-ink-muted border border-line-subtle">
                                     Read-only
                                   </span>
                                 )}
                                 {tool.annotations?.destructive && (
-                                  <span className="rounded bg-err-bg px-1.5 py-0.5 text-[10.5px] text-err">
+                                  <span className="rounded bg-err-bg px-1.5 py-0.5 type-caption text-err">
                                     Destructive
                                   </span>
                                 )}
                                 {tool.locked_by_config && (
-                                  <span className="rounded bg-elevated px-1.5 py-0.5 text-[10.5px] text-ink-muted">
+                                  <span className="rounded bg-elevated px-1.5 py-0.5 type-caption text-ink-muted">
                                     Locked by filter rule
                                   </span>
                                 )}
                               </div>
-                              <p className="mt-0.5 text-[12px] text-ink-muted">{tool.description}</p>
+                              <p className="mt-0.5 type-meta text-ink-muted">{tool.description}</p>
                               {tool.schema_changed && (
-                                <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11.5px] text-warn">
+                                <div className="mt-1.5 flex flex-wrap items-center gap-2 type-caption text-warn">
                                   <span>{tool.schema_diff ?? 'Schema changed'}</span>
                                   <Button
                                     variant="secondary"
@@ -1277,7 +1614,7 @@ export function ConnectionsView() {
                             </div>
 
                             <div className="flex shrink-0 items-center gap-3 pt-0.5">
-                              <span className="text-[11.5px] text-ink-muted tabular-nums">
+                              <span className="type-caption text-ink-muted tabular-nums">
                                 {formatTokens(tool.est_tokens)}
                               </span>
                               <ToggleSwitch
@@ -1310,7 +1647,7 @@ export function ConnectionsView() {
                 {/* SUBTAB 3: INSTANT AUTO-SAVE SETTINGS */}
                 {selectedConnectionSubtab === 'settings' && (
                   <div className="space-y-5">
-                    <p className="text-[12px] text-ink-muted">
+                    <p className="type-meta text-ink-muted">
                       Changes save automatically when you leave a field or toggle a switch.
                     </p>
 
@@ -1318,13 +1655,13 @@ export function ConnectionsView() {
                       <div>
                         <label
                           htmlFor="conn-name-input"
-                          className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                          className="mb-1 block type-meta font-medium text-ink-secondary"
                         >
                           Display name
                         </label>
-                        <input
+                        <TextField
                           id="conn-name-input"
-                          type="text"
+                          size="md"
                           value={draftName}
                           onChange={(ev) => setDraftName(ev.target.value)}
                           onBlur={() => commitBasicSettings(selectedAccount)}
@@ -1334,20 +1671,19 @@ export function ConnectionsView() {
                               commitBasicSettings(selectedAccount);
                             }
                           }}
-                          className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
                         />
                       </div>
 
                       <div>
                         <label
                           htmlFor="conn-account-input"
-                          className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                          className="mb-1 block type-meta font-medium text-ink-secondary"
                         >
                           Account label
                         </label>
-                        <input
+                        <TextField
                           id="conn-account-input"
-                          type="text"
+                          size="md"
                           value={draftAccountLabel}
                           onChange={(ev) => setDraftAccountLabel(ev.target.value)}
                           onBlur={() => commitBasicSettings(selectedAccount)}
@@ -1358,7 +1694,6 @@ export function ConnectionsView() {
                             }
                           }}
                           placeholder="Personal, Work, etc."
-                          className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
                         />
                       </div>
                     </div>
@@ -1369,13 +1704,15 @@ export function ConnectionsView() {
                         <div>
                           <label
                             htmlFor="conn-url-input"
-                            className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                            className="mb-1 block type-meta font-medium text-ink-secondary"
                           >
                             Endpoint URL
                           </label>
-                          <input
+                          <TextField
                             id="conn-url-input"
                             type="url"
+                            size="md"
+                            mono
                             value={draftUrl}
                             onChange={(ev) => setDraftUrl(ev.target.value)}
                             onBlur={() => commitTransportSettings(selectedAccount)}
@@ -1385,12 +1722,11 @@ export function ConnectionsView() {
                                 commitTransportSettings(selectedAccount);
                               }
                             }}
-                            className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
                           />
                         </div>
 
                         <div>
-                          <div className="mb-1.5 text-[12px] font-medium text-ink-secondary">
+                          <div className="mb-1.5 type-meta font-medium text-ink-secondary">
                             HTTP headers &amp; secrets
                           </div>
                           <KeyValueEditor
@@ -1409,13 +1745,14 @@ export function ConnectionsView() {
                           <div>
                             <label
                               htmlFor="conn-cmd-input"
-                              className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                              className="mb-1 block type-meta font-medium text-ink-secondary"
                             >
                               Command
                             </label>
-                            <input
+                            <TextField
                               id="conn-cmd-input"
-                              type="text"
+                              size="md"
+                              mono
                               value={draftCommand}
                               onChange={(ev) => setDraftCommand(ev.target.value)}
                               onBlur={() => commitTransportSettings(selectedAccount)}
@@ -1425,19 +1762,19 @@ export function ConnectionsView() {
                                   commitTransportSettings(selectedAccount);
                                 }
                               }}
-                              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
                             />
                           </div>
                           <div>
                             <label
                               htmlFor="conn-args-input"
-                              className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                              className="mb-1 block type-meta font-medium text-ink-secondary"
                             >
                               Arguments
                             </label>
-                            <input
+                            <TextField
                               id="conn-args-input"
-                              type="text"
+                              size="md"
+                              mono
                               value={draftArgs}
                               onChange={(ev) => setDraftArgs(ev.target.value)}
                               onBlur={() => commitTransportSettings(selectedAccount)}
@@ -1447,7 +1784,6 @@ export function ConnectionsView() {
                                   commitTransportSettings(selectedAccount);
                                 }
                               }}
-                              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
                             />
                           </div>
                         </div>
@@ -1455,14 +1791,16 @@ export function ConnectionsView() {
                         <div>
                           <label
                             htmlFor="conn-cwd-input"
-                            className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                            className="mb-1 block type-meta font-medium text-ink-secondary"
                           >
                             Working folder
                           </label>
                           <div className="flex gap-2">
-                            <input
+                            <TextField
                               id="conn-cwd-input"
-                              type="text"
+                              size="md"
+                              mono
+                              containerClassName="flex-1"
                               value={draftCwd}
                               onChange={(ev) => setDraftCwd(ev.target.value)}
                               onBlur={() => commitTransportSettings(selectedAccount)}
@@ -1473,7 +1811,6 @@ export function ConnectionsView() {
                                 }
                               }}
                               placeholder="Optional working directory"
-                              className="h-8 flex-1 rounded-[6px] border border-line bg-surface px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
                             />
                             <Button
                               variant="secondary"
@@ -1487,7 +1824,7 @@ export function ConnectionsView() {
                         </div>
 
                         <div>
-                          <div className="mb-1.5 text-[12px] font-medium text-ink-secondary">
+                          <div className="mb-1.5 type-meta font-medium text-ink-secondary">
                             Environment variables &amp; secrets
                           </div>
                           <KeyValueEditor
@@ -1509,13 +1846,14 @@ export function ConnectionsView() {
                       <div>
                         <label
                           htmlFor="conn-allow-input"
-                          className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                          className="mb-1 block type-meta font-medium text-ink-secondary"
                         >
                           Allow tool patterns
                         </label>
-                        <input
+                        <TextField
                           id="conn-allow-input"
-                          type="text"
+                          size="md"
+                          mono
                           value={draftAllowTools}
                           onChange={(ev) => setDraftAllowTools(ev.target.value)}
                           onBlur={() => commitFilters(selectedAccount)}
@@ -1526,19 +1864,19 @@ export function ConnectionsView() {
                             }
                           }}
                           placeholder="Leave empty for all (e.g. list_*, read_*)"
-                          className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
                         />
                       </div>
                       <div>
                         <label
                           htmlFor="conn-deny-input"
-                          className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                          className="mb-1 block type-meta font-medium text-ink-secondary"
                         >
                           Deny tool patterns
                         </label>
-                        <input
+                        <TextField
                           id="conn-deny-input"
-                          type="text"
+                          size="md"
+                          mono
                           value={draftDenyTools}
                           onChange={(ev) => setDraftDenyTools(ev.target.value)}
                           onBlur={() => commitFilters(selectedAccount)}
@@ -1549,17 +1887,16 @@ export function ConnectionsView() {
                             }
                           }}
                           placeholder="e.g. delete_*, drop_*"
-                          className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
                         />
                       </div>
                     </div>
 
                     {/* Lifecycle Toggles */}
-                    <div className="divide-y divide-line-subtle rounded-[9px] border border-line-subtle bg-surface">
+                    <div className="overflow-hidden divide-y divide-line-subtle rounded-[10px] border border-line-subtle bg-surface">
                       <div className="flex items-center justify-between px-3.5 py-2.5">
                         <div>
-                          <div className="text-[12.5px] font-medium text-ink">Auto-restart</div>
-                          <div className="text-[11.5px] text-ink-muted">
+                          <div className="type-meta font-medium text-ink">Auto-restart</div>
+                          <div className="type-caption text-ink-muted">
                             Restart automatically with backoff if the server process exits.
                           </div>
                         </div>
@@ -1576,8 +1913,8 @@ export function ConnectionsView() {
                       </div>
                       <div className="flex items-center justify-between px-3.5 py-2.5">
                         <div>
-                          <div className="text-[12.5px] font-medium text-ink">Start on demand</div>
-                          <div className="text-[11.5px] text-ink-muted">
+                          <div className="type-meta font-medium text-ink">Start on demand</div>
+                          <div className="type-caption text-ink-muted">
                             Wait to launch until an AI client requests a tool from this server.
                           </div>
                         </div>
@@ -1595,47 +1932,49 @@ export function ConnectionsView() {
                     </div>
 
                     {/* Advanced disclosure: Server ID & Tool prefix */}
-                    <div className="rounded-[9px] border border-line-subtle bg-surface/60">
+                    <div className="overflow-hidden rounded-[10px] border border-line-subtle bg-surface">
                       <button
                         type="button"
                         onClick={() => setAdvancedOpen((prev) => !prev)}
                         aria-expanded={advancedOpen}
-                        className="flex w-full items-center gap-1.5 px-3.5 py-2.5 text-[12px] font-medium text-ink-secondary hover:text-ink"
+                        className="flex w-full items-center gap-1.5 px-3.5 py-2.5 type-meta font-medium text-ink-secondary hover:text-ink"
                       >
-                        {advancedOpen ? (
-                          <ChevronDown size={13} aria-hidden="true" />
-                        ) : (
-                          <ChevronRight size={13} aria-hidden="true" />
-                        )}
+                        <ChevronRight
+                          size={13}
+                          className={`transition-transform duration-150 ${advancedOpen ? 'rotate-90' : ''}`}
+                          aria-hidden="true"
+                        />
                         <span>Advanced (Server ID &amp; tool prefix)</span>
                       </button>
-                      {advancedOpen && (
+                      <CollapsiblePanel open={advancedOpen}>
                         <div className="grid grid-cols-1 gap-3.5 border-t border-line-subtle p-3.5 sm:grid-cols-2">
                           <div>
                             <label
                               htmlFor="conn-id-ro"
-                              className="mb-1 block text-[11.5px] text-ink-muted"
+                              className="mb-1 block type-caption text-ink-muted"
                             >
                               Server ID
                             </label>
-                            <input
+                            <TextField
                               id="conn-id-ro"
-                              type="text"
+                              size="md"
+                              mono
                               readOnly
                               value={selectedAccount.id}
-                              className="h-8 w-full rounded-[6px] border border-line-subtle bg-elevated px-2.5 font-mono text-[12px] text-ink-muted"
+                              className="text-ink-muted"
                             />
                           </div>
                           <div>
                             <label
                               htmlFor="conn-prefix-input"
-                              className="mb-1 block text-[11.5px] text-ink-muted"
+                              className="mb-1 block type-caption text-ink-muted"
                             >
                               Tool prefix
                             </label>
-                            <input
+                            <TextField
                               id="conn-prefix-input"
-                              type="text"
+                              size="md"
+                              mono
                               value={draftPrefix}
                               onChange={(ev) => {
                                 setDraftPrefix(ev.target.value);
@@ -1648,20 +1987,66 @@ export function ConnectionsView() {
                                   commitBasicSettings(selectedAccount);
                                 }
                               }}
-                              className="h-8 w-full rounded-[6px] border border-line bg-elevated px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
                             />
                           </div>
                         </div>
-                      )}
+                      </CollapsiblePanel>
                     </div>
+
+                    {/* Danger Zone */}
+                    <section aria-label="Danger zone" className="space-y-2 pt-2">
+                      <h3 className="type-meta font-medium text-err">Danger zone</h3>
+                      <div className="overflow-hidden divide-y divide-line-subtle rounded-[10px] border border-err/25 bg-surface">
+                        {selectedAccount.auth_kind === 'oauth' &&
+                          selectedAccount.auth_status === 'authenticated' && (
+                            <div className="flex items-center justify-between gap-4 px-4 py-3">
+                              <div className="min-w-0">
+                                <div className="type-meta font-medium text-ink">Sign out</div>
+                                <div className="type-caption text-ink-muted">
+                                  Remove stored OAuth tokens for this account. You will need to sign
+                                  in again.
+                                </div>
+                              </div>
+                              <Button
+                                variant="ghost-danger"
+                                size="sm"
+                                className="shrink-0"
+                                onClick={() => setSignOutTarget(selectedAccount)}
+                              >
+                                <LogOut size={13} aria-hidden="true" />
+                                <span>Sign out</span>
+                              </Button>
+                            </div>
+                          )}
+                        <div className="flex items-center justify-between gap-4 px-4 py-3">
+                          <div className="min-w-0">
+                            <div className="type-meta font-medium text-ink">
+                              Remove connection
+                            </div>
+                            <div className="type-caption text-ink-muted">
+                              Disconnect this server from Hemogoblin. Can be undone immediately.
+                            </div>
+                          </div>
+                          <Button
+                            variant="ghost-danger"
+                            size="sm"
+                            className="shrink-0"
+                            onClick={() => void handleDelete(selectedAccount)}
+                          >
+                            <Trash2 size={13} aria-hidden="true" />
+                            <span>Remove</span>
+                          </Button>
+                        </div>
+                      </div>
+                    </section>
                   </div>
                 )}
               </div>
             </div>
           </div>
         ) : (
-          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-            <p className="text-[13.5px] text-ink-secondary">No connections configured yet.</p>
+          <div className="hemo-dot-canvas flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+            <p className="type-body text-ink-secondary">No connections configured yet.</p>
             <Button variant="primary" size="sm" onClick={() => openAddModal('catalog')}>
               <Plus size={14} aria-hidden="true" />
               <span>Add your first connection</span>
@@ -1712,13 +2097,13 @@ export function ConnectionsView() {
           <div>
             <label
               htmlFor="rename-acct-label"
-              className="mb-1 block text-[12px] font-medium text-ink-secondary"
+              className="mb-1 block type-meta font-medium text-ink-secondary"
             >
               Account label
             </label>
-            <input
+            <TextField
               id="rename-acct-label"
-              type="text"
+              size="md"
               autoFocus={Boolean(renameTargetGroup && renameTargetGroup.accounts.length > 1)}
               value={renameAccountLabel}
               onChange={(ev) => setRenameAccountLabel(ev.target.value)}
@@ -1729,19 +2114,18 @@ export function ConnectionsView() {
                 }
               }}
               placeholder="Personal, Work (SmartAC), etc."
-              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
             />
           </div>
           <div>
             <label
               htmlFor="rename-display-name"
-              className="mb-1 block text-[12px] font-medium text-ink-secondary"
+              className="mb-1 block type-meta font-medium text-ink-secondary"
             >
               Display name
             </label>
-            <input
+            <TextField
               id="rename-display-name"
-              type="text"
+              size="md"
               autoFocus={!renameTargetGroup || renameTargetGroup.accounts.length <= 1}
               value={renameName}
               onChange={(ev) => setRenameName(ev.target.value)}
@@ -1751,19 +2135,19 @@ export function ConnectionsView() {
                   void handleSaveRename();
                 }
               }}
-              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
             />
           </div>
           <div>
             <label
               htmlFor="rename-prefix-input"
-              className="mb-1 block text-[12px] font-medium text-ink-secondary"
+              className="mb-1 block type-meta font-medium text-ink-secondary"
             >
               Tool prefix
             </label>
-            <input
+            <TextField
               id="rename-prefix-input"
-              type="text"
+              size="md"
+              mono
               value={renamePrefixDirty ? renamePrefix : renameEffectivePrefix}
               onChange={(ev) => {
                 setRenamePrefix(ev.target.value);
@@ -1775,9 +2159,8 @@ export function ConnectionsView() {
                   void handleSaveRename();
                 }
               }}
-              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
             />
-            <div className="mt-1.5 text-[11.5px] text-ink-muted">
+            <div className="mt-1.5 type-caption text-ink-muted">
               Your AI apps will see{' '}
               <span className="font-mono text-ink-secondary">{renameEffectivePrefix}__*</span>
             </div>
@@ -1817,13 +2200,13 @@ export function ConnectionsView() {
           <div>
             <label
               htmlFor="new-acct-label"
-              className="mb-1 block text-[12px] font-medium text-ink-secondary"
+              className="mb-1 block type-meta font-medium text-ink-secondary"
             >
               Account label
             </label>
-            <input
+            <TextField
               id="new-acct-label"
-              type="text"
+              size="md"
               autoFocus
               value={newAccountLabel}
               onChange={(ev) => setNewAccountLabel(ev.target.value)}
@@ -1834,19 +2217,19 @@ export function ConnectionsView() {
                 }
               }}
               placeholder="Work"
-              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
             />
           </div>
           <div>
             <label
               htmlFor="new-acct-prefix"
-              className="mb-1 block text-[12px] font-medium text-ink-secondary"
+              className="mb-1 block type-meta font-medium text-ink-secondary"
             >
               Tool prefix (optional)
             </label>
-            <input
+            <TextField
               id="new-acct-prefix"
-              type="text"
+              size="md"
+              mono
               value={newAccountPrefix}
               onChange={(ev) => setNewAccountPrefix(ev.target.value)}
               placeholder={
@@ -1858,7 +2241,6 @@ export function ConnectionsView() {
                     )
                   : 'Derived automatically'
               }
-              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
             />
           </div>
         </div>
@@ -1891,7 +2273,7 @@ export function ConnectionsView() {
           </>
         }
       >
-        <p className="text-[12.5px] text-ink-secondary">
+        <p className="type-meta text-ink-secondary">
           Your server configuration and tool preferences stay intact.
         </p>
       </DialogShell>

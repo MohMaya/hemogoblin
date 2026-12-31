@@ -1,6 +1,5 @@
 import {
   AlertTriangle,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -8,22 +7,32 @@ import {
   FolderOpen,
   Globe,
   KeyRound,
-  Search,
+  Plus,
   Terminal,
 } from 'lucide-react';
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { LayoutGroup, motion } from 'motion/react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
+  CATALOG_FILTER_GROUPS,
+  catalogCategoryToGroup,
   deriveAccountToolPrefix,
   formatAuthHint,
-  formatCategoryLabel,
   formatLatencyUs,
   pluralize,
+  shortenHomePath,
   smartParseServerInput,
   splitShellArguments,
+  type CatalogFilterGroup,
 } from '../lib/format';
+import {
+  isInteractiveEventTarget,
+  stepCatalogIndex,
+  stepLinearIndex,
+} from '../lib/keyboardNav';
+import { EASE_CONTENT, SPRING_PILL } from '../lib/motion';
+import { isEditableEventTarget } from '../lib/selectors';
 import { useAppStore, type AddModalTab } from '../lib/store';
 import type {
-  CatalogCategory,
   CatalogConnector,
   ProbeUrlResult,
   ServerTransportInput,
@@ -32,12 +41,16 @@ import type {
 import { Button } from './ui/Button';
 import { ClientIcon, IntegrationIcon } from './ui/BrandMark';
 import { DialogShell } from './ui/DialogShell';
+import { KbdShortcut } from './ui/Kbd';
+import { SearchField, TextField } from './ui/TextField';
+import { AppTooltip } from './ui/Tooltip';
 
 export function AddConnectionModal() {
   const {
     rpc,
     catalog,
     clients,
+    connectionGroups,
     addModalOpen,
     addModalTab,
     closeAddModal,
@@ -48,10 +61,20 @@ export function AddConnectionModal() {
   } = useAppStore();
 
   const [tab, setTab] = useState<AddModalTab>(addModalTab);
+  const catSearchRef = useRef<HTMLInputElement | null>(null);
+  const customInputRef = useRef<HTMLInputElement | null>(null);
+  const catalogAccountRef = useRef<HTMLInputElement | null>(null);
+  const catalogFolderRef = useRef<HTMLInputElement | null>(null);
+  const catalogApiKeyRef = useRef<HTMLInputElement | null>(null);
+  const catalogItemRefs = useRef<Map<string, HTMLElement>>(new Map());
+  const catalogNavSourceRef = useRef<'keyboard' | 'pointer'>('keyboard');
+  const importItemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const importNavSourceRef = useRef<'keyboard' | 'pointer'>('keyboard');
 
   // Catalog tab state
   const [catSearch, setCatSearch] = useState('');
-  const [catCategory, setCatCategory] = useState<'all' | CatalogCategory>('all');
+  const [catGroup, setCatGroup] = useState<CatalogFilterGroup>('all');
+  const [activeCatalogIndex, setActiveCatalogIndex] = useState(0);
   const [selectedCatalog, setSelectedCatalog] = useState<CatalogConnector | null>(null);
   const [catalogAccountLabel, setCatalogAccountLabel] = useState('');
   const [catalogFolder, setCatalogFolder] = useState('');
@@ -60,6 +83,7 @@ export function AddConnectionModal() {
 
   // Import tab state
   const [importingSlug, setImportingSlug] = useState<string | null>(null);
+  const [activeImportIndex, setActiveImportIndex] = useState(0);
 
   // Custom tab state
   const [rawTarget, setRawTarget] = useState('');
@@ -84,6 +108,10 @@ export function AddConnectionModal() {
   useEffect(() => {
     if (addModalOpen) {
       setTab(addModalTab);
+      setCatSearch('');
+      setCatGroup('all');
+      setActiveCatalogIndex(0);
+      setActiveImportIndex(0);
       setSelectedCatalog(null);
       setCatalogAccountLabel('');
       setCatalogFolder('');
@@ -92,6 +120,45 @@ export function AddConnectionModal() {
       setTestResult(null);
     }
   }, [addModalOpen, addModalTab]);
+
+  useEffect(() => {
+    if (!addModalOpen) return;
+    if (tab === 'catalog' && selectedCatalog === null) {
+      const raf = requestAnimationFrame(() => catSearchRef.current?.focus());
+      return () => cancelAnimationFrame(raf);
+    }
+    if (tab === 'catalog' && selectedCatalog !== null) {
+      const raf = requestAnimationFrame(() => {
+        if (selectedCatalog.already_configured) {
+          catalogAccountRef.current?.focus();
+        } else if (selectedCatalog.needs_folder_picker) {
+          catalogFolderRef.current?.focus();
+        } else if (selectedCatalog.auth_hint === 'api_key') {
+          catalogApiKeyRef.current?.focus();
+        } else {
+          catalogAccountRef.current?.focus();
+        }
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+    if (tab === 'custom') {
+      const raf = requestAnimationFrame(() => customInputRef.current?.focus());
+      return () => cancelAnimationFrame(raf);
+    }
+    return undefined;
+  }, [addModalOpen, tab, selectedCatalog]);
+
+  useEffect(() => {
+    setActiveCatalogIndex(0);
+    catalogNavSourceRef.current = 'keyboard';
+  }, [addModalOpen, catSearch, catGroup]);
+
+  useEffect(() => {
+    if (addModalOpen && tab === 'import') {
+      setActiveImportIndex(0);
+      importNavSourceRef.current = 'keyboard';
+    }
+  }, [addModalOpen, tab]);
 
   // Live probe_url when user pastes an HTTP(S) URL
   useEffect(() => {
@@ -136,16 +203,10 @@ export function AddConnectionModal() {
     };
   }, [addModalOpen, tab, transportKind, urlValue, nameEdited, serverId, toolPrefix, rpc]);
 
-  const categories = useMemo(() => {
-    const set = new Set<CatalogCategory>();
-    for (const c of catalog) set.add(c.category);
-    return Array.from(set);
-  }, [catalog]);
-
   const filteredCatalog = useMemo(() => {
     const q = catSearch.trim().toLowerCase();
     return catalog.filter((c) => {
-      if (catCategory !== 'all' && c.category !== catCategory) return false;
+      if (catGroup !== 'all' && catalogCategoryToGroup(c.category) !== catGroup) return false;
       if (!q) return true;
       return (
         c.name.toLowerCase().includes(q) ||
@@ -153,12 +214,74 @@ export function AddConnectionModal() {
         c.category.toLowerCase().includes(q)
       );
     });
-  }, [catalog, catSearch, catCategory]);
+  }, [catalog, catSearch, catGroup]);
+
+  const availableConnectors = useMemo(
+    () => filteredCatalog.filter((c) => !c.already_configured),
+    [filteredCatalog],
+  );
+
+  const connectedConnectors = useMemo(
+    () => filteredCatalog.filter((c) => c.already_configured),
+    [filteredCatalog],
+  );
+
+  const allCatalogItems = useMemo(
+    () => [...availableConnectors, ...connectedConnectors],
+    [availableConnectors, connectedConnectors],
+  );
+
+  const safeCatalogIndex =
+    allCatalogItems.length === 0
+      ? -1
+      : Math.min(activeCatalogIndex, allCatalogItems.length - 1);
+
+  useEffect(() => {
+    if (!addModalOpen || tab !== 'catalog' || selectedCatalog !== null) return;
+    if (catalogNavSourceRef.current !== 'keyboard' || safeCatalogIndex < 0) return;
+    const item = allCatalogItems[safeCatalogIndex];
+    if (!item) return;
+    catalogItemRefs.current.get(item.slug)?.scrollIntoView({ block: 'nearest' });
+  }, [addModalOpen, tab, selectedCatalog, safeCatalogIndex, allCatalogItems]);
+
+  const accountCountFor = (connector: CatalogConnector): number => {
+    const matched = connectionGroups.find(
+      (g) => g.icon_slug === connector.icon_slug || g.group_key === connector.slug,
+    );
+    return matched ? matched.accounts.length : connector.already_configured ? 1 : 0;
+  };
 
   const clientsWithImportable = useMemo(
     () => clients.filter((c) => c.found || c.importable_servers.length > 0),
     [clients],
   );
+
+  const pendingImportRows = useMemo(
+    () =>
+      clientsWithImportable.flatMap((c) =>
+        c.importable_servers
+          .filter((s) => !s.already_imported)
+          .map((s) => ({
+            key: `${c.slug}:${s.source_path}:${s.id}`,
+            clientSlug: c.slug,
+            serverId: s.id,
+          })),
+      ),
+    [clientsWithImportable],
+  );
+
+  const safeImportIndex =
+    pendingImportRows.length === 0
+      ? -1
+      : Math.min(activeImportIndex, pendingImportRows.length - 1);
+
+  useEffect(() => {
+    if (!addModalOpen || tab !== 'import') return;
+    if (importNavSourceRef.current !== 'keyboard' || safeImportIndex < 0) return;
+    const row = pendingImportRows[safeImportIndex];
+    if (!row) return;
+    importItemRefs.current.get(row.key)?.scrollIntoView({ block: 'nearest' });
+  }, [addModalOpen, tab, safeImportIndex, pendingImportRows]);
 
   const totalPendingImportCount = useMemo(() => {
     let count = 0;
@@ -335,6 +458,119 @@ export function AddConnectionModal() {
     }
   };
 
+  const activateCatalogConnector = (connector: CatalogConnector) => {
+    if (catalogBusy !== null) return;
+    const needsSetup =
+      connector.already_configured ||
+      connector.needs_folder_picker ||
+      connector.auth_hint === 'api_key';
+    if (needsSetup) {
+      setSelectedCatalog(connector);
+      setCatalogAccountLabel('');
+      setCatalogFolder('');
+      setCatalogApiKey('');
+    } else {
+      void handleCatalogAdd(connector);
+    }
+  };
+
+  const handleCatalogKeyDown = (ev: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (tab !== 'catalog' || selectedCatalog !== null) return;
+    const inSearchInput = ev.target === catSearchRef.current;
+
+    if (
+      ev.key === 'ArrowDown' ||
+      ev.key === 'ArrowUp' ||
+      ev.key === 'ArrowLeft' ||
+      ev.key === 'ArrowRight'
+    ) {
+      if ((ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') && inSearchInput && catSearch.length > 0) {
+        return;
+      }
+      if (allCatalogItems.length === 0) return;
+      const columns = typeof window !== 'undefined' && window.innerWidth < 640 ? 1 : 2;
+      const linearOnly = catSearch.trim().length > 0;
+      const next = stepCatalogIndex({
+        currentIndex: safeCatalogIndex,
+        key: ev.key,
+        availableCount: availableConnectors.length,
+        connectedCount: connectedConnectors.length,
+        columns,
+        linearOnly,
+      });
+      if (
+        next !== safeCatalogIndex ||
+        ev.key === 'ArrowDown' ||
+        ev.key === 'ArrowUp' ||
+        (!linearOnly && (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight'))
+      ) {
+        ev.preventDefault();
+        catalogNavSourceRef.current = 'keyboard';
+        setActiveCatalogIndex(next);
+      }
+      return;
+    }
+
+    if (ev.key === 'Enter' && safeCatalogIndex >= 0) {
+      if (inSearchInput || !isInteractiveEventTarget(ev.target)) {
+        ev.preventDefault();
+        const target = allCatalogItems[safeCatalogIndex];
+        if (target) activateCatalogConnector(target);
+      }
+    }
+  };
+
+  const handleSetupFieldEnter = (ev: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (!selectedCatalog || ev.key !== 'Enter') return;
+    if (
+      catalogBusy === null &&
+      (!selectedCatalog.needs_folder_picker || catalogFolder.trim().length > 0)
+    ) {
+      ev.preventDefault();
+      void handleCatalogAdd(
+        selectedCatalog,
+        catalogFolder.trim(),
+        catalogApiKey,
+        catalogAccountLabel,
+      );
+    }
+  };
+
+  useEffect(() => {
+    if (!addModalOpen || tab !== 'import') return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (isEditableEventTarget(ev.target)) return;
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (pendingImportRows.length === 0) return;
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        importNavSourceRef.current = 'keyboard';
+        setActiveImportIndex((cur) =>
+          stepLinearIndex(
+            Math.min(cur, pendingImportRows.length - 1),
+            ev.key === 'ArrowDown' ? 1 : -1,
+            pendingImportRows.length,
+          ),
+        );
+        return;
+      }
+      if (
+        ev.key === 'Enter' &&
+        safeImportIndex >= 0 &&
+        importingSlug === null &&
+        !isInteractiveEventTarget(ev.target)
+      ) {
+        const target = pendingImportRows[safeImportIndex];
+        if (target) {
+          ev.preventDefault();
+          void handleImportClient(target.clientSlug, [target.serverId]);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [addModalOpen, tab, pendingImportRows, safeImportIndex, importingSlug]);
+
   const handleTestCustom = async () => {
     setCustomError(null);
     const transport = buildCustomTransport();
@@ -408,69 +644,181 @@ export function AddConnectionModal() {
       onOpenChange={(open) => {
         if (!open) closeAddModal();
       }}
+      onEscapeKey={() => {
+        if (tab === 'catalog' && selectedCatalog !== null) {
+          setSelectedCatalog(null);
+          return true;
+        }
+        if (tab === 'catalog' && catSearch.length > 0) {
+          setCatSearch('');
+          catSearchRef.current?.focus();
+          return true;
+        }
+        if (tab === 'catalog' && catGroup !== 'all') {
+          setCatGroup('all');
+          catSearchRef.current?.focus();
+          return true;
+        }
+        return false;
+      }}
       title="Add connection"
-      description="Pick an official connector, import from an AI app, or paste a URL or command."
-      widthClass="max-w-[700px]"
+      description="Connect an official service, import from an AI app, or configure a custom server."
+      widthClass="max-w-[720px]"
+      heightClass="h-[min(640px,84vh)]"
+      initialFocus={tab === 'catalog' ? catSearchRef : tab === 'custom' ? customInputRef : undefined}
+      bodyClassName="flex min-h-0 flex-1 flex-col overflow-hidden px-5 py-4"
+      footerClassName="flex items-center justify-between gap-3 border-t border-line-subtle bg-surface/60 px-5 py-2 type-caption text-ink-muted"
+      footer={
+        tab === 'catalog' && selectedCatalog ? (
+          <>
+            <span className="inline-flex items-center gap-1.5">
+              <KbdShortcut shortcut="↵" variant="compact" />
+              <span>
+                {selectedCatalog.auth_hint === 'oauth' ? 'Add & sign in' : `Add ${selectedCatalog.name}`}
+              </span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <KbdShortcut shortcut="Esc" variant="compact" />
+              <span>Back</span>
+            </span>
+          </>
+        ) : tab === 'catalog' ? (
+          <>
+            <span className="inline-flex flex-wrap items-center gap-3">
+              <span className="inline-flex items-center gap-1.5">
+                <KbdShortcut shortcut="↑↓" variant="compact" />
+                {catSearch.length === 0 && <KbdShortcut shortcut="←→" variant="compact" />}
+                <span>Navigate</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <KbdShortcut shortcut="↵" variant="compact" />
+                <span>Select</span>
+              </span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <KbdShortcut shortcut="Esc" variant="compact" />
+              <span>
+                {catSearch.length > 0 ? 'Clear' : catGroup !== 'all' ? 'Reset filter' : 'Close'}
+              </span>
+            </span>
+          </>
+        ) : tab === 'import' ? (
+          <>
+            <span className="inline-flex items-center gap-3">
+              {pendingImportRows.length > 0 && (
+                <>
+                  <span className="inline-flex items-center gap-1.5">
+                    <KbdShortcut shortcut="↑↓" variant="compact" />
+                    <span>Navigate</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <KbdShortcut shortcut="↵" variant="compact" />
+                    <span>Import</span>
+                  </span>
+                </>
+              )}
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <KbdShortcut shortcut="Esc" variant="compact" />
+              <span>Close</span>
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="inline-flex items-center gap-1.5">
+              <KbdShortcut shortcut="↵" variant="compact" />
+              <span>Add connection</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <KbdShortcut shortcut="Esc" variant="compact" />
+              <span>Close</span>
+            </span>
+          </>
+        )
+      }
     >
-      <div className="space-y-4">
-        {/* 3-tab segmented switcher */}
-        {(() => {
-          const modalTabs: readonly { readonly id: AddModalTab; readonly label: string }[] = [
-            { id: 'catalog', label: 'Catalog' },
-            {
-              id: 'import',
-              label:
-                totalPendingImportCount > 0
-                  ? `Import from AI apps (${totalPendingImportCount})`
-                  : 'Import from AI apps',
-            },
-            { id: 'custom', label: 'Custom' },
-          ];
-          return (
-            <div
-              role="tablist"
-              aria-label="Add connection method"
-              className="inline-flex rounded-[8px] border border-line bg-surface p-0.5"
-            >
-              {modalTabs.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === item.id}
-                  onClick={() => setTab(item.id)}
-                  className={`rounded-[6px] px-3 py-1.5 text-[12.5px] transition-colors ${
-                    tab === item.id
-                      ? 'bg-elevated font-medium text-ink shadow-xs'
-                      : 'text-ink-muted hover:text-ink'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-          );
-        })()}
+      <LayoutGroup id="add-connection-modal">
+        <div className="flex min-h-0 flex-1 flex-col space-y-4">
+          {/* 3-tab segmented switcher */}
+          {(() => {
+            const modalTabs: readonly { readonly id: AddModalTab; readonly label: string }[] = [
+              { id: 'catalog', label: 'Catalog' },
+              {
+                id: 'import',
+                label:
+                  totalPendingImportCount > 0
+                    ? `Import from AI apps (${totalPendingImportCount})`
+                    : 'Import from AI apps',
+              },
+              { id: 'custom', label: 'Custom' },
+            ];
+            return (
+              <div
+                role="tablist"
+                aria-label="Add connection method"
+                className="inline-flex shrink-0 self-start rounded-[8px] border border-line bg-surface p-0.5"
+              >
+                {modalTabs.map((item) => {
+                  const selected = tab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      onClick={() => setTab(item.id)}
+                      className={`relative rounded-[6px] px-3 py-1.5 type-meta font-medium transition-colors ${
+                        selected ? 'text-ink' : 'text-ink-muted hover:text-ink'
+                      }`}
+                    >
+                      {selected && (
+                        <motion.span
+                          layoutId="add-modal-tab"
+                          aria-hidden="true"
+                          transition={SPRING_PILL}
+                          className="absolute inset-0 rounded-[6px] bg-elevated shadow-xs"
+                        />
+                      )}
+                      <span className="relative z-10">{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })()}
 
-        {/* TAB 1: OFFICIAL CATALOG */}
-        {tab === 'catalog' && (
-          <div className="space-y-3.5">
-            {selectedCatalog ? (
-              <div className="space-y-3 rounded-[9px] border border-line bg-surface p-4">
+          <div className="flex min-h-0 flex-1 flex-col">
+            {/* TAB 1: OFFICIAL CATALOG */}
+            {tab === 'catalog' && (
+              <div
+                onKeyDown={handleCatalogKeyDown}
+                className="flex min-h-0 flex-1 flex-col space-y-3.5"
+              >
+                {selectedCatalog ? (
+                  <motion.div
+                    key={`setup:${selectedCatalog.slug}`}
+                    initial={{ opacity: 0, x: 6 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    transition={EASE_CONTENT}
+                    className="min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable] pr-1"
+                  >
+                    <div className="space-y-3 rounded-[9px] border border-line bg-surface p-4">
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-2.5">
-                    <div className="flex h-8 w-8 items-center justify-center rounded-[7px] border border-line bg-elevated">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border border-line bg-elevated">
                       <IntegrationIcon
                         slug={selectedCatalog.icon_slug}
                         transportKind={selectedCatalog.transport_kind}
-                        size={16}
+                        size={18}
                       />
                     </div>
                     <div>
-                      <div className="text-[13.5px] font-semibold text-ink">
-                        Configure {selectedCatalog.name}
+                      <div className="type-body font-semibold text-ink">
+                        {selectedCatalog.already_configured
+                          ? `Add another ${selectedCatalog.name} account`
+                          : `Set up ${selectedCatalog.name}`}
                       </div>
-                      <div className="text-[12px] text-ink-muted">{selectedCatalog.description}</div>
+                      <div className="type-meta text-ink-muted">{selectedCatalog.description}</div>
                     </div>
                   </div>
                   <Button
@@ -485,36 +833,22 @@ export function AddConnectionModal() {
                 <div>
                   <label
                     htmlFor="catalog-account-input"
-                    className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                    className="mb-1 block type-meta font-medium text-ink-secondary"
                   >
                     Account label {selectedCatalog.already_configured ? '(recommended)' : '(optional)'}
                   </label>
-                  <input
+                  <TextField
+                    ref={catalogAccountRef}
                     id="catalog-account-input"
-                    type="text"
+                    size="md"
                     autoFocus={selectedCatalog.already_configured}
                     value={catalogAccountLabel}
                     onChange={(ev) => setCatalogAccountLabel(ev.target.value)}
-                    onKeyDown={(ev) => {
-                      if (
-                        ev.key === 'Enter' &&
-                        catalogBusy === null &&
-                        !selectedCatalog.needs_folder_picker
-                      ) {
-                        ev.preventDefault();
-                        void handleCatalogAdd(
-                          selectedCatalog,
-                          catalogFolder.trim(),
-                          catalogApiKey,
-                          catalogAccountLabel,
-                        );
-                      }
-                    }}
+                    onKeyDown={handleSetupFieldEnter}
                     placeholder="Personal, Work (SmartAC), etc."
-                    className="h-8 w-full rounded-[6px] border border-line bg-elevated px-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
                   />
                   {catalogAccountLabel.trim().length > 0 && (
-                    <div className="mt-1 text-[11.5px] text-ink-muted">
+                    <div className="mt-1 type-caption text-ink-muted">
                       Tools will appear as{' '}
                       <span className="font-mono text-ink-secondary">
                         {deriveAccountToolPrefix(
@@ -532,18 +866,21 @@ export function AddConnectionModal() {
                   <div>
                     <label
                       htmlFor="catalog-folder-input"
-                      className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                      className="mb-1 block type-meta font-medium text-ink-secondary"
                     >
                       Allowed folder
                     </label>
                     <div className="flex gap-2">
-                      <input
+                      <TextField
+                        ref={catalogFolderRef}
                         id="catalog-folder-input"
-                        type="text"
+                        size="md"
+                        mono
+                        containerClassName="flex-1"
                         value={catalogFolder}
                         onChange={(ev) => setCatalogFolder(ev.target.value)}
+                        onKeyDown={handleSetupFieldEnter}
                         placeholder="/Users/you/Projects"
-                        className="h-8 flex-1 rounded-[6px] border border-line bg-elevated px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
                       />
                       <Button
                         variant="secondary"
@@ -561,17 +898,20 @@ export function AddConnectionModal() {
                   <div>
                     <label
                       htmlFor="catalog-apikey-input"
-                      className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                      className="mb-1 block type-meta font-medium text-ink-secondary"
                     >
                       {selectedCatalog.auth_env_hint ?? 'API key'} (optional now)
                     </label>
-                    <input
+                    <TextField
+                      ref={catalogApiKeyRef}
                       id="catalog-apikey-input"
                       type="password"
+                      size="md"
+                      mono
                       value={catalogApiKey}
                       onChange={(ev) => setCatalogApiKey(ev.target.value)}
+                      onKeyDown={handleSetupFieldEnter}
                       placeholder="Paste credential or add later in Settings"
-                      className="h-8 w-full rounded-[6px] border border-line bg-elevated px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
                     />
                   </div>
                 )}
@@ -596,130 +936,223 @@ export function AddConnectionModal() {
                       )
                     }
                   >
-                    {catalogBusy === selectedCatalog.slug
-                      ? 'Adding…'
-                      : selectedCatalog.auth_hint === 'oauth'
-                        ? 'Add & sign in'
-                        : `Add ${selectedCatalog.name}`}
+                    <span>
+                      {catalogBusy === selectedCatalog.slug
+                        ? 'Adding…'
+                        : selectedCatalog.auth_hint === 'oauth'
+                          ? 'Add & sign in'
+                          : `Add ${selectedCatalog.name}`}
+                    </span>
+                    {catalogBusy !== selectedCatalog.slug && (
+                      <KbdShortcut shortcut="↵" variant="ghost" className="text-btn-primary-ink" />
+                    )}
                   </Button>
                 </div>
-              </div>
+                    </div>
+                  </motion.div>
             ) : (
               <>
-                <div className="relative">
-                  <Search
-                    size={14}
-                    aria-hidden="true"
-                    className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-muted"
-                  />
-                  <input
-                    type="search"
-                    value={catSearch}
-                    onChange={(ev) => setCatSearch(ev.target.value)}
-                    placeholder="Search 20 official connectors…"
-                    aria-label="Search connector catalog"
-                    className="h-8 w-full rounded-[7px] border border-line bg-surface pl-8 pr-3 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
-                  />
-                </div>
+                <SearchField
+                  ref={catSearchRef}
+                  autoFocus
+                  escapeBehavior="managed"
+                  containerClassName="shrink-0"
+                  size="md"
+                  value={catSearch}
+                  onChange={(ev) => setCatSearch(ev.target.value)}
+                  onClear={() => setCatSearch('')}
+                  placeholder="Search 20 official connectors…"
+                  aria-label="Search connector catalog"
+                />
 
-                <div className="flex flex-wrap gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setCatCategory('all')}
-                    className={`rounded-full px-2.5 py-0.5 text-[12px] transition-colors ${
-                      catCategory === 'all'
-                        ? 'bg-active font-medium text-ink'
-                        : 'text-ink-muted hover:bg-hover hover:text-ink'
-                    }`}
-                  >
-                    All ({catalog.length})
-                  </button>
-                  {categories.map((cat) => (
-                    <button
-                      key={cat}
-                      type="button"
-                      onClick={() => setCatCategory(cat)}
-                      className={`rounded-full px-2.5 py-0.5 text-[12px] transition-colors ${
-                        catCategory === cat
-                          ? 'bg-active font-medium text-ink'
-                          : 'text-ink-muted hover:bg-hover hover:text-ink'
-                      }`}
-                    >
-                      {formatCategoryLabel(cat)}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="grid max-h-[340px] grid-cols-1 gap-2 overflow-y-auto pr-0.5 sm:grid-cols-2">
-                  {filteredCatalog.map((connector) => {
-                    const needsSetup =
-                      connector.needs_folder_picker ||
-                      connector.auth_hint === 'api_key' ||
-                      connector.already_configured;
+                <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto pb-0.5">
+                  {CATALOG_FILTER_GROUPS.map((grp) => {
+                    const selected = catGroup === grp.id;
                     return (
-                      <div
-                        key={connector.slug}
-                        className="flex flex-col justify-between gap-2.5 rounded-[8px] border border-line-subtle bg-surface p-3 transition-colors hover:border-line"
+                      <button
+                        key={grp.id}
+                        type="button"
+                        onClick={() => setCatGroup(grp.id)}
+                        className={`relative shrink-0 rounded-full px-2.5 py-1 type-meta font-medium transition-colors ${
+                          selected ? 'text-ink' : 'text-ink-muted hover:bg-hover hover:text-ink'
+                        }`}
                       >
-                        <div className="flex items-start gap-2.5">
-                          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] border border-line-subtle bg-elevated">
-                            <IntegrationIcon
-                              slug={connector.icon_slug}
-                              transportKind={connector.transport_kind}
-                              size={14}
-                            />
-                          </div>
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
-                              <span className="truncate text-[13px] font-medium text-ink">
-                                {connector.name}
-                              </span>
-                              {connector.already_configured && (
-                                <span className="inline-flex items-center gap-0.5 rounded-full bg-ok-bg px-1.5 py-0.5 text-[10.5px] font-medium text-ok">
-                                  <Check size={10} aria-hidden="true" />
-                                  Added
-                                </span>
-                              )}
-                            </div>
-                            <p className="mt-0.5 line-clamp-2 text-[12px] text-ink-muted">
-                              {connector.description}
-                            </p>
-                          </div>
-                        </div>
-                        <div className="flex items-center justify-between gap-2 pt-0.5">
-                          <span className="text-[11.5px] text-ink-muted">
-                            {formatAuthHint(connector.auth_hint)} ·{' '}
-                            {connector.transport_kind === 'http' ? 'Remote' : 'Local'}
-                          </span>
-                          <Button
-                            variant="secondary"
-                            size="xs"
-                            disabled={catalogBusy === connector.slug}
-                            onClick={() => {
-                              if (needsSetup) {
-                                setSelectedCatalog(connector);
-                                setCatalogAccountLabel('');
-                                setCatalogFolder('');
-                                setCatalogApiKey('');
-                              } else {
-                                void handleCatalogAdd(connector);
-                              }
-                            }}
-                          >
-                            {catalogBusy === connector.slug
-                              ? 'Adding…'
-                              : connector.already_configured
-                                ? 'Add account…'
-                                : connector.auth_hint === 'oauth'
-                                  ? 'Add & sign in'
-                                  : needsSetup
-                                    ? 'Configure…'
-                                    : 'Add'}
-                          </Button>
-                        </div>
-                      </div>
+                        {selected && (
+                          <motion.span
+                            layoutId="add-catalog-filter"
+                            aria-hidden="true"
+                            transition={SPRING_PILL}
+                            className="absolute inset-0 rounded-full bg-active"
+                          />
+                        )}
+                        <span className="relative z-10">
+                          {grp.id === 'all' ? `${grp.label} (${catalog.length})` : grp.label}
+                        </span>
+                      </button>
                     );
                   })}
+                </div>
+
+                <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable] pr-1">
+                  <div className="space-y-5">
+                  {filteredCatalog.length === 0 && (
+                    <div className="rounded-[9px] border border-line-subtle bg-surface px-4 py-8 text-center type-meta text-ink-muted">
+                      No official connectors match this filter.
+                    </div>
+                  )}
+
+                  {availableConnectors.length > 0 && (
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      {availableConnectors.map((connector, idx) => {
+                        const isActive = safeCatalogIndex === idx;
+                        const needsSetup =
+                          connector.needs_folder_picker || connector.auth_hint === 'api_key';
+                        const authSummary =
+                          connector.transport_kind === 'stdio'
+                            ? connector.auth_hint === 'api_key'
+                              ? 'Local · API key'
+                              : 'Local'
+                            : formatAuthHint(connector.auth_hint);
+                        const actionLabel =
+                          catalogBusy === connector.slug
+                            ? 'Adding…'
+                            : connector.auth_hint === 'oauth'
+                              ? 'Connect'
+                              : needsSetup
+                                ? 'Set up…'
+                                : 'Add';
+
+                        return (
+                          <div
+                            key={connector.slug}
+                            ref={(el) => {
+                              if (el) catalogItemRefs.current.set(connector.slug, el);
+                              else catalogItemRefs.current.delete(connector.slug);
+                            }}
+                            data-active={isActive ? 'true' : undefined}
+                            onMouseEnter={() => {
+                              catalogNavSourceRef.current = 'pointer';
+                              setActiveCatalogIndex(idx);
+                            }}
+                            className={`flex flex-col justify-between gap-3 rounded-[10px] border p-3.5 transition-colors ${
+                              isActive
+                                ? 'border-accent/60 bg-active/45 ring-1 ring-accent/20'
+                                : 'border-line bg-elevated hover:border-line-strong'
+                            }`}
+                          >
+                            <div className="flex items-start gap-2.5">
+                              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] border border-line-subtle bg-surface">
+                                <IntegrationIcon
+                                  slug={connector.icon_slug}
+                                  transportKind={connector.transport_kind}
+                                  size={17}
+                                />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="truncate type-label font-medium text-ink">
+                                  {connector.name}
+                                </div>
+                                <p className="mt-0.5 line-clamp-2 type-meta text-ink-muted">
+                                  {connector.description}
+                                </p>
+                              </div>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 pt-0.5">
+                              <span className="type-caption text-ink-muted">{authSummary}</span>
+                              <Button
+                                variant="primary"
+                                size="xs"
+                                disabled={catalogBusy === connector.slug}
+                                onClick={() => activateCatalogConnector(connector)}
+                              >
+                                <span>{actionLabel}</span>
+                                {isActive && catalogBusy !== connector.slug && (
+                                  <KbdShortcut
+                                    shortcut="↵"
+                                    variant="ghost"
+                                    className="text-btn-primary-ink"
+                                  />
+                                )}
+                              </Button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {connectedConnectors.length > 0 && (
+                    <section aria-label="Already connected" className="space-y-2">
+                      <div className="flex items-baseline gap-2">
+                        <h3 className="type-meta font-medium text-ink-secondary">
+                          Already connected
+                        </h3>
+                        <span className="type-caption text-ink-muted tabular-nums">
+                          {connectedConnectors.length}
+                        </span>
+                      </div>
+                      <div className="space-y-1.5">
+                        {connectedConnectors.map((connector, idx) => {
+                          const globalIdx = availableConnectors.length + idx;
+                          const isActive = safeCatalogIndex === globalIdx;
+                          const acctCount = accountCountFor(connector);
+                          return (
+                            <div
+                              key={connector.slug}
+                              ref={(el) => {
+                                if (el) catalogItemRefs.current.set(connector.slug, el);
+                                else catalogItemRefs.current.delete(connector.slug);
+                              }}
+                              data-active={isActive ? 'true' : undefined}
+                              onMouseEnter={() => {
+                                catalogNavSourceRef.current = 'pointer';
+                                setActiveCatalogIndex(globalIdx);
+                              }}
+                              className={`flex items-center justify-between gap-3 rounded-[9px] border px-3.5 py-2.5 transition-colors ${
+                                isActive
+                                  ? 'border-accent/60 bg-active/55 ring-1 ring-accent/20'
+                                  : 'border-line-subtle bg-surface/70 hover:border-line'
+                              }`}
+                            >
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line-subtle bg-elevated">
+                                  <IntegrationIcon
+                                    slug={connector.icon_slug}
+                                    transportKind={connector.transport_kind}
+                                    size={15}
+                                  />
+                                </div>
+                                <span className="truncate type-label font-medium text-ink">
+                                  {connector.name}
+                                </span>
+                                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-ok-bg px-2 py-0.5 type-caption font-medium text-ok tabular-nums">
+                                  <span
+                                    aria-hidden="true"
+                                    className="h-[5px] w-[5px] rounded-full bg-ok-dot"
+                                  />
+                                  {acctCount > 1 ? pluralize(acctCount, 'account') : 'Connected'}
+                                </span>
+                              </div>
+                              <Button
+                                variant={isActive ? 'secondary' : 'ghost'}
+                                size="xs"
+                                disabled={catalogBusy === connector.slug}
+                                onClick={() => activateCatalogConnector(connector)}
+                                className="shrink-0 text-ink-secondary hover:text-ink"
+                              >
+                                <Plus size={12} aria-hidden="true" />
+                                <span>Add account</span>
+                                {isActive && catalogBusy !== connector.slug && (
+                                  <KbdShortcut shortcut="↵" variant="compact" className="ml-0.5" />
+                                )}
+                              </Button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  )}
+                  </div>
                 </div>
               </>
             )}
@@ -728,9 +1161,9 @@ export function AddConnectionModal() {
 
         {/* TAB 2: IMPORT FROM AI APPS */}
         {tab === 'import' && (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-[12.5px] text-ink-muted">
+          <div className="flex min-h-0 flex-1 flex-col space-y-3">
+            <div className="flex shrink-0 items-center justify-between gap-2">
+              <p className="type-meta text-ink-muted">
                 Imported servers start paused until you enable them. Original app files stay untouched.
               </p>
               {totalPendingImportCount > 0 && (
@@ -746,7 +1179,7 @@ export function AddConnectionModal() {
               )}
             </div>
 
-            <div className="max-h-[380px] space-y-2.5 overflow-y-auto pr-0.5">
+            <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto overscroll-contain [scrollbar-gutter:stable] pr-1">
               {clientsWithImportable.map((client) => {
                 const pending = client.importable_servers.filter((s) => !s.already_imported);
                 return (
@@ -757,10 +1190,12 @@ export function AddConnectionModal() {
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
                         <ClientIcon slug={client.slug} size={15} />
-                        <span className="text-[13px] font-medium text-ink">{client.label}</span>
-                        <span className="truncate font-mono text-[11.5px] text-ink-muted">
-                          {client.primary_path}
-                        </span>
+                        <span className="type-label font-medium text-ink">{client.label}</span>
+                        <AppTooltip label={client.primary_path} side="top">
+                          <span className="truncate font-mono type-caption text-ink-muted">
+                            {shortenHomePath(client.primary_path)}
+                          </span>
+                        </AppTooltip>
                       </div>
                       {pending.length > 0 && (
                         <Button
@@ -781,7 +1216,7 @@ export function AddConnectionModal() {
 
                     {/* Show ALL warnings verbatim */}
                     {client.warnings.length > 0 && (
-                      <div className="space-y-1 rounded-[6px] bg-warn-bg/50 px-2.5 py-2 text-[12px] text-warn">
+                      <div className="space-y-1 rounded-[6px] bg-warn-bg/50 px-2.5 py-2 type-meta text-warn">
                         {client.warnings.map((w, idx) => (
                           <div key={idx} className="flex items-start gap-1.5">
                             <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
@@ -792,44 +1227,67 @@ export function AddConnectionModal() {
                     )}
 
                     {client.importable_servers.length === 0 ? (
-                      <div className="text-[12px] text-ink-muted">
+                      <div className="type-meta text-ink-muted">
                         No standalone MCP servers found in this config.
                       </div>
                     ) : (
-                      <div className="divide-y divide-line-subtle rounded-[6px] border border-line-subtle bg-elevated/60">
-                        {client.importable_servers.map((srv) => (
-                          <div
-                            key={`${srv.source_path}:${srv.id}`}
-                            className="flex items-center justify-between gap-2 px-2.5 py-2 text-[12px]"
-                          >
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="font-medium text-ink">{srv.name}</span>
-                                {srv.already_imported && (
-                                  <span className="rounded-full bg-ok-bg px-1.5 py-0.5 text-[10.5px] font-medium text-ok">
-                                    Already imported
-                                  </span>
-                                )}
-                                {srv.workspace_bound && (
-                                  <span className="rounded-full bg-warn-bg px-1.5 py-0.5 text-[10.5px] font-medium text-warn">
-                                    Workspace-scoped
-                                  </span>
-                                )}
-                              </div>
-                              <div className="truncate font-mono text-[11.5px] text-ink-muted">
-                                {srv.target}
-                              </div>
-                            </div>
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              disabled={srv.already_imported || importingSlug !== null}
-                              onClick={() => void handleImportClient(client.slug, [srv.id])}
+                      <div className="overflow-hidden divide-y divide-line-subtle rounded-[6px] border border-line-subtle bg-elevated/60">
+                        {client.importable_servers.map((srv) => {
+                          const rowKey = `${client.slug}:${srv.source_path}:${srv.id}`;
+                          const pendingIdx = srv.already_imported
+                            ? -1
+                            : pendingImportRows.findIndex((r) => r.key === rowKey);
+                          const isActive = pendingIdx >= 0 && pendingIdx === safeImportIndex;
+                          return (
+                            <div
+                              key={rowKey}
+                              ref={(el) => {
+                                if (el) importItemRefs.current.set(rowKey, el);
+                                else importItemRefs.current.delete(rowKey);
+                              }}
+                              data-active={isActive ? 'true' : undefined}
+                              onMouseEnter={() => {
+                                if (pendingIdx >= 0) {
+                                  importNavSourceRef.current = 'pointer';
+                                  setActiveImportIndex(pendingIdx);
+                                }
+                              }}
+                              className={`flex items-center justify-between gap-2 px-2.5 py-2 type-meta transition-colors ${
+                                isActive ? 'bg-active/60' : ''
+                              }`}
                             >
-                              {srv.already_imported ? 'Imported' : 'Import'}
-                            </Button>
-                          </div>
-                        ))}
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-medium text-ink">{srv.name}</span>
+                                  {srv.already_imported && (
+                                    <span className="rounded-full bg-ok-bg px-1.5 py-0.5 type-caption font-medium text-ok">
+                                      Already imported
+                                    </span>
+                                  )}
+                                  {srv.workspace_bound && (
+                                    <span className="rounded-full bg-warn-bg px-1.5 py-0.5 type-caption font-medium text-warn">
+                                      Workspace-scoped
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="truncate font-mono type-caption text-ink-muted">
+                                  {srv.target}
+                                </div>
+                              </div>
+                              <Button
+                                variant={isActive ? 'secondary' : 'ghost'}
+                                size="xs"
+                                disabled={srv.already_imported || importingSlug !== null}
+                                onClick={() => void handleImportClient(client.slug, [srv.id])}
+                              >
+                                <span>{srv.already_imported ? 'Imported' : 'Import'}</span>
+                                {isActive && importingSlug === null && (
+                                  <KbdShortcut shortcut="↵" variant="compact" className="ml-0.5" />
+                                )}
+                              </Button>
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -841,24 +1299,28 @@ export function AddConnectionModal() {
 
         {/* TAB 3: CUSTOM URL OR COMMAND */}
         {tab === 'custom' && (
-          <form onSubmit={(ev) => void handleCustomSubmit(ev)} className="space-y-3.5">
+          <form
+            onSubmit={(ev) => void handleCustomSubmit(ev)}
+            className="min-h-0 flex-1 space-y-3.5 overflow-y-auto overscroll-contain [scrollbar-gutter:stable] pr-1"
+          >
             <div>
               <label
                 htmlFor="custom-smart-input"
-                className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                className="mb-1 block type-meta font-medium text-ink-secondary"
               >
                 Server URL or shell command
               </label>
-              <input
+              <TextField
+                ref={customInputRef}
                 id="custom-smart-input"
-                type="text"
+                size="lg"
+                mono
                 autoFocus
                 value={rawTarget}
                 onChange={(ev) => handleSmartInputChange(ev.target.value)}
                 placeholder="https://mcp.linear.app/mcp  or  npx -y @modelcontextprotocol/server-filesystem ~/Projects"
-                className="h-9 w-full rounded-[7px] border border-line bg-surface px-3 font-mono text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
               />
-              <div className="mt-1.5 flex items-center justify-between text-[11.5px] text-ink-muted">
+              <div className="mt-1.5 flex items-center justify-between type-caption text-ink-muted">
                 <span className="inline-flex items-center gap-1.5">
                   {transportKind === 'http' ? (
                     <>
@@ -877,7 +1339,7 @@ export function AddConnectionModal() {
             </div>
 
             {probeResult && (
-              <div className="flex items-start gap-2 rounded-[7px] border border-line-subtle bg-surface px-3 py-2 text-[12px]">
+              <div className="flex items-start gap-2 rounded-[7px] border border-line-subtle bg-surface px-3 py-2 type-meta">
                 {probeResult.requires_oauth ? (
                   <KeyRound size={14} className="mt-0.5 shrink-0 text-accent" aria-hidden="true" />
                 ) : (
@@ -896,20 +1358,19 @@ export function AddConnectionModal() {
               <div>
                 <label
                   htmlFor="custom-name-input"
-                  className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                  className="mb-1 block type-meta font-medium text-ink-secondary"
                 >
                   Display name
                 </label>
-                <input
+                <TextField
                   id="custom-name-input"
-                  type="text"
+                  size="md"
                   value={displayName}
                   onChange={(ev) => {
                     setDisplayName(ev.target.value);
                     setNameEdited(true);
                   }}
                   placeholder="Linear"
-                  className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
                 />
               </div>
 
@@ -917,34 +1378,33 @@ export function AddConnectionModal() {
                 <div>
                   <label
                     htmlFor="custom-args-input"
-                    className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                    className="mb-1 block type-meta font-medium text-ink-secondary"
                   >
                     Arguments
                   </label>
-                  <input
+                  <TextField
                     id="custom-args-input"
-                    type="text"
+                    size="md"
+                    mono
                     value={argsText}
                     onChange={(ev) => setArgsText(ev.target.value)}
                     placeholder="-y @modelcontextprotocol/server-filesystem ~/Projects"
-                    className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
                   />
                 </div>
               ) : (
                 <div>
                   <label
                     htmlFor="custom-account-input"
-                    className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                    className="mb-1 block type-meta font-medium text-ink-secondary"
                   >
                     Account label (optional)
                   </label>
-                  <input
+                  <TextField
                     id="custom-account-input"
-                    type="text"
+                    size="md"
                     value={accountLabel}
                     onChange={(ev) => setAccountLabel(ev.target.value)}
                     placeholder="Personal or Work"
-                    className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
                   />
                 </div>
               )}
@@ -956,7 +1416,7 @@ export function AddConnectionModal() {
                 type="button"
                 onClick={() => setAdvancedOpen((prev) => !prev)}
                 aria-expanded={advancedOpen}
-                className="flex w-full items-center gap-1.5 px-3 py-2 text-[12px] font-medium text-ink-secondary hover:text-ink"
+                className="flex w-full items-center gap-1.5 px-3 py-2 type-meta font-medium text-ink-secondary hover:text-ink"
               >
                 {advancedOpen ? (
                   <ChevronDown size={13} aria-hidden="true" />
@@ -970,49 +1430,50 @@ export function AddConnectionModal() {
                   <div>
                     <label
                       htmlFor="custom-id-input"
-                      className="mb-1 block text-[11.5px] text-ink-muted"
+                      className="mb-1 block type-caption text-ink-muted"
                     >
                       Server ID
                     </label>
-                    <input
+                    <TextField
                       id="custom-id-input"
-                      type="text"
+                      size="md"
+                      mono
                       value={serverId}
                       onChange={(ev) => setServerId(ev.target.value)}
-                      className="h-8 w-full rounded-[6px] border border-line bg-elevated px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
                     />
                   </div>
                   <div>
                     <label
                       htmlFor="custom-prefix-input"
-                      className="mb-1 block text-[11.5px] text-ink-muted"
+                      className="mb-1 block type-caption text-ink-muted"
                     >
                       Tool prefix
                     </label>
-                    <input
+                    <TextField
                       id="custom-prefix-input"
-                      type="text"
+                      size="md"
+                      mono
                       value={toolPrefix}
                       onChange={(ev) => setToolPrefix(ev.target.value)}
-                      className="h-8 w-full rounded-[6px] border border-line bg-elevated px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
                     />
                   </div>
                   {transportKind === 'stdio' && (
                     <div className="sm:col-span-2">
                       <label
                         htmlFor="custom-cwd-input"
-                        className="mb-1 block text-[11.5px] text-ink-muted"
+                        className="mb-1 block type-caption text-ink-muted"
                       >
                         Working folder
                       </label>
                       <div className="flex gap-2">
-                        <input
+                        <TextField
                           id="custom-cwd-input"
-                          type="text"
+                          size="md"
+                          mono
+                          containerClassName="flex-1"
                           value={cwdValue}
                           onChange={(ev) => setCwdValue(ev.target.value)}
                           placeholder="Optional directory"
-                          className="h-8 flex-1 rounded-[6px] border border-line bg-elevated px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
                         />
                         <Button
                           variant="secondary"
@@ -1031,7 +1492,7 @@ export function AddConnectionModal() {
 
             {testResult && (
               <div
-                className={`rounded-[7px] border px-3 py-2 text-[12px] ${
+                className={`rounded-[7px] border px-3 py-2 type-meta ${
                   testResult.ok
                     ? 'border-line bg-ok-bg/40 text-ink'
                     : 'border-line bg-err-bg/40 text-err'
@@ -1050,7 +1511,7 @@ export function AddConnectionModal() {
             )}
 
             {customError && (
-              <div role="alert" className="rounded-[7px] bg-err-bg px-3 py-2 text-[12px] text-err">
+              <div role="alert" className="rounded-[7px] bg-err-bg px-3 py-2 type-meta text-err">
                 {customError}
               </div>
             )}
@@ -1084,7 +1545,9 @@ export function AddConnectionModal() {
             </div>
           </form>
         )}
-      </div>
+          </div>
+        </div>
+      </LayoutGroup>
     </DialogShell>
   );
 }

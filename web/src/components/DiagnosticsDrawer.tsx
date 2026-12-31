@@ -52,15 +52,15 @@ export function DiagnosticsDrawer() {
       <Dialog.Portal>
         <Dialog.Backdrop className="hemo-backdrop fixed inset-0 z-50 bg-black/45" />
         <Dialog.Popup
-          className="hemo-drawer fixed top-0 right-0 bottom-0 z-50 flex w-full max-w-[460px] flex-col border-l border-line bg-elevated text-ink"
+          className="hemo-drawer fixed top-0 right-0 bottom-0 z-50 flex w-full max-w-[460px] flex-col border-l border-line bg-elevated text-ink outline-none"
           style={{ boxShadow: 'var(--shadow-modal)' }}
         >
           <div className="flex items-center justify-between border-b border-line-subtle px-5 py-3.5">
             <div>
-              <Dialog.Title className="text-[14.5px] font-semibold text-ink">
+              <Dialog.Title className="type-section text-ink">
                 Diagnostics
               </Dialog.Title>
-              <Dialog.Description className="text-[12px] text-ink-muted tabular-nums">
+              <Dialog.Description className="type-meta text-ink-muted tabular-nums">
                 {bootstrap?.gateway.mcp_url ?? 'http://127.0.0.1:7420/mcp'}
                 {diagnostics ? ` · Up ${formatDurationMs(diagnostics.uptime_ms)}` : ''}
               </Dialog.Description>
@@ -89,26 +89,26 @@ export function DiagnosticsDrawer() {
             </div>
           </div>
 
-          <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4">
+          <div className="flex-1 space-y-5 overflow-y-auto overscroll-contain px-5 py-4">
             {/* Memory & Runtime Summary */}
             <section aria-label="Gateway memory">
-              <h3 className="mb-2 text-[12px] font-medium text-ink-secondary">Memory</h3>
+              <h3 className="mb-2 type-meta font-medium text-ink-secondary">Memory</h3>
               <div className="grid grid-cols-3 gap-2">
                 <div className="rounded-[8px] border border-line-subtle bg-surface px-3 py-2.5">
-                  <div className="text-[11.5px] text-ink-muted">Gateway RAM</div>
-                  <div className="mt-0.5 text-[15px] font-semibold text-ink tabular-nums">
+                  <div className="type-caption text-ink-muted">Gateway RAM</div>
+                  <div className="mt-0.5 type-section text-ink tabular-nums">
                     {formatKb(diagnostics?.gateway_rss_kb ?? null)}
                   </div>
                 </div>
                 <div className="rounded-[8px] border border-line-subtle bg-surface px-3 py-2.5">
-                  <div className="text-[11.5px] text-ink-muted">Peak RSS</div>
-                  <div className="mt-0.5 text-[15px] font-semibold text-ink tabular-nums">
+                  <div className="type-caption text-ink-muted">Peak RSS</div>
+                  <div className="mt-0.5 type-section text-ink tabular-nums">
                     {formatKb(diagnostics?.peak_rss_kb ?? null)}
                   </div>
                 </div>
                 <div className="rounded-[8px] border border-line-subtle bg-surface px-3 py-2.5">
-                  <div className="text-[11.5px] text-ink-muted">Child servers</div>
-                  <div className="mt-0.5 text-[15px] font-semibold text-ink tabular-nums">
+                  <div className="type-caption text-ink-muted">Child servers</div>
+                  <div className="mt-0.5 type-section text-ink tabular-nums">
                     {formatKb(diagnostics?.total_server_rss_kb ?? 0)}
                   </div>
                 </div>
@@ -118,17 +118,17 @@ export function DiagnosticsDrawer() {
             {/* Connected MCP Client Sessions */}
             <section aria-label="Connected client sessions">
               <div className="mb-2 flex items-center justify-between">
-                <h3 className="text-[12px] font-medium text-ink-secondary">Connected clients</h3>
-                <span className="text-[12px] text-ink-muted tabular-nums">
+                <h3 className="type-meta font-medium text-ink-secondary">Connected clients</h3>
+                <span className="type-meta text-ink-muted tabular-nums">
                   {pluralize(diagnostics?.active_sessions.length ?? 0, 'session')}
                 </span>
               </div>
               {diagnostics && diagnostics.active_sessions.length > 0 ? (
-                <div className="divide-y divide-line-subtle rounded-[8px] border border-line-subtle bg-surface">
+                <div className="overflow-hidden divide-y divide-line-subtle rounded-[8px] border border-line-subtle bg-surface">
                   {diagnostics.active_sessions.map((sess) => (
                     <div
                       key={sess.session_id}
-                      className="flex items-center justify-between px-3 py-2 text-[12.5px]"
+                      className="flex items-center justify-between px-3 py-2 type-meta"
                     >
                       <div className="min-w-0">
                         <div className="font-medium text-ink truncate">
@@ -139,19 +139,19 @@ export function DiagnosticsDrawer() {
                             </span>
                           ) : null}
                         </div>
-                        <div className="text-[11.5px] text-ink-muted tabular-nums">
+                        <div className="type-caption text-ink-muted tabular-nums">
                           {sess.transport.toUpperCase()} · Last seen{' '}
                           {formatRelativeTime(sess.last_seen_ms)}
                         </div>
                       </div>
-                      <span className="shrink-0 text-[12px] text-ink-secondary tabular-nums">
+                      <span className="shrink-0 type-meta text-ink-secondary tabular-nums">
                         {pluralize(sess.call_count, 'call')}
                       </span>
                     </div>
                   ))}
                 </div>
               ) : (
-                <p className="rounded-[8px] border border-line-subtle bg-surface px-3 py-2.5 text-[12.5px] text-ink-muted">
+                <p className="rounded-[8px] border border-line-subtle bg-surface px-3 py-2.5 type-meta text-ink-muted">
                   No active AI client sessions right now.
                 </p>
               )}
@@ -159,11 +159,11 @@ export function DiagnosticsDrawer() {
 
             {/* Per-Server Latency & RAM */}
             <section aria-label="Server metrics">
-              <h3 className="mb-2 text-[12px] font-medium text-ink-secondary">
+              <h3 className="mb-2 type-meta font-medium text-ink-secondary">
                 Servers ({diagnostics?.servers.length ?? 0})
               </h3>
               <div className="overflow-hidden rounded-[8px] border border-line-subtle bg-surface">
-                <table className="w-full border-collapse text-left text-[12px]">
+                <table className="w-full border-collapse text-left type-meta">
                   <thead>
                     <tr className="border-b border-line-subtle text-ink-muted">
                       <th className="px-3 py-1.5 font-medium">Server</th>
@@ -177,7 +177,7 @@ export function DiagnosticsDrawer() {
                       <tr key={srv.id}>
                         <td className="px-3 py-2">
                           <div className="font-medium text-ink">{srv.name}</div>
-                          <div className="text-[11.5px] text-ink-muted tabular-nums">
+                          <div className="type-caption text-ink-muted tabular-nums">
                             {pluralize(srv.total_calls, 'call')}
                             {srv.error_calls > 0
                               ? ` · ${pluralize(srv.error_calls, 'error')}`
@@ -205,8 +205,8 @@ export function DiagnosticsDrawer() {
             <section aria-label="Debug profiling">
               <div className="mb-2 flex items-center justify-between">
                 <div>
-                  <h3 className="text-[12px] font-medium text-ink-secondary">Debug tracing</h3>
-                  <p className="text-[11.5px] text-ink-muted">
+                  <h3 className="type-meta font-medium text-ink-secondary">Debug tracing</h3>
+                  <p className="type-caption text-ink-muted">
                     Capture per-operation latency histograms and redacted trace events.
                   </p>
                 </div>
@@ -219,7 +219,7 @@ export function DiagnosticsDrawer() {
 
               {diagnostics && diagnostics.debug_profile.length > 0 && (
                 <div className="mt-2 overflow-hidden rounded-[8px] border border-line-subtle bg-surface">
-                  <table className="w-full border-collapse text-left text-[12px]">
+                  <table className="w-full border-collapse text-left type-meta">
                     <thead>
                       <tr className="border-b border-line-subtle text-ink-muted">
                         <th className="px-3 py-1.5 font-medium">Operation</th>
@@ -231,7 +231,7 @@ export function DiagnosticsDrawer() {
                     <tbody className="divide-y divide-line-subtle">
                       {diagnostics.debug_profile.map((op) => (
                         <tr key={`${op.category}:${op.op}`}>
-                          <td className="px-3 py-1.5 font-mono text-[11.5px] text-ink">
+                          <td className="px-3 py-1.5 font-mono type-caption text-ink">
                             {op.op}
                           </td>
                           <td className="px-2 py-1.5 text-right text-ink-secondary tabular-nums">
@@ -252,10 +252,10 @@ export function DiagnosticsDrawer() {
 
               {diagnostics && diagnostics.debug_events.length > 0 && (
                 <div className="mt-2.5 space-y-1">
-                  <div className="text-[11.5px] font-medium text-ink-muted">Recent trace events</div>
+                  <div className="type-caption font-medium text-ink-muted">Recent trace events</div>
                   <div className="max-h-[180px] divide-y divide-line-subtle overflow-y-auto rounded-[8px] border border-line-subtle bg-surface">
                     {diagnostics.debug_events.slice(0, 20).map((ev) => (
-                      <div key={ev.seq} className="px-3 py-1.5 text-[11.5px]">
+                      <div key={ev.seq} className="px-3 py-1.5 type-caption">
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-mono text-ink truncate">
                             {ev.op} · {ev.target}
