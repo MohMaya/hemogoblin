@@ -554,6 +554,7 @@ pub fn GatewayEngine.clear_traffic(eng: GatewayEngine) {
         st.traffic.clear()
         st.revision = st.revision + 1
         st.event_revision += 1
+        st.ui_state_revision += 1
     }
     eng.notify_change()
 }
@@ -685,6 +686,7 @@ pub fn GatewayEngine.push_undo_snapshot(eng: GatewayEngine, label: str, prev_cfg
         })
         st.revision += 1
         st.event_revision += 1
+        st.ui_state_revision += 1
     }
 }
 

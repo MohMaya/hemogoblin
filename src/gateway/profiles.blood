@@ -224,9 +224,154 @@ pub fn parse_mcp_profile_path(endpoint: str, req_path: str) -> Option<Option<str
     .Some(.Some(rest))
 }
 
+/// Pre-lowercased, pre-serialized tool entry powering zero-rebuild `hemo_search_tools`.
+pub struct SearchToolEntry {
+    pub public_name: str
+    pub server_id: str
+    pub public_lower: str
+    pub upstream_lower: str
+    pub server_lower: str
+    pub desc_lower: str
+    pub search_json: str
+}
+
+/// Cached per-profile routes and search index keyed by `(catalog_revision, profile_name)`.
+pub struct CachedProfileView {
+    pub catalog_revision: u64
+    pub profile: ProfileConfig
+    pub routes: RouteTable
+    pub search_index: Vec<SearchToolEntry>
+    pub total_enabled: u64
+}
+
+priv fn prof_encode_tool_search_json(tr: ToolRoute) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"name\":")
+    std.json.push_str(mut buf, tr.public_name)
+    buf.push_str(",\"server_id\":")
+    std.json.push_str(mut buf, tr.server_id)
+    buf.push_str(",\"description\":")
+    std.json.push_str(mut buf, tr.description)
+    buf.push_str(",\"input_schema\":")
+    if tr.input_schema_json.trim().is_empty() {
+        buf.push_str("{}")
+    } else {
+        buf.push_str(tr.input_schema_json)
+    }
+    if tr.annotations is .Some(ann) {
+        buf.push_str(",\"annotations\":{")
+        let first = true
+        if ann.read_only_hint is .Some(ro) {
+            buf.push_str("\"readOnlyHint\":")
+            buf.push_str(if ro { "true" } else { "false" })
+            first = false
+        }
+        if ann.destructive_hint is .Some(de) {
+            if !first { buf.push_byte(',') }
+            buf.push_str("\"destructiveHint\":")
+            buf.push_str(if de { "true" } else { "false" })
+            first = false
+        }
+        if ann.idempotent_hint is .Some(id) {
+            if !first { buf.push_byte(',') }
+            buf.push_str("\"idempotentHint\":")
+            buf.push_str(if id { "true" } else { "false" })
+            first = false
+        }
+        if ann.open_world_hint is .Some(ow) {
+            if !first { buf.push_byte(',') }
+            buf.push_str("\"openWorldHint\":")
+            buf.push_str(if ow { "true" } else { "false" })
+        }
+        buf.push_byte('}')
+    }
+    buf.push_byte('}')
+    buf.to_str() ?? "{}"
+}
+
+/// Pre-computes lowercase search fields and JSON fragments once per catalog revision.
+pub fn build_search_index(routes: RouteTable) -> (Vec<SearchToolEntry>, u64) {
+    let entries: Vec<SearchToolEntry> = Vec.with_capacity(routes.tool_list.len())
+    let total_enabled: u64 = 0u64
+    for tr in routes.tool_list {
+        if !tr.enabled || tr.schema_changed { continue }
+        total_enabled += 1u64
+        entries.push(SearchToolEntry {
+            public_name: tr.public_name.clone()
+            server_id: tr.server_id.clone()
+            public_lower: std.text.ascii_lower_str(tr.public_name)
+            upstream_lower: std.text.ascii_lower_str(tr.upstream_name)
+            server_lower: std.text.ascii_lower_str(tr.server_id)
+            desc_lower: std.text.ascii_lower_str(tr.description)
+            search_json: prof_encode_tool_search_json(tr)
+        })
+    }
+    (entries, total_enabled)
+}
+
+/// Builds a cacheable profile view without constructing a redundant `mcp.Catalog`.
+pub fn build_cached_profile_view(
+    cfg: GatewayConfig,
+    inventories: Map<str, ServerInventory>,
+    approved_hashes: Map<str, ApprovedToolSchema>,
+    tool_usage: Map<str, ToolUsageStats>,
+    catalog_revision: u64,
+    requested_profile: Option<str> = .None,
+) -> CachedProfileView fails { mcp.Error } {
+    let .Some(prof) = cfg.effective_profile(requested_profile) else {
+        let want = requested_profile ?? ""
+        fail mcp.Error { kind: .InvalidConfig, message: "unknown profile '$want'" }
+    }
+    let projected = cfg.apply_profile(.Some(prof.name.clone()))
+    let routes = build_routes_only_with_state(projected, inventories, approved_hashes, tool_usage)
+    let (search_index, total_enabled) = build_search_index(routes)
+    CachedProfileView {
+        catalog_revision
+        profile: prof
+        routes
+        search_index
+        total_enabled
+    }
+}
+
+/// Ensures `st.profile_cache` holds an up-to-date `CachedProfileView` for `requested_profile`
+/// and returns the canonical resolved profile name key.
+pub fn ensure_cached_profile_view(
+    mut st: GatewayState,
+    requested_profile: Option<str>,
+) -> Result<str, mcp.Error> {
+    let .Some(prof) = st.config.effective_profile(requested_profile) else {
+        let want = requested_profile ?? ""
+        return .Err(mcp.Error { kind: .InvalidConfig, message: "unknown profile '$want'" })
+    }
+    let key = prof.name.clone()
+    if st.profile_cache.get_view(key) is .Some(existing) && existing.catalog_revision == st.catalog_revision {
+        return .Ok(key)
+    }
+    let built = match try build_cached_profile_view(
+        st.config,
+        st.inventories,
+        st.approved_tool_hashes,
+        st.tool_usage,
+        st.catalog_revision,
+        .Some(key.clone()),
+    ) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    st.profile_cache.insert(key.clone(), move built)
+    .Ok(key)
+}
+
 priv struct ScoredTool {
     pub score: u64
     pub route: ToolRoute
+}
+
+@derive(Copy)
+priv struct ScoredIndex {
+    pub score: u64
+    pub idx: u64
 }
 
 priv fn prof_split_query_terms(query: str) -> Vec<str> {
@@ -400,6 +545,120 @@ pub fn execute_dynamic_search_tools(routes: RouteTable, arguments_raw: str) -> m
     mcp.Tool.Result.text(buf.to_str() ?? "{\"tools\":[]}")
 }
 
+priv fn prof_score_entry(entry: SearchToolEntry, terms: [str], call_count: u64) -> u64 {
+    if terms.is_empty() {
+        return 100u64 + call_count
+    }
+    let score: u64 = 0u64
+    for term in terms {
+        let term_score: u64 = 0u64
+        if entry.public_lower == term || entry.upstream_lower == term {
+            term_score += 200u64
+        } else if entry.public_lower.starts_with(term) || entry.upstream_lower.starts_with(term) {
+            term_score += 120u64
+        } else if entry.public_lower.contains(term) || entry.upstream_lower.contains(term) {
+            term_score += 80u64
+        }
+        if entry.server_lower == term {
+            term_score += 90u64
+        } else if entry.server_lower.contains(term) {
+            term_score += 45u64
+        }
+        if entry.desc_lower.contains(term) {
+            term_score += 30u64
+        }
+        if term_score == 0u64 {
+            return 0u64
+        }
+        score += term_score
+    }
+    score + std.num.min(call_count, 20u64)
+}
+
+/// Executes `hemo_search_tools` against a pre-indexed profile snapshot (zero lowercasing,
+/// zero schema re-serialization, live call-count ranking from `tool_usage`).
+pub fn execute_dynamic_search_indexed(
+    index: [SearchToolEntry],
+    total_enabled: u64,
+    tool_usage: Map<str, ToolUsageStats>,
+    arguments_raw: str,
+) -> mcp.Tool.Result {
+    let query = ""
+    let server_filter: Option<str> = .None
+    let limit: u64 = 15u64
+
+    let trimmed = arguments_raw.trim()
+    if !trimmed.is_empty() && trimmed != "{}" {
+        match try std.json.Doc.parse(trimmed) {
+            .Ok(doc) => {
+                let root = doc.root()
+                if root.is_object() {
+                    if root.get("query") is .Some(qv) {
+                        query = qv.as_str() ?? ""
+                    }
+                    if root.get("server") is .Some(sv) {
+                        let s = (sv.as_str() ?? "").trim()
+                        if !s.is_empty() {
+                            server_filter = .Some(std.text.ascii_lower_str(s))
+                        }
+                    }
+                    if root.get("limit") is .Some(lv) {
+                        if lv.as_u64() is .Some(n) {
+                            limit = std.num.clamp(n, 1u64, 50u64)
+                        }
+                    }
+                }
+            }
+            .Err(_) => return mcp.Tool.Result.error("hemo_search_tools expects a JSON object with optional 'query', 'server', and 'limit' fields.")
+        }
+    }
+
+    let terms = prof_split_query_terms(query)
+    let scored: Vec<ScoredIndex> = []
+    for i in 0..index.len() {
+        let entry = index[i]
+        if server_filter is .Some(sf) && entry.server_lower != sf {
+            continue
+        }
+        let call_count: u64 = match tool_usage.get_view(entry.public_name) {
+            .Some(u) => u.call_count
+            .None => 0u64
+        }
+        let sc = prof_score_entry(entry, terms.view_of(), call_count)
+        if sc > 0u64 {
+            scored.push(ScoredIndex { score: sc, idx: i })
+        }
+    }
+
+    scored.sort_by({ (a: ScoredIndex, b: ScoredIndex) -> Ordering =>
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else if index[a.idx].public_name < index[b.idx].public_name { .Less }
+        else if index[a.idx].public_name > index[b.idx].public_name { .Greater }
+        else { .Equal }
+    })
+
+    let returned = std.num.min(scored.len(), limit)
+    let approx_bytes: u64 = 96u64
+    for i in 0..returned {
+        approx_bytes += index[scored[i].idx].search_json.len() + 1u64
+    }
+    let buf = std.bytes.Bytes.with_capacity(approx_bytes)
+    buf.push_str("{\"total_enabled\":")
+    buf.push_u64(total_enabled)
+    buf.push_str(",\"matched\":")
+    buf.push_u64(scored.len())
+    buf.push_str(",\"returned\":")
+    buf.push_u64(returned)
+    buf.push_str(",\"tools\":[")
+    for i in 0..returned {
+        if i > 0u64 { buf.push_byte(',') }
+        buf.push_str(index[scored[i].idx].search_json)
+    }
+    buf.push_str("]}")
+    mcp.Tool.Result.text(buf.to_str() ?? "{\"tools\":[]}")
+}
+
 /// Dispatches a tool call within an optional named profile, handling dynamic discovery
 /// meta-tools (`hemo_search_tools` & `hemo_call_tool`) and enforcing profile tool boundaries.
 pub fn GatewayEngine.dispatch_profile_tool_call_checked(
@@ -416,13 +675,23 @@ pub fn GatewayEngine.dispatch_profile_tool_call_checked(
         if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
         if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
         let start_ns = std.sys.Clock.now()
-        let built_res: Result<BuiltProfileCatalog, mcp.Error> = std.sync.Shared.with_mutex(eng.state) { mut st =>
-            try build_profile_catalog_with_state(st.config, st.inventories, st.approved_tool_hashes, st.tool_usage, profile)
+        let search_res: Result<mcp.Tool.Result, mcp.Error> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            match ensure_cached_profile_view(mut st, profile) {
+                .Err(e) => .Err(e)
+                .Ok(pkey) => match st.profile_cache.get_view(pkey) {
+                    .Some(view) => .Ok(execute_dynamic_search_indexed(
+                        view.search_index.view_of(),
+                        view.total_enabled,
+                        st.tool_usage,
+                        arguments_raw,
+                    ))
+                    .None => .Err(mcp.Error { kind: .InvalidConfig, message: "missing cached profile '$pkey'" })
+                }
+            }
         }
-        match move built_res {
+        match move search_res {
             .Err(e) => return mcp.Tool.Result.error(e.message)
-            .Ok(b) => {
-                let res = execute_dynamic_search_tools(b.routes, arguments_raw)
+            .Ok(res) => {
                 let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
                 let (res_bytes, prev) = disp_tool_result_stats(res)
                 record_gateway_call(
@@ -480,14 +749,17 @@ pub fn GatewayEngine.dispatch_profile_tool_call_checked(
                 return mcp.Tool.Result.error("hemo_call_tool 'arguments' must be a JSON object.")
             }
         }
-        // Enforce profile visibility: refuse calling tools excluded by the active profile!
+        // Enforce profile visibility via O(1) lookup against the cached profile view.
         let allowed_check: Result<bool, str> = std.sync.Shared.with_mutex(eng.state) { mut st =>
-            match try build_profile_catalog_with_state(st.config, st.inventories, st.approved_tool_hashes, st.tool_usage, profile) {
+            match ensure_cached_profile_view(mut st, profile) {
                 .Err(e) => .Err(e.message)
-                .Ok(b) => match b.routes.tools.get_view(target_name) {
-                    .Some(tr) if tr.enabled => .Ok(true)
-                    .Some(_) => .Err("Tool '$target_name' is disabled in profile '${b.profile.name}'.")
-                    .None => .Err("Tool '$target_name' is not available in profile '${b.profile.name}'.")
+                .Ok(pkey) => match st.profile_cache.get_view(pkey) {
+                    .Some(view) => match view.routes.tools.get_view(target_name) {
+                        .Some(tr) if tr.enabled => .Ok(true)
+                        .Some(_) => .Err("Tool '$target_name' is disabled in profile '${view.profile.name}'.")
+                        .None => .Err("Tool '$target_name' is not available in profile '${view.profile.name}'.")
+                    }
+                    .None => .Err("Profile '$pkey' is unavailable.")
                 }
             }
         }
@@ -502,18 +774,21 @@ pub fn GatewayEngine.dispatch_profile_tool_call_checked(
         return eng.dispatch_tool_call_checked(transport, target_name, inner_args, client_name, move progress_tx, move cancel_flag)?
     }
 
-    // Standard explicit tool call: enforce profile scope when a named profile or custom default profile applies.
+    // Standard explicit tool call: enforce profile scope via O(1) cached profile lookup.
     let profile_err: Option<str> = std.sync.Shared.with_mutex(eng.state) { mut st =>
         let needs_check = profile.is_some() || !st.config.profiles.is_empty()
         if !needs_check {
             return .None
         }
-        match try build_profile_catalog_with_state(st.config, st.inventories, st.approved_tool_hashes, st.tool_usage, profile) {
+        match ensure_cached_profile_view(mut st, profile) {
             .Err(e) => .Some(e.message)
-            .Ok(b) => match b.routes.tools.get_view(public_name) {
-                .Some(tr) if tr.enabled => .None
-                .Some(_) => .Some("Tool '$public_name' is disabled in profile '${b.profile.name}'.")
-                .None => .Some("Tool '$public_name' is not available in profile '${b.profile.name}'.")
+            .Ok(pkey) => match st.profile_cache.get_view(pkey) {
+                .Some(view) => match view.routes.tools.get_view(public_name) {
+                    .Some(tr) if tr.enabled => .None
+                    .Some(_) => .Some("Tool '$public_name' is disabled in profile '${view.profile.name}'.")
+                    .None => .Some("Tool '$public_name' is not available in profile '${view.profile.name}'.")
+                }
+                .None => .Some("Profile '$pkey' is unavailable.")
             }
         }
     }

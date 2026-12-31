@@ -124,6 +124,7 @@ priv fn ctrl_start_oauth_with_env(
         })
         st.revision = st.revision + 1u64
         st.event_revision = st.event_revision + 1u64
+        st.ui_state_revision = st.ui_state_revision + 1u64
     }
     let empty_othreads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     let dbg_copy: Option<std.sync.Shared<std.sync.Atomic<bool>>> = match eng.debug_flag {
@@ -182,7 +183,7 @@ priv fn ctrl_disconnect_oauth_with_store(
     }
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         st.oauth_records.remove(server_id)
-        st.http_clients.remove(server_id)
+        eng_retire_http_client(mut st, server_id)
         st.inventories.remove(server_id)
         let acc: Option<str> = match st.auth.get_view(server_id) { .Some(a) => a.account_label.clone(), .None => Option.None }
         let www: Option<str> = match st.auth.get_view(server_id) { .Some(a) => a.www_authenticate.clone(), .None => Option.None }
@@ -542,22 +543,41 @@ priv fn ctrl_collect_attention_items(snap: GatewaySnapshot) -> Vec<CtrlAttention
             .None => ()
         }
     }
-    for tr in snap.routes.tool_list {
-        if tr.schema_changed {
-            let detail_text = match tr.schema_diff {
+    if !snap.routes.schema_changed_tools.is_empty() {
+        for sc in snap.routes.schema_changed_tools {
+            let detail_text = match sc.schema_diff {
                 .Some(d) => d.clone()
                 .None => "Tool description or input schema changed since approval."
             }
             out.push(CtrlAttentionItem {
-                id: "schema:${tr.public_name}"
+                id: "schema:${sc.public_name}"
                 kind: "schema_changed"
-                server_id: .Some(tr.server_id.clone())
-                tool_name: .Some(tr.public_name.clone())
-                title: "Tool schema changed: ${tr.public_name}"
+                server_id: .Some(sc.server_id.clone())
+                tool_name: .Some(sc.public_name.clone())
+                title: "Tool schema changed: ${sc.public_name}"
                 detail: detail_text
                 suggested_fix: .Some("Review the tool definition before approving the change.")
                 action: "review_schema"
             })
+        }
+    } else {
+        for tr in snap.routes.tool_list {
+            if tr.schema_changed {
+                let detail_text = match tr.schema_diff {
+                    .Some(d) => d.clone()
+                    .None => "Tool description or input schema changed since approval."
+                }
+                out.push(CtrlAttentionItem {
+                    id: "schema:${tr.public_name}"
+                    kind: "schema_changed"
+                    server_id: .Some(tr.server_id.clone())
+                    tool_name: .Some(tr.public_name.clone())
+                    title: "Tool schema changed: ${tr.public_name}"
+                    detail: detail_text
+                    suggested_fix: .Some("Review the tool definition before approving the change.")
+                    action: "review_schema"
+                })
+            }
         }
     }
     out
@@ -585,17 +605,18 @@ priv fn ctrl_push_attention_item(mut buf: std.bytes.Bytes, item: CtrlAttentionIt
 
 priv fn ctrl_push_profile_dto(
     mut buf: std.bytes.Bytes,
-    st: GatewayState,
+    mut st: GatewayState,
     prof: ProfileConfig,
     is_implicit: bool,
     dyn_meta_toks: u64,
 ) {
     let default_name = ctrl_effective_default_profile_name(st.config)
     let is_default = prof.name == default_name
-    let (active_tools, active_tokens): (u64, u64) = match try build_profile_catalog_with_state(
-        st.config, st.inventories, st.approved_tool_hashes, st.tool_usage, .Some(prof.name.clone())
-    ) {
-        .Ok(b) => (b.routes.context.active_tools, b.routes.context.total_active_tokens)
+    let (active_tools, active_tokens): (u64, u64) = match ensure_cached_profile_view(mut st, .Some(prof.name.clone())) {
+        .Ok(pkey) => match st.profile_cache.get_view(pkey) {
+            .Some(view) => (view.routes.context.active_tools, view.routes.context.total_active_tokens)
+            .None => (0u64, 0u64)
+        }
         .Err(_) => (0u64, 0u64)
     }
     let host = match st.listener { .Some(l) => gateway_client_host(l.host), .None => gateway_client_host(st.config.gateway.host) }
@@ -641,7 +662,7 @@ priv fn ctrl_push_profile_dto(
     buf.push_byte('}')
 }
 
-priv fn ctrl_push_all_profiles(mut buf: std.bytes.Bytes, st: GatewayState) {
+priv fn ctrl_push_all_profiles(mut buf: std.bytes.Bytes, mut st: GatewayState) {
     let dyn_meta_toks = dynamic_meta_tools_est_tokens()
     let has_explicit_default = false
     for p in st.config.profiles {
@@ -655,7 +676,7 @@ priv fn ctrl_push_all_profiles(mut buf: std.bytes.Bytes, st: GatewayState) {
     if !has_explicit_default {
         ctrl_push_profile_dto(
             mut buf,
-            st,
+            mut st,
             ProfileConfig { name: "default", display_name: "Default", mode: .Explicit },
             true,
             dyn_meta_toks,
@@ -664,7 +685,7 @@ priv fn ctrl_push_all_profiles(mut buf: std.bytes.Bytes, st: GatewayState) {
     }
     for p in st.config.profiles {
         if emitted > 0u64 { buf.push_byte(',') }
-        ctrl_push_profile_dto(mut buf, st, p, false, dyn_meta_toks)
+        ctrl_push_profile_dto(mut buf, mut st, p.clone(), false, dyn_meta_toks)
         emitted += 1u64
     }
     buf.push_byte(']')
@@ -987,7 +1008,7 @@ priv fn rpc_get_bootstrap(
     eng: GatewayEngine,
     runtime: ControlRuntime,
 ) -> str needs { std.sys.Fs, ProcessMetricsSys, WebViewSys } {
-    let snap = eng.snapshot_for_http()
+    let snap = eng.snapshot_meta()
     let attention = ctrl_collect_attention_items(snap)
     let (can_undo, undo_label) = eng.undo_info()
     let (cli_installed, cli_symlink_path) = ctrl_cli_symlink_status(runtime)
@@ -1022,9 +1043,8 @@ priv fn rpc_get_bootstrap(
             _ => ()
         }
     }
-    let act_errors: u64 = 0u64
-    for tr in snap.traffic {
-        if tr.status != .Ok { act_errors += 1u64 }
+    let act_errors = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.traffic.error_count()
     }
 
     let buf = std.bytes.Bytes.new()
@@ -1074,7 +1094,7 @@ priv fn rpc_get_bootstrap(
     std.json.push_str(mut buf, ctrl_effective_default_profile_name(snap.config))
     buf.push_str(",\"profiles\":")
     std.sync.Shared.with_mutex(eng.state) { mut st =>
-        ctrl_push_all_profiles(mut buf, st)
+        ctrl_push_all_profiles(mut buf, mut st)
     }
     buf.push_str(",\"active_sessions\":[")
     for i in 0..snap.client_sessions.len() {
@@ -1269,7 +1289,7 @@ priv fn rpc_list_clients(
     params: std.json.DocNode,
     runtime: ControlRuntime,
 ) -> str needs { std.sys.Fs } {
-    let snap = eng.snapshot_for_http()
+    let snap = eng.snapshot_meta()
     let ws_dir: Option<str> = match ctrl_param_str(params, "workspace_dir") {
         .Some(w) if !w.trim().is_empty() => .Some(w.trim().clone())
         _ => runtime.workspace_dir.clone()
@@ -1788,7 +1808,7 @@ priv fn ctrl_push_secret_kv_array(mut buf: std.bytes.Bytes, m: Map<str, str>, is
 }
 
 priv fn rpc_list_connections(eng: GatewayEngine) -> str {
-    let snap = eng.snapshot_for_http()
+    let snap = eng.snapshot_meta()
     let stats_by_id: Map<str, ServerContextStats> = Map.new()
     for ps in snap.routes.context.per_server {
         stats_by_id.insert(ps.server_id.clone(), ps.clone())
@@ -2778,186 +2798,197 @@ priv fn rpc_list_tools(eng: GatewayEngine, params: std.json.DocNode) -> str {
         .Some(p) if !p.trim().is_empty() => .Some(p.trim().clone())
         _ => .None
     }
-    let (built_res, cfg) = std.sync.Shared.with_mutex(eng.state) { mut st =>
-        let r = try build_profile_catalog_with_state(
-            st.config, st.inventories, st.approved_tool_hashes, st.tool_usage, req_prof
-        )
-        (move r, st.config.clone_val())
-    }
-    let built = match move built_res {
-        .Ok(b) => b
-        .Err(e) => return ctrl_err("not_found", e.message)
-    }
     let dyn_meta_toks = dynamic_meta_tools_est_tokens()
-    let cap_warnings = compute_client_cap_warnings(built.routes.context.active_tools, built.profile.mode)
-
-    let tools = built.routes.tool_list.clone()
-    tools.sort_by({ (a: ToolRoute, b: ToolRoute) -> Ordering =>
-        if a.est_tokens > b.est_tokens { .Less }
-        else if a.est_tokens < b.est_tokens { .Greater }
-        else if a.public_name < b.public_name { .Less }
-        else if a.public_name > b.public_name { .Greater }
-        else { .Equal }
-    })
-
-    let buf = std.bytes.Bytes.new()
-    buf.push_str("{\"profile\":")
-    std.json.push_str(mut buf, built.profile.name)
-    buf.push_str(",\"profile_mode\":")
-    std.json.push_str(mut buf, ctrl_profile_mode_str(built.profile.mode))
-    buf.push_str(",\"context\":{\"total_active_tokens\":")
-    buf.push_u64(built.routes.context.total_active_tokens)
-    buf.push_str(",\"total_saved_tokens\":")
-    buf.push_u64(built.routes.context.total_saved_tokens)
-    buf.push_str(",\"active_tools\":")
-    buf.push_u64(built.routes.context.active_tools)
-    buf.push_str(",\"suppressed_tools\":")
-    buf.push_u64(built.routes.context.suppressed_tools)
-    buf.push_str(",\"dynamic_meta_tokens\":")
-    buf.push_u64(dyn_meta_toks)
-    buf.push_str(",\"per_server\":[")
-    for i in 0..built.routes.context.per_server.len() {
-        if i > 0u64 { buf.push_byte(',') }
-        let ps = built.routes.context.per_server[i]
-        let (sname, acct) = ctrl_server_name_and_account(cfg, ps.server_id)
-        buf.push_str("{\"server_id\":")
-        std.json.push_str(mut buf, ps.server_id)
-        buf.push_str(",\"server_name\":")
-        std.json.push_str(mut buf, sname)
-        buf.push_str(",\"account_label\":")
-        ctrl_push_opt_str(mut buf, acct)
-        buf.push_str(",\"active_tokens\":")
-        buf.push_u64(ps.active_tokens)
-        buf.push_str(",\"suppressed_tokens\":")
-        buf.push_u64(ps.suppressed_tokens)
-        buf.push_str(",\"active_tool_count\":")
-        buf.push_u64(ps.active_tool_count)
-        buf.push_str(",\"total_tool_count\":")
-        buf.push_u64(ps.total_tool_count)
-        buf.push_byte('}')
-    }
-    buf.push_str("]},\"client_cap_warnings\":[")
-    for i in 0..cap_warnings.len() {
-        if i > 0u64 { buf.push_byte(',') }
-        let cw = cap_warnings[i]
-        buf.push_str("{\"client_slug\":")
-        std.json.push_str(mut buf, cw.client_slug)
-        buf.push_str(",\"client_label\":")
-        std.json.push_str(mut buf, cw.client_label)
-        buf.push_str(",\"limit\":")
-        buf.push_u64(cw.limit)
-        buf.push_str(",\"current_active\":")
-        buf.push_u64(cw.current_active)
-        buf.push_str(",\"severity\":")
-        std.json.push_str(mut buf, cw.severity)
-        buf.push_str(",\"message\":")
-        std.json.push_str(mut buf, cw.message)
-        buf.push_byte('}')
-    }
-    buf.push_str("],\"tools\":[")
-    for i in 0..tools.len() {
-        if i > 0u64 { buf.push_byte(',') }
-        let t = tools[i]
-        let (sname, acct) = ctrl_server_name_and_account(cfg, t.server_id)
-        buf.push_str("{\"public_name\":")
-        std.json.push_str(mut buf, t.public_name)
-        buf.push_str(",\"server_id\":")
-        std.json.push_str(mut buf, t.server_id)
-        buf.push_str(",\"server_name\":")
-        std.json.push_str(mut buf, sname)
-        buf.push_str(",\"account_label\":")
-        ctrl_push_opt_str(mut buf, acct)
-        buf.push_str(",\"upstream_name\":")
-        std.json.push_str(mut buf, t.upstream_name)
-        buf.push_str(",\"title\":")
-        ctrl_push_opt_str(mut buf, t.title)
-        buf.push_str(",\"description\":")
-        std.json.push_str(mut buf, t.description)
-        buf.push_str(",\"enabled\":")
-        buf.push_str(if t.enabled { "true" } else { "false" })
-        buf.push_str(",\"locked_by_config\":")
-        buf.push_str(if t.locked { "true" } else { "false" })
-        buf.push_str(",\"connection_id\":")
-        buf.push_u64(t.connection_id)
-        buf.push_str(",\"schema_bytes\":")
-        buf.push_u64(t.schema_bytes)
-        buf.push_str(",\"est_tokens\":")
-        buf.push_u64(t.est_tokens)
-        buf.push_str(",\"input_schema_json\":")
-        std.json.push_str(mut buf, t.input_schema_json)
-        buf.push_str(",\"output_schema_json\":")
-        ctrl_push_opt_str(mut buf, t.output_schema_json)
-        buf.push_str(",\"annotations\":")
-        match t.annotations {
-            .Some(ann) => {
-                buf.push_str("{\"title\":")
-                ctrl_push_opt_str(mut buf, ann.title)
-                buf.push_str(",\"read_only\":")
-                ctrl_push_opt_bool(mut buf, ann.read_only_hint)
-                buf.push_str(",\"destructive\":")
-                ctrl_push_opt_bool(mut buf, ann.destructive_hint)
-                buf.push_str(",\"idempotent\":")
-                ctrl_push_opt_bool(mut buf, ann.idempotent_hint)
-                buf.push_str(",\"open_world\":")
-                ctrl_push_opt_bool(mut buf, ann.open_world_hint)
-                buf.push_byte('}')
-            }
-            .None => buf.push_str("null")
+    let encoded: Result<str, str> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let pkey = match ensure_cached_profile_view(mut st, req_prof) {
+            .Ok(k) => k
+            .Err(e) => return .Err(e.message)
         }
-        buf.push_str(",\"call_count\":")
-        buf.push_u64(t.call_count)
-        buf.push_str(",\"last_called_ms\":")
-        ctrl_push_opt_u64(mut buf, t.last_called_ms)
-        buf.push_str(",\"schema_hash\":")
-        std.json.push_str(mut buf, t.schema_hash)
-        buf.push_str(",\"schema_changed\":")
-        buf.push_str(if t.schema_changed { "true" } else { "false" })
-        buf.push_str(",\"schema_diff\":")
-        ctrl_push_opt_str(mut buf, t.schema_diff)
-        buf.push_str(",\"llm_name_valid\":")
-        buf.push_str(if t.name_valid { "true" } else { "false" })
-        buf.push_str(",\"llm_name_warning\":")
-        ctrl_push_opt_str(mut buf, t.name_warning)
-        buf.push_byte('}')
+        let .Some(view) = st.profile_cache.get_view(pkey) else {
+            return .Err("Profile '$pkey' is unavailable.")
+        }
+        let cap_warnings = compute_client_cap_warnings(view.routes.context.active_tools, view.profile.mode)
+        let order: Vec<u64> = Vec.with_capacity(view.routes.tool_list.len())
+        for i in 0..view.routes.tool_list.len() {
+            order.push(i)
+        }
+        order.sort_by({ (ai: u64, bi: u64) -> Ordering =>
+            let a = view.routes.tool_list[ai]
+            let b = view.routes.tool_list[bi]
+            if a.est_tokens > b.est_tokens { .Less }
+            else if a.est_tokens < b.est_tokens { .Greater }
+            else if a.public_name < b.public_name { .Less }
+            else if a.public_name > b.public_name { .Greater }
+            else { .Equal }
+        })
+
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"profile\":")
+        std.json.push_str(mut buf, view.profile.name)
+        buf.push_str(",\"profile_mode\":")
+        std.json.push_str(mut buf, ctrl_profile_mode_str(view.profile.mode))
+        buf.push_str(",\"context\":{\"total_active_tokens\":")
+        buf.push_u64(view.routes.context.total_active_tokens)
+        buf.push_str(",\"total_saved_tokens\":")
+        buf.push_u64(view.routes.context.total_saved_tokens)
+        buf.push_str(",\"active_tools\":")
+        buf.push_u64(view.routes.context.active_tools)
+        buf.push_str(",\"suppressed_tools\":")
+        buf.push_u64(view.routes.context.suppressed_tools)
+        buf.push_str(",\"dynamic_meta_tokens\":")
+        buf.push_u64(dyn_meta_toks)
+        buf.push_str(",\"per_server\":[")
+        for i in 0..view.routes.context.per_server.len() {
+            if i > 0u64 { buf.push_byte(',') }
+            let ps = view.routes.context.per_server[i]
+            let (sname, acct) = ctrl_server_name_and_account(st.config, ps.server_id)
+            buf.push_str("{\"server_id\":")
+            std.json.push_str(mut buf, ps.server_id)
+            buf.push_str(",\"server_name\":")
+            std.json.push_str(mut buf, sname)
+            buf.push_str(",\"account_label\":")
+            ctrl_push_opt_str(mut buf, acct)
+            buf.push_str(",\"active_tokens\":")
+            buf.push_u64(ps.active_tokens)
+            buf.push_str(",\"suppressed_tokens\":")
+            buf.push_u64(ps.suppressed_tokens)
+            buf.push_str(",\"active_tool_count\":")
+            buf.push_u64(ps.active_tool_count)
+            buf.push_str(",\"total_tool_count\":")
+            buf.push_u64(ps.total_tool_count)
+            buf.push_byte('}')
+        }
+        buf.push_str("]},\"client_cap_warnings\":[")
+        for i in 0..cap_warnings.len() {
+            if i > 0u64 { buf.push_byte(',') }
+            let cw = cap_warnings[i]
+            buf.push_str("{\"client_slug\":")
+            std.json.push_str(mut buf, cw.client_slug)
+            buf.push_str(",\"client_label\":")
+            std.json.push_str(mut buf, cw.client_label)
+            buf.push_str(",\"limit\":")
+            buf.push_u64(cw.limit)
+            buf.push_str(",\"current_active\":")
+            buf.push_u64(cw.current_active)
+            buf.push_str(",\"severity\":")
+            std.json.push_str(mut buf, cw.severity)
+            buf.push_str(",\"message\":")
+            std.json.push_str(mut buf, cw.message)
+            buf.push_byte('}')
+        }
+        buf.push_str("],\"tools\":[")
+        for i in 0..order.len() {
+            if i > 0u64 { buf.push_byte(',') }
+            let t = view.routes.tool_list[order[i]]
+            let (sname, acct) = ctrl_server_name_and_account(st.config, t.server_id)
+            let (call_count, last_called_ms): (u64, Option<u64>) = match st.tool_usage.get_view(t.public_name) {
+                .Some(u) => (u.call_count, u.last_called_ms)
+                .None => (t.call_count, t.last_called_ms)
+            }
+            buf.push_str("{\"public_name\":")
+            std.json.push_str(mut buf, t.public_name)
+            buf.push_str(",\"server_id\":")
+            std.json.push_str(mut buf, t.server_id)
+            buf.push_str(",\"server_name\":")
+            std.json.push_str(mut buf, sname)
+            buf.push_str(",\"account_label\":")
+            ctrl_push_opt_str(mut buf, acct)
+            buf.push_str(",\"upstream_name\":")
+            std.json.push_str(mut buf, t.upstream_name)
+            buf.push_str(",\"title\":")
+            ctrl_push_opt_str(mut buf, t.title)
+            buf.push_str(",\"description\":")
+            std.json.push_str(mut buf, t.description)
+            buf.push_str(",\"enabled\":")
+            buf.push_str(if t.enabled { "true" } else { "false" })
+            buf.push_str(",\"locked_by_config\":")
+            buf.push_str(if t.locked { "true" } else { "false" })
+            buf.push_str(",\"connection_id\":")
+            buf.push_u64(t.connection_id)
+            buf.push_str(",\"schema_bytes\":")
+            buf.push_u64(t.schema_bytes)
+            buf.push_str(",\"est_tokens\":")
+            buf.push_u64(t.est_tokens)
+            buf.push_str(",\"input_schema_json\":")
+            std.json.push_str(mut buf, t.input_schema_json)
+            buf.push_str(",\"output_schema_json\":")
+            ctrl_push_opt_str(mut buf, t.output_schema_json)
+            buf.push_str(",\"annotations\":")
+            match t.annotations {
+                .Some(ann) => {
+                    buf.push_str("{\"title\":")
+                    ctrl_push_opt_str(mut buf, ann.title)
+                    buf.push_str(",\"read_only\":")
+                    ctrl_push_opt_bool(mut buf, ann.read_only_hint)
+                    buf.push_str(",\"destructive\":")
+                    ctrl_push_opt_bool(mut buf, ann.destructive_hint)
+                    buf.push_str(",\"idempotent\":")
+                    ctrl_push_opt_bool(mut buf, ann.idempotent_hint)
+                    buf.push_str(",\"open_world\":")
+                    ctrl_push_opt_bool(mut buf, ann.open_world_hint)
+                    buf.push_byte('}')
+                }
+                .None => buf.push_str("null")
+            }
+            buf.push_str(",\"call_count\":")
+            buf.push_u64(call_count)
+            buf.push_str(",\"last_called_ms\":")
+            ctrl_push_opt_u64(mut buf, last_called_ms)
+            buf.push_str(",\"schema_hash\":")
+            std.json.push_str(mut buf, t.schema_hash)
+            buf.push_str(",\"schema_changed\":")
+            buf.push_str(if t.schema_changed { "true" } else { "false" })
+            buf.push_str(",\"schema_diff\":")
+            ctrl_push_opt_str(mut buf, t.schema_diff)
+            buf.push_str(",\"llm_name_valid\":")
+            buf.push_str(if t.name_valid { "true" } else { "false" })
+            buf.push_str(",\"llm_name_warning\":")
+            ctrl_push_opt_str(mut buf, t.name_warning)
+            buf.push_byte('}')
+        }
+        buf.push_str("],\"resources\":[")
+        let r_idx: u64 = 0u64
+        for (_, rr) in view.routes.resources.entries() {
+            if r_idx > 0u64 { buf.push_byte(',') }
+            let (sname, _) = ctrl_server_name_and_account(st.config, rr.server_id)
+            buf.push_str("{\"public_uri\":")
+            std.json.push_str(mut buf, rr.public_uri)
+            buf.push_str(",\"server_id\":")
+            std.json.push_str(mut buf, rr.server_id)
+            buf.push_str(",\"server_name\":")
+            std.json.push_str(mut buf, sname)
+            buf.push_str(",\"upstream_uri\":")
+            std.json.push_str(mut buf, rr.upstream_uri)
+            buf.push_str(",\"name\":")
+            std.json.push_str(mut buf, rr.name)
+            buf.push_byte('}')
+            r_idx += 1u64
+        }
+        buf.push_str("],\"prompts\":[")
+        let p_idx: u64 = 0u64
+        for (_, pr) in view.routes.prompts.entries() {
+            if p_idx > 0u64 { buf.push_byte(',') }
+            let (sname, _) = ctrl_server_name_and_account(st.config, pr.server_id)
+            buf.push_str("{\"public_name\":")
+            std.json.push_str(mut buf, pr.public_name)
+            buf.push_str(",\"server_id\":")
+            std.json.push_str(mut buf, pr.server_id)
+            buf.push_str(",\"server_name\":")
+            std.json.push_str(mut buf, sname)
+            buf.push_str(",\"upstream_name\":")
+            std.json.push_str(mut buf, pr.upstream_name)
+            buf.push_str(",\"description\":")
+            std.json.push_str(mut buf, pr.description)
+            buf.push_byte('}')
+            p_idx += 1u64
+        }
+        buf.push_str("]}")
+        .Ok(buf.to_str() ?? "{}")
     }
-    buf.push_str("],\"resources\":[")
-    let r_idx: u64 = 0u64
-    for (_, rr) in built.routes.resources.entries() {
-        if r_idx > 0u64 { buf.push_byte(',') }
-        let (sname, _) = ctrl_server_name_and_account(cfg, rr.server_id)
-        buf.push_str("{\"public_uri\":")
-        std.json.push_str(mut buf, rr.public_uri)
-        buf.push_str(",\"server_id\":")
-        std.json.push_str(mut buf, rr.server_id)
-        buf.push_str(",\"server_name\":")
-        std.json.push_str(mut buf, sname)
-        buf.push_str(",\"upstream_uri\":")
-        std.json.push_str(mut buf, rr.upstream_uri)
-        buf.push_str(",\"name\":")
-        std.json.push_str(mut buf, rr.name)
-        buf.push_byte('}')
-        r_idx += 1u64
+    match encoded {
+        .Ok(json) => ctrl_ok_raw(json)
+        .Err(msg) => ctrl_err("not_found", msg)
     }
-    buf.push_str("],\"prompts\":[")
-    let p_idx: u64 = 0u64
-    for (_, pr) in built.routes.prompts.entries() {
-        if p_idx > 0u64 { buf.push_byte(',') }
-        let (sname, _) = ctrl_server_name_and_account(cfg, pr.server_id)
-        buf.push_str("{\"public_name\":")
-        std.json.push_str(mut buf, pr.public_name)
-        buf.push_str(",\"server_id\":")
-        std.json.push_str(mut buf, pr.server_id)
-        buf.push_str(",\"server_name\":")
-        std.json.push_str(mut buf, sname)
-        buf.push_str(",\"upstream_name\":")
-        std.json.push_str(mut buf, pr.upstream_name)
-        buf.push_str(",\"description\":")
-        std.json.push_str(mut buf, pr.description)
-        buf.push_byte('}')
-        p_idx += 1u64
-    }
-    buf.push_str("]}")
-    ctrl_ok_raw(buf.to_str() ?? "{}")
 }
 
 priv fn rpc_toggle_tool(
@@ -3131,7 +3162,7 @@ priv fn rpc_list_profiles(eng: GatewayEngine) -> str {
         buf.push_str("{\"default_profile\":")
         std.json.push_str(mut buf, ctrl_effective_default_profile_name(st.config))
         buf.push_str(",\"profiles\":")
-        ctrl_push_all_profiles(mut buf, st)
+        ctrl_push_all_profiles(mut buf, mut st)
         buf.push_byte('}')
     }
     ctrl_ok_raw(buf.to_str() ?? "{}")
@@ -3203,7 +3234,7 @@ priv fn rpc_upsert_profile(
     let buf = std.bytes.Bytes.new()
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         buf.push_str("{\"profile\":")
-        ctrl_push_profile_dto(mut buf, st, prof, false, dyn_toks)
+        ctrl_push_profile_dto(mut buf, mut st, prof, false, dyn_toks)
         buf.push_str(",\"undo_label\":")
         std.json.push_str(mut buf, undo_label)
         buf.push_byte('}')
@@ -3850,15 +3881,10 @@ pub fn dispatch_control_rpc(
 
 /// Builds the lightweight JSON payload consumed by the native macOS `NSPopover`.
 pub fn build_popover_state_json(eng: GatewayEngine) -> str {
-    let snap = eng.snapshot_for_http()
+    let snap = eng.snapshot_meta()
     let attention = ctrl_collect_attention_items(snap)
-    let recent_err: Option<str> = .None
-    for tr in snap.traffic {
-        if tr.status != .Ok {
-            let em = tr.error_message ?? tr.response_preview
-            recent_err = .Some("${tr.target}: ${truncate_utf8(em, 120u64)}")
-            break
-        }
+    let recent_err = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        st.traffic.latest_error_summary()
     }
     let buf = std.bytes.Bytes.new()
     buf.push_str("{\"listening\":")
@@ -3929,7 +3955,7 @@ pub fn build_popover_state_json(eng: GatewayEngine) -> str {
 
 /// Builds the `"state_changed"` push event JSON envelope emitted over WKWebView and `--web` SSE.
 pub fn build_state_changed_event_json(eng: GatewayEngine) -> str {
-    let snap = eng.snapshot_for_http()
+    let snap = eng.snapshot_meta()
     let attention = ctrl_collect_attention_items(snap)
     let buf = std.bytes.Bytes.new()
     buf.push_str("{\"event\":\"state_changed\",\"payload\":{\"revision\":")
@@ -3979,7 +4005,7 @@ priv fn ctrl_rpc_worker_loop(
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
     provide {
         tls.awslc.Live,
-        SafeHttpClientFetch,
+        SafePooledHttpClient,
     } {
         let cap: u64 = 65536u64
         let raw = std.buf.filled<u8>(cap, 0u8)
@@ -4023,7 +4049,8 @@ priv fn ctrl_push_worker_loop(
     eng: GatewayEngine,
 ) needs { std.sys.Clock, DaemonIpcSys, WebViewSys } {
     let sub = eng.subscribe_events(64u64)
-    let last_rev: u64 = 0u64
+    let last_ui_rev: u64 = 0u64
+    let last_ev_rev: u64 = 0u64
     let last_activity_seq: u64 = 0u64
     let prev_oauth_sig: Map<str, str> = Map.new()
 
@@ -4056,69 +4083,78 @@ priv fn ctrl_push_worker_loop(
             break
         }
 
-        let cur_rev = std.sync.Shared.with_mutex(eng.state) { mut st => st.revision + st.event_revision }
-        if cur_rev == last_rev {
+        let (cur_ui_rev, cur_ev_rev) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+            (st.ui_state_revision, st.event_revision)
+        }
+        if cur_ui_rev == last_ui_rev && cur_ev_rev == last_ev_rev {
             continue
         }
-        last_rev = cur_rev
+        let ui_changed = cur_ui_rev != last_ui_rev
+        last_ui_rev = cur_ui_rev
+        last_ev_rev = cur_ev_rev
 
-        // 1. Always refresh lightweight native NSPopover state.
-        let pop_json = build_popover_state_json(eng)
-        let pop_b: [u8] = pop_json
-        let _ = WebViewSys.update_popover(pop_b)
+        if ui_changed {
+            // 1. Always refresh lightweight native NSPopover state on real UI/state changes.
+            let pop_json = build_popover_state_json(eng)
+            let pop_b: [u8] = pop_json
+            let _ = WebViewSys.update_popover(pop_b)
+        }
 
         // 2. Push events to WKWebView only when window is open.
         if WebViewSys.is_open() != 0i32 {
-            let st_ev = build_state_changed_event_json(eng)
-            let st_b: [u8] = st_ev
-            let _ = WebViewSys.emit_event(st_b)
+            if ui_changed {
+                let st_ev = build_state_changed_event_json(eng)
+                let st_b: [u8] = st_ev
+                let _ = WebViewSys.emit_event(st_b)
 
+                // Emit oauth_update events when any server's auth status or auth_url transitions.
+                let snap = eng.snapshot_meta()
+                for s in snap.config.servers {
+                    let st_k = match snap.statuses.get_view(s.id) {
+                        .Some(v) => ctrl_status_kind_str(v.to_owned())
+                        .None => "stopped"
+                    }
+                    let auth_v: ServerAuthInfo = match snap.auth.get_view(s.id) {
+                        .Some(a) => a.to_owned()
+                        .None => ServerAuthInfo {}
+                    }
+                    let auth_k = ctrl_auth_status_str(auth_v.status)
+                    let aurl: Option<str> = match auth_v.status {
+                        .Authorizing { auth_url } if !auth_url.is_empty() => .Some(auth_url)
+                        _ => .None
+                    }
+                    let sig = "$st_k|$auth_k|${aurl ?? ""}|${auth_v.last_error ?? ""}"
+                    let changed = match prev_oauth_sig.get_view(s.id) {
+                        .Some(old) => old != sig
+                        .None => auth_v.kind == .OAuth && (auth_k == "authorizing" || auth_k == "needs_auth" || auth_k == "authenticated")
+                    }
+                    if changed {
+                        prev_oauth_sig.insert(s.id.clone(), sig)
+                        let eb = std.bytes.Bytes.new()
+                        eb.push_str("{\"event\":\"oauth_update\",\"payload\":{\"server_id\":")
+                        std.json.push_str(mut eb, s.id)
+                        eb.push_str(",\"status\":")
+                        std.json.push_str(mut eb, st_k)
+                        eb.push_str(",\"auth_status\":")
+                        std.json.push_str(mut eb, auth_k)
+                        eb.push_str(",\"auth_url\":")
+                        ctrl_push_opt_str(mut eb, aurl)
+                        eb.push_str(",\"message\":")
+                        ctrl_push_opt_str(mut eb, auth_v.last_error)
+                        eb.push_str("}}")
+                        if (try eb.to_str()) is .Ok(ev_s) {
+                            let ev_bytes: [u8] = ev_s
+                            let _ = WebViewSys.emit_event(ev_bytes)
+                        }
+                    }
+                }
+            }
+
+            // Always stream incremental activity deltas without triggering refreshAll().
             if build_activity_delta_event_json(eng, last_activity_seq) is .Some((new_seq, act_ev)) {
                 last_activity_seq = new_seq
                 let act_b: [u8] = act_ev
                 let _ = WebViewSys.emit_event(act_b)
-            }
-
-            // Emit oauth_update events when any server's auth status or auth_url transitions.
-            let snap = eng.snapshot_for_http()
-            for s in snap.config.servers {
-                let st_k = match snap.statuses.get_view(s.id) {
-                    .Some(v) => ctrl_status_kind_str(v.to_owned())
-                    .None => "stopped"
-                }
-                let auth_v: ServerAuthInfo = match snap.auth.get_view(s.id) {
-                    .Some(a) => a.to_owned()
-                    .None => ServerAuthInfo {}
-                }
-                let auth_k = ctrl_auth_status_str(auth_v.status)
-                let aurl: Option<str> = match auth_v.status {
-                    .Authorizing { auth_url } if !auth_url.is_empty() => .Some(auth_url)
-                    _ => .None
-                }
-                let sig = "$st_k|$auth_k|${aurl ?? ""}|${auth_v.last_error ?? ""}"
-                let changed = match prev_oauth_sig.get_view(s.id) {
-                    .Some(old) => old != sig
-                    .None => auth_v.kind == .OAuth && (auth_k == "authorizing" || auth_k == "needs_auth" || auth_k == "authenticated")
-                }
-                if changed {
-                    prev_oauth_sig.insert(s.id.clone(), sig)
-                    let eb = std.bytes.Bytes.new()
-                    eb.push_str("{\"event\":\"oauth_update\",\"payload\":{\"server_id\":")
-                    std.json.push_str(mut eb, s.id)
-                    eb.push_str(",\"status\":")
-                    std.json.push_str(mut eb, st_k)
-                    eb.push_str(",\"auth_status\":")
-                    std.json.push_str(mut eb, auth_k)
-                    eb.push_str(",\"auth_url\":")
-                    ctrl_push_opt_str(mut eb, aurl)
-                    eb.push_str(",\"message\":")
-                    ctrl_push_opt_str(mut eb, auth_v.last_error)
-                    eb.push_str("}}")
-                    if (try eb.to_str()) is .Ok(ev_s) {
-                        let ev_bytes: [u8] = ev_s
-                        let _ = WebViewSys.emit_event(ev_bytes)
-                    }
-                }
             }
         }
     }

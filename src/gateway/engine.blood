@@ -113,6 +113,12 @@ pub struct ConfigUndoEntry {
 }
 
 /// Core mutable gateway state protected by a `Mutex`.
+pub struct ResolvedHttpClientTemplate {
+    pub endpoint_url: str
+    pub headers: Map<str, str>
+    pub static_bearer: Option<str>
+}
+
 pub struct GatewayState {
     // Desktop discovery shares the watch worker so external edits and queued
     // connection attempts are serialized. Headless callers connect inline.
@@ -140,9 +146,11 @@ pub struct GatewayState {
     pub stderr_tails: Map<str, str> = Map.new()
     pub protocol_versions: Map<str, str> = Map.new()
     pub last_connection_id: u64 = 0u64
-    pub http_clients: Map<str, mcp.http.Client> = Map.new()
-    pub http_checked_out: Map<str, u64> = Map.new()
+    pub http_clients: Map<str, Vec<mcp.http.Client>> = Map.new()
+    pub http_in_flight: Map<str, u64> = Map.new()
     pub http_retired_clients: Vec<mcp.http.Client> = []
+    pub http_resolved_configs: Map<str, ResolvedHttpClientTemplate> = Map.new()
+    pub profile_cache: Map<str, CachedProfileView> = Map.new()
     pub mocks: Map<str, MockServerDef> = Map.new()
     pub traffic: TrafficRing
     pub debug: DebugRing
@@ -155,6 +163,8 @@ pub struct GatewayState {
     pub catalog_revision: u64 = 1u64
     /// Monotonic event revision incremented on every state change for push wake listeners.
     pub event_revision: u64 = 1u64
+    /// Monotonic UI/state revision (excludes ordinary successful tool calls to prevent refreshAll storms).
+    pub ui_state_revision: u64 = 1u64
     pub client_sessions: Map<str, ClientSession> = Map.new()
     pub tool_usage: Map<str, ToolUsageStats> = Map.new()
     pub approved_tool_hashes: Map<str, ApprovedToolSchema> = Map.new()
@@ -268,6 +278,7 @@ pub fn RouteTable.clone_val(r: RouteTable) -> RouteTable {
         resource_template_servers: r.resource_template_servers.clone()
         context: r.context.clone()
         aggregated_instructions: r.aggregated_instructions.clone()
+        schema_changed_tools: r.schema_changed_tools.clone()
     }
 }
 
@@ -349,9 +360,11 @@ pub fn GatewayState.new(move config: GatewayConfig, config_path: Option<str>) ->
 priv fn publish_catalog(mut st: GatewayState, move built: BuiltCatalog) {
     st.routes = built.routes
     st.pending_catalog = .Some(built.catalog)
+    st.profile_cache.clear()
     st.catalog_revision += 1
     st.revision += 1
     st.event_revision += 1
+    st.ui_state_revision += 1
 }
 
 // The downstream bridge owns its catalog. Transfer the validated snapshot once
@@ -432,6 +445,7 @@ priv fn eng_rebuild_catalog_checked(mut st: GatewayState, context: str) -> bool 
             st.last_reload_error = .Some(redact_and_bound(msg))
             st.revision += 1
             st.event_revision += 1
+            st.ui_state_revision += 1
             if st.debug.enabled {
                 let _ = st.debug.record("catalog", "catalog.rebuild", context, "error", DebugSample {}, msg)
             }
@@ -471,9 +485,36 @@ priv fn eng_clear_diagnostic(mut st: GatewayState, server_id: str) {
     }
 }
 
+pub const HTTP_CLIENT_POOL_MAX_PER_SERVER: u64 = 4u64
+
+priv fn eng_has_http_client(st: GatewayState, server_id: str) -> bool {
+    if st.http_clients.get_view(server_id) is .Some(pool) && !pool.is_empty() {
+        return true
+    }
+    match st.http_in_flight.get_view(server_id) {
+        .Some(n) => n > 0u64
+        .None => false
+    }
+}
+
+priv fn eng_store_initial_http_client(mut st: GatewayState, server_id: str, move hc: mcp.http.Client) {
+    eng_retire_http_client(mut st, server_id)
+    let pool: Vec<mcp.http.Client> = []
+    pool.push(move hc)
+    st.http_clients.insert(server_id.clone(), move pool)
+}
+
 priv fn eng_retire_http_client(mut st: GatewayState, server_id: str) {
-    if st.http_clients.remove(server_id) is .Some(hc) {
-        st.http_retired_clients.push(move hc)
+    let _ = st.http_in_flight.remove(server_id)
+    let _ = st.http_resolved_configs.remove(server_id)
+    if st.http_clients.remove(server_id) is .Some(pool) {
+        while !pool.is_empty() {
+            if (try pool.pop()) is .Ok(hc) {
+                st.http_retired_clients.push(move hc)
+            } else {
+                break
+            }
+        }
     }
 }
 
@@ -542,10 +583,11 @@ pub fn GatewayEngine.event_revision(eng: GatewayEngine) -> u64 {
     std.sync.Shared.with_mutex(eng.state) { mut st => st.event_revision }
 }
 
-/// Increments `event_revision` and wakes all registered listeners outside the state lock.
+/// Increments `event_revision` and `ui_state_revision` and wakes all registered listeners outside the state lock.
 pub fn GatewayEngine.notify_change(eng: GatewayEngine) {
     let rev = std.sync.Shared.with_mutex(eng.state) { mut st =>
         st.event_revision += 1
+        st.ui_state_revision += 1
         st.event_revision
     }
     eng_notify_wake_hub(eng.wake_hub, rev)
@@ -568,6 +610,7 @@ pub fn GatewayEngine.enable_desktop_worker(eng: GatewayEngine) {
         }
         st.revision += 1
         st.event_revision += 1
+        st.ui_state_revision += 1
         st.event_revision
     }
     eng_notify_wake_hub(eng.wake_hub, rev)
@@ -622,6 +665,7 @@ pub fn GatewayEngine.record_client_session(
         })
         st.revision += 1
         st.event_revision += 1
+        st.ui_state_revision += 1
         st.event_revision
     }
     eng_notify_wake_hub(eng.wake_hub, rev)
@@ -654,6 +698,7 @@ pub fn GatewayEngine.remove_client_session(eng: GatewayEngine, session_id: str) 
         if st.client_sessions.remove(session_id).is_some() {
             st.revision += 1
             st.event_revision += 1
+            st.ui_state_revision += 1
             .Some(st.event_revision)
         } else {
             .None
@@ -798,7 +843,8 @@ pub fn GatewayEngine.flush_pending_oauth_saves(eng: GatewayEngine) needs { std.s
     }
 }
 
-/// Increments per-tool call count and last-called timestamp in `GatewayState` and active `RouteTable`.
+/// Increments per-tool call count and last-called timestamp in O(1) without scanning `tool_list`
+/// or invalidating `profile_cache`.
 pub fn GatewayEngine.record_tool_usage(eng: GatewayEngine, public_name: str, called_ms: u64) {
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         let next_cnt: u64 = match st.tool_usage.get_view(public_name) {
@@ -812,13 +858,6 @@ pub fn GatewayEngine.record_tool_usage(eng: GatewayEngine, public_name: str, cal
         let _ = st.routes.tools.modify(public_name) { mut tr =>
             tr.call_count = next_cnt
             tr.last_called_ms = .Some(called_ms)
-        }
-        for tr in mut st.routes.tool_list {
-            if tr.public_name == public_name {
-                tr.call_count = next_cnt
-                tr.last_called_ms = .Some(called_ms)
-                break
-            }
         }
     }
 }
@@ -1389,6 +1428,54 @@ pub fn GatewayEngine.snapshot(eng: GatewayEngine) -> GatewaySnapshot needs { std
     eng.refresh_rss()
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         build_snapshot_from_state(st)
+    }
+}
+
+priv fn build_light_snapshot_from_state(st: GatewayState, include_traffic: bool = false) -> GatewaySnapshot {
+    let total_srv_rss: u64 = 0
+    for (_, m) in st.metrics.entries() {
+        if m.rss_kb is .Some(kb) {
+            total_srv_rss = total_srv_rss + kb
+        }
+    }
+    GatewaySnapshot {
+        config: st.config.clone_val()
+        config_path: st.config_path.clone()
+        statuses: clone_status_map(st.statuses)
+        auth: clone_auth_map(st.auth)
+        metrics: clone_metrics_map(st.metrics)
+        routes: RouteTable {
+            context: st.routes.context.clone()
+            aggregated_instructions: st.routes.aggregated_instructions.clone()
+            schema_changed_tools: st.routes.schema_changed_tools.clone()
+        }
+        traffic: if include_traffic { st.traffic.snapshot_newest_first() } else { [] }
+        stderr_tails: clone_str_map(st.stderr_tails)
+        protocol_versions: clone_str_map(st.protocol_versions)
+        gateway_rss_kb: st.gateway_rss_kb
+        peak_rss_kb: st.peak_rss_kb
+        total_server_rss_kb: total_srv_rss
+        debug_enabled: st.debug.enabled
+        revision: st.revision
+        catalog_revision: st.catalog_revision
+        connecting: st.connecting
+        listener_error: st.listener_error.clone()
+        retrying_port: st.retrying_port
+        last_reload_error: st.last_reload_error.clone()
+        listening: st.listening
+        listener: st.listener.clone()
+        bound_port: st.bound_port
+        started_at_ms: st.started_at_ms
+        diagnostics: eng_clone_diagnostics_map(st.diagnostics)
+        client_sessions: eng_clone_client_sessions(st.client_sessions)
+        event_revision: st.event_revision
+    }
+}
+
+/// Takes a lightweight metadata `GatewaySnapshot` without cloning `routes.tools` or `routes.tool_list`.
+pub fn GatewayEngine.snapshot_meta(eng: GatewayEngine, include_traffic: bool = false) -> GatewaySnapshot {
+    std.sync.Shared.with_mutex(eng.state) { mut st =>
+        build_light_snapshot_from_state(st, include_traffic)
     }
 }
 

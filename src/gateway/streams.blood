@@ -12,7 +12,7 @@ pub enum GatewayStream {
     Listen { sid: u64, profile: Option<str> = .None }
     Discovery { request: mcp.http.Request, deadline: u64, profile: Option<str> = .None }
     Call { sid: u64, profile: Option<str> = .None }
-    ControlEvents { last_rev: u64, last_activity_seq: u64 }
+    ControlEvents { last_ui_rev: u64, last_ev_rev: u64, last_activity_seq: u64 }
     Flushing
 }
 
@@ -444,7 +444,7 @@ priv fn strm_worker_loop(
     let DispatchWorkerBoot { eng: we, bridge: wbr, rx: wrx, waker: ww, in_flight: wif, cancels: wcs, progress_queues: wpqs } = move b
     provide {
         tls.awslc.Live,
-        SafeHttpClientFetch,
+        SafePooledHttpClient,
     } {
         loop {
             let next_job = wrx.with { c => try c.recv() }
@@ -770,10 +770,8 @@ pub layer GatewayStreamsAsync(
                 debug_flag: move dbg_copy
                 wake_hub: move wake_copy
             }
-            let (cur_rev, latest_seq) = std.sync.Shared.with_mutex(eng_state) { mut st =>
-                let items = st.traffic.snapshot_newest_first()
-                let seq = if items.is_empty() { 0u64 } else { items[0].seq }
-                (st.revision + st.event_revision, seq)
+            let (cur_ui_rev, cur_ev_rev, latest_seq) = std.sync.Shared.with_mutex(eng_state) { mut st =>
+                (st.ui_state_revision, st.event_revision, st.traffic.latest_seq())
             }
             let init_ev = build_state_changed_event_json(eng)
             eng.release()
@@ -781,7 +779,7 @@ pub layer GatewayStreamsAsync(
             http.SseWriter.from_response(mut tx, move rw).finish()
             tx.push_str("data: $init_ev\n\n")
             std.sync.Shared.with_mutex(bridge) { mut br =>
-                br.streams.insert(id, .ControlEvents { last_rev: cur_rev, last_activity_seq: latest_seq })
+                br.streams.insert(id, .ControlEvents { last_ui_rev: cur_ui_rev, last_ev_rev: cur_ev_rev, last_activity_seq: latest_seq })
             }
             return .StartSse { config: http.SseConfig { heartbeat_ms: 15000u64, max_queue_bytes: 1_048_576u64 } }
         }
@@ -1137,15 +1135,19 @@ priv fn pump_gateway_streams(
 ) needs { std.sys.Net, std.sys.Poll } {
     let debug = eng.is_debug_enabled()
     let starting = eng.sync_http_catalog(bridge, debug)
-    let cur_ev_rev = std.sync.Shared.with_mutex(eng.state) { mut st => st.revision + st.event_revision }
+    let (cur_ui_rev, cur_ev_rev) = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        (st.ui_state_revision, st.event_revision)
+    }
     let waits: Vec<u64> = []
-    let ctrl_ids: Vec<(http.ConnId, u64, u64)> = []
+    let ctrl_ids: Vec<(http.ConnId, bool, u64)> = []
     std.sync.Shared.with_mutex(bridge) { mut br =>
         let ids: Vec<http.ConnId> = []
         for (id, stream) in br.streams.entries() {
-            if stream is .ControlEvents { last_rev, last_activity_seq } {
-                if cur_ev_rev != last_rev {
-                    ctrl_ids.push((id, last_rev, last_activity_seq))
+            if stream is .ControlEvents { last_ui_rev, last_ev_rev, last_activity_seq } {
+                let ui_changed = cur_ui_rev != last_ui_rev
+                let ev_changed = cur_ev_rev != last_ev_rev
+                if ui_changed || ev_changed {
+                    ctrl_ids.push((id, ui_changed, last_activity_seq))
                 }
                 continue
             }
@@ -1180,19 +1182,27 @@ priv fn pump_gateway_streams(
     }
     // Push `--web` control SSE updates without holding bridge lock while reading engine state.
     if !ctrl_ids.is_empty() {
-        let state_ev = build_state_changed_event_json(eng)
-        for (cid, _, last_seq) in ctrl_ids {
+        let any_ui_changed = false
+        for (_, ui_c, _) in ctrl_ids {
+            if ui_c { any_ui_changed = true; break }
+        }
+        let state_ev = if any_ui_changed { build_state_changed_event_json(eng) } else { "" }
+        for (cid, ui_changed, last_seq) in ctrl_ids {
             let frame_buf = std.bytes.Bytes.new()
-            frame_buf.push_str("data: $state_ev\n\n")
+            if ui_changed {
+                frame_buf.push_str("data: $state_ev\n\n")
+            }
             let next_seq = last_seq
             if build_activity_delta_event_json(eng, last_seq) is .Some((ns, act_ev)) {
                 next_seq = ns
                 frame_buf.push_str("data: $act_ev\n\n")
             }
-            let _ = reactor.push_sse_raw_sockets(transport, cid, frame_buf.view_of(), now)
+            if !frame_buf.is_empty() {
+                let _ = reactor.push_sse_raw_sockets(transport, cid, frame_buf.view_of(), now)
+            }
             std.sync.Shared.with_mutex(bridge) { mut br =>
                 if br.streams.contains(cid) {
-                    br.streams.insert(cid, .ControlEvents { last_rev: cur_ev_rev, last_activity_seq: next_seq })
+                    br.streams.insert(cid, .ControlEvents { last_ui_rev: cur_ui_rev, last_ev_rev: cur_ev_rev, last_activity_seq: next_seq })
                 }
             }
         }

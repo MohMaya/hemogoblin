@@ -374,6 +374,14 @@ pub struct ResourceTemplateRoute {
     pub upstream_prefix: str
 }
 
+/// Lightweight notice for tools blocked by an unapproved schema/description change.
+@derive(Eq, Show)
+pub struct SchemaChangedNotice {
+    pub public_name: str
+    pub server_id: str
+    pub schema_diff: Option<str> = .None
+}
+
 /// Complete resolved route table backing both HTTP and stdio gateway endpoints.
 pub struct RouteTable {
     pub tools: Map<str, ToolRoute> = Map.new()
@@ -383,6 +391,7 @@ pub struct RouteTable {
     pub resource_template_servers: Vec<ResourceTemplateRoute> = []
     pub context: ContextReport = ContextReport {}
     pub aggregated_instructions: Option<str> = .None
+    pub schema_changed_tools: Vec<SchemaChangedNotice> = []
 }
 
 /// Result of compiling gateway config + discovered server inventories into routes and an `mcp.Catalog`.
@@ -450,13 +459,13 @@ pub fn build_route_table(
     build_route_table_with_state(cfg, inventories, Map.new(), Map.new())?
 }
 
-/// Builds `RouteTable` and `mcp.Catalog` with rug-pull schema hash comparison and per-tool usage stats.
-pub fn build_route_table_with_state(
+priv fn build_route_table_inner(
     cfg: GatewayConfig,
     inventories: Map<str, ServerInventory>,
     approved_hashes: Map<str, ApprovedToolSchema>,
     tool_usage: Map<str, ToolUsageStats>,
-) -> BuiltCatalog fails { mcp.Error } {
+    include_catalog: bool,
+) -> (RouteTable, Option<mcp.Catalog>) fails { mcp.Error } {
     let routes = RouteTable {}
     let used_tools: Map<str, bool> = Map.new()
     let used_prompts: Map<str, bool> = Map.new()
@@ -530,11 +539,19 @@ pub fn build_route_table_with_state(
                     routes.context.total_saved_tokens = routes.context.total_saved_tokens + est_tokens
                 }
 
+                if schema_changed {
+                    routes.schema_changed_tools.push(SchemaChangedNotice {
+                        public_name: public_name.clone()
+                        server_id: srv.id.clone()
+                        schema_diff: schema_diff.clone()
+                    })
+                }
+
                 let tr = ToolRoute {
                     public_name: public_name.clone()
                     server_id: srv.id.clone()
-                    upstream_name: raw_name.clone()
-                    description: desc.clone()
+                    upstream_name: raw_name
+                    description: desc
                     enabled: allowed
                     locked: locked || !srv.enabled
                     connection_id: inv.connection_id
@@ -555,7 +572,7 @@ pub fn build_route_table_with_state(
                 routes.tools.insert(public_name.clone(), tr.clone())
                 routes.tool_list.push(move tr)
 
-                if allowed && !schema_changed {
+                if include_catalog && allowed && !schema_changed {
                     let rebuilt = mcp.Tool {
                         name: public_name
                         title: tool.title.clone()
@@ -585,15 +602,17 @@ pub fn build_route_table_with_state(
                             upstream_uri: res.uri.clone()
                             name: res.name.clone()
                         })
-                        let rebuilt_res = mcp.Resource {
-                            uri: pub_uri
-                            name: res.name.clone()
-                            title: res.title.clone()
-                            description: res.description.clone()
-                            mime_type: res.mime_type.clone()
-                            size: res.size
+                        if include_catalog {
+                            let rebuilt_res = mcp.Resource {
+                                uri: pub_uri
+                                name: res.name.clone()
+                                title: res.title.clone()
+                                description: res.description.clone()
+                                mime_type: res.mime_type.clone()
+                                size: res.size
+                            }
+                            catalog_resources.push(move rebuilt_res)
                         }
-                        catalog_resources.push(move rebuilt_res)
                     }
                 }
 
@@ -628,14 +647,16 @@ pub fn build_route_table_with_state(
                             server_id: srv.id.clone()
                             upstream_prefix: up_prefix
                         })
-                        let rebuilt_tmpl = mcp.Resource.Template {
-                            uri_template: pub_tmpl
-                            name: tmpl.name.clone()
-                            title: tmpl.title.clone()
-                            description: tmpl.description.clone()
-                            mime_type: tmpl.mime_type.clone()
+                        if include_catalog {
+                            let rebuilt_tmpl = mcp.Resource.Template {
+                                uri_template: pub_tmpl
+                                name: tmpl.name.clone()
+                                title: tmpl.title.clone()
+                                description: tmpl.description.clone()
+                                mime_type: tmpl.mime_type.clone()
+                            }
+                            catalog_templates.push(move rebuilt_tmpl)
                         }
-                        catalog_templates.push(move rebuilt_tmpl)
                     }
                 }
 
@@ -650,13 +671,15 @@ pub fn build_route_table_with_state(
                             upstream_name: pr.name.clone()
                             description: pr.description.clone() ?? ""
                         })
-                        let rebuilt_pr = mcp.Prompt {
-                            name: public_name
-                            title: pr.title.clone()
-                            description: pr.description.clone()
-                            arguments: pr.arguments.clone()
+                        if include_catalog {
+                            let rebuilt_pr = mcp.Prompt {
+                                name: public_name
+                                title: pr.title.clone()
+                                description: pr.description.clone()
+                                arguments: pr.arguments.clone()
+                            }
+                            catalog_prompts.push(move rebuilt_pr)
                         }
-                        catalog_prompts.push(move rebuilt_pr)
                     }
                 }
             }
@@ -666,6 +689,10 @@ pub fn build_route_table_with_state(
 
     if !instruction_parts.is_empty() {
         routes.aggregated_instructions = .Some(std.text.join(instruction_parts, "\n\n"))
+    }
+
+    if !include_catalog {
+        return (routes, .None)
     }
 
     let resource_src: mcp.Resource.Source = if catalog_resources.is_empty() && catalog_templates.is_empty() {
@@ -685,6 +712,33 @@ pub fn build_route_table_with_state(
         resource_templates: catalog_templates
         prompts: prompt_src
     )?
+    (routes, .Some(catalog))
+}
+
+/// Builds `RouteTable` without constructing an `mcp.Catalog` (for cached profile views, search, and UI DTOs).
+pub fn build_routes_only_with_state(
+    cfg: GatewayConfig,
+    inventories: Map<str, ServerInventory>,
+    approved_hashes: Map<str, ApprovedToolSchema>,
+    tool_usage: Map<str, ToolUsageStats>,
+) -> RouteTable {
+    match try build_route_table_inner(cfg, inventories, approved_hashes, tool_usage, false) {
+        .Ok((routes, _)) => routes
+        .Err(_) => RouteTable {}
+    }
+}
+
+/// Builds `RouteTable` and `mcp.Catalog` with rug-pull schema hash comparison and per-tool usage stats.
+pub fn build_route_table_with_state(
+    cfg: GatewayConfig,
+    inventories: Map<str, ServerInventory>,
+    approved_hashes: Map<str, ApprovedToolSchema>,
+    tool_usage: Map<str, ToolUsageStats>,
+) -> BuiltCatalog fails { mcp.Error } {
+    let (routes, cat_opt) = build_route_table_inner(cfg, inventories, approved_hashes, tool_usage, true)?
+    let .Some(catalog) = cat_opt else {
+        fail mcp.Error { kind: .InvalidConfig, message: "missing catalog from route table build" }
+    }
     BuiltCatalog { routes, catalog }
 }
 

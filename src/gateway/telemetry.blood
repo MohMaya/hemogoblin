@@ -481,6 +481,45 @@ pub fn TrafficRing.snapshot_newest_first(r: TrafficRing) -> Vec<TrafficEntry> {
     out
 }
 
+/// Returns the newest recorded sequence number without cloning entries.
+pub fn TrafficRing.latest_seq(r: TrafficRing) -> u64 {
+    if r.items.is_empty() {
+        return 0u64
+    }
+    match r.items.get(r.items.len() - 1u64) {
+        .Some(entry) => entry.seq
+        .None => 0u64
+    }
+}
+
+/// Counts non-`.Ok` entries in place without cloning `TrafficEntry` payloads.
+pub fn TrafficRing.error_count(r: TrafficRing) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..r.items.len() {
+        if r.items.get(i) is .Some(entry) && entry.status != .Ok {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Returns a bounded summary of the most recent non-`.Ok` entry without cloning the ring.
+pub fn TrafficRing.latest_error_summary(r: TrafficRing) -> Option<str> {
+    let i = r.items.len()
+    while i > 0 {
+        i = i - 1
+        if r.items.get(i) is .Some(entry) && entry.status != .Ok {
+            let em: str = match entry.error_message {
+                .Some(msg) => msg.clone()
+                .None => entry.response_preview.clone()
+            }
+            let target = entry.target.clone()
+            return .Some("$target: ${truncate_utf8(em, 120u64)}")
+        }
+    }
+    .None
+}
+
 /// Per-server latency, call, byte, and memory telemetry.
 pub struct ServerMetrics {
     pub total_calls: u64 = 0u64
