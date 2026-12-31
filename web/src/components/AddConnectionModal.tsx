@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
+  deriveAccountToolPrefix,
   formatAuthHint,
   formatCategoryLabel,
   formatLatencyUs,
@@ -52,6 +53,7 @@ export function AddConnectionModal() {
   const [catSearch, setCatSearch] = useState('');
   const [catCategory, setCatCategory] = useState<'all' | CatalogCategory>('all');
   const [selectedCatalog, setSelectedCatalog] = useState<CatalogConnector | null>(null);
+  const [catalogAccountLabel, setCatalogAccountLabel] = useState('');
   const [catalogFolder, setCatalogFolder] = useState('');
   const [catalogApiKey, setCatalogApiKey] = useState('');
   const [catalogBusy, setCatalogBusy] = useState<string | null>(null);
@@ -83,6 +85,7 @@ export function AddConnectionModal() {
     if (addModalOpen) {
       setTab(addModalTab);
       setSelectedCatalog(null);
+      setCatalogAccountLabel('');
       setCatalogFolder('');
       setCatalogApiKey('');
       setCustomError(null);
@@ -212,9 +215,18 @@ export function AddConnectionModal() {
     }
   };
 
-  const handleCatalogAdd = async (connector: CatalogConnector, chosenFolder?: string, apiKey?: string) => {
+  const handleCatalogAdd = async (
+    connector: CatalogConnector,
+    chosenFolder?: string,
+    apiKey?: string,
+    acctLabel?: string,
+  ) => {
     setCatalogBusy(connector.slug);
     try {
+      const cleanLabel = acctLabel?.trim() || '';
+      const derivedPrefix = cleanLabel
+        ? deriveAccountToolPrefix(connector.name, cleanLabel, connector.slug)
+        : null;
       let transport: ServerTransportInput;
       if (connector.transport_kind === 'http') {
         transport = {
@@ -249,14 +261,17 @@ export function AddConnectionModal() {
       }
       const res = await rpc.call('add_server', {
         name: connector.name,
+        account: cleanLabel || null,
+        prefix: derivedPrefix,
         transport,
         start_oauth: connector.auth_hint === 'oauth',
       });
       await refreshAll();
+      const addedTitle = cleanLabel ? `${connector.name} · ${cleanLabel}` : connector.name;
       showToast(
         connector.auth_hint === 'oauth'
-          ? `Added ${connector.name} — finish sign-in in your browser`
-          : `Added ${connector.name}`,
+          ? `Added ${addedTitle} — finish sign-in in your browser`
+          : `Added ${addedTitle}`,
         { tone: 'ok', undoAvailable: true },
       );
       closeAddModal();
@@ -467,6 +482,48 @@ export function AddConnectionModal() {
                   </Button>
                 </div>
 
+                <div>
+                  <label
+                    htmlFor="catalog-account-input"
+                    className="mb-1 block text-[12px] font-medium text-ink-secondary"
+                  >
+                    Account label {selectedCatalog.already_configured ? '(recommended)' : '(optional)'}
+                  </label>
+                  <input
+                    id="catalog-account-input"
+                    type="text"
+                    autoFocus={selectedCatalog.already_configured}
+                    value={catalogAccountLabel}
+                    onChange={(ev) => setCatalogAccountLabel(ev.target.value)}
+                    onKeyDown={(ev) => {
+                      if (ev.key === 'Enter' && !selectedCatalog.needs_folder_picker) {
+                        ev.preventDefault();
+                        void handleCatalogAdd(
+                          selectedCatalog,
+                          catalogFolder.trim(),
+                          catalogApiKey,
+                          catalogAccountLabel,
+                        );
+                      }
+                    }}
+                    placeholder="Personal, Work (SmartAC), etc."
+                    className="h-8 w-full rounded-[6px] border border-line bg-elevated px-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
+                  />
+                  {catalogAccountLabel.trim().length > 0 && (
+                    <div className="mt-1 text-[11.5px] text-ink-muted">
+                      Tools will appear as{' '}
+                      <span className="font-mono text-ink-secondary">
+                        {deriveAccountToolPrefix(
+                          selectedCatalog.name,
+                          catalogAccountLabel,
+                          selectedCatalog.slug,
+                        )}
+                        __*
+                      </span>
+                    </div>
+                  )}
+                </div>
+
                 {selectedCatalog.needs_folder_picker && (
                   <div>
                     <label
@@ -527,7 +584,12 @@ export function AddConnectionModal() {
                       (selectedCatalog.needs_folder_picker && catalogFolder.trim().length === 0)
                     }
                     onClick={() =>
-                      void handleCatalogAdd(selectedCatalog, catalogFolder.trim(), catalogApiKey)
+                      void handleCatalogAdd(
+                        selectedCatalog,
+                        catalogFolder.trim(),
+                        catalogApiKey,
+                        catalogAccountLabel,
+                      )
                     }
                   >
                     {catalogBusy === selectedCatalog.slug
@@ -587,7 +649,9 @@ export function AddConnectionModal() {
                 <div className="grid max-h-[340px] grid-cols-1 gap-2 overflow-y-auto pr-0.5 sm:grid-cols-2">
                   {filteredCatalog.map((connector) => {
                     const needsSetup =
-                      connector.needs_folder_picker || connector.auth_hint === 'api_key';
+                      connector.needs_folder_picker ||
+                      connector.auth_hint === 'api_key' ||
+                      connector.already_configured;
                     return (
                       <div
                         key={connector.slug}
@@ -630,6 +694,7 @@ export function AddConnectionModal() {
                             onClick={() => {
                               if (needsSetup) {
                                 setSelectedCatalog(connector);
+                                setCatalogAccountLabel('');
                                 setCatalogFolder('');
                                 setCatalogApiKey('');
                               } else {
@@ -639,11 +704,13 @@ export function AddConnectionModal() {
                           >
                             {catalogBusy === connector.slug
                               ? 'Adding…'
-                              : connector.auth_hint === 'oauth'
-                                ? 'Add & sign in'
-                                : needsSetup
-                                  ? 'Configure…'
-                                  : 'Add'}
+                              : connector.already_configured
+                                ? 'Add account…'
+                                : connector.auth_hint === 'oauth'
+                                  ? 'Add & sign in'
+                                  : needsSetup
+                                    ? 'Configure…'
+                                    : 'Add'}
                           </Button>
                         </div>
                       </div>

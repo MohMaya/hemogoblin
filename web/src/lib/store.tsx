@@ -62,6 +62,7 @@ export interface AppStoreValue {
 
   readonly addModalOpen: boolean;
   readonly addModalTab: AddModalTab;
+  readonly renameConnectionId: string | null;
   readonly commandPaletteOpen: boolean;
   readonly diagnosticsOpen: boolean;
   readonly connectClientSlug: ClientSlug | null;
@@ -79,6 +80,8 @@ export interface AppStoreValue {
 
   readonly openAddModal: (tab?: AddModalTab) => void;
   readonly closeAddModal: () => void;
+  readonly openRenameConnection: (serverId: string) => void;
+  readonly closeRenameConnection: () => void;
   readonly setCommandPaletteOpen: (open: boolean) => void;
   readonly setDiagnosticsOpen: (open: boolean) => void;
   readonly openConnectClientModal: (slug: ClientSlug | null) => void;
@@ -167,6 +170,7 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
 
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [addModalTab, setAddModalTab] = useState<AddModalTab>('catalog');
+  const [renameConnectionId, setRenameConnectionId] = useState<string | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [connectClientSlug, setConnectClientSlug] = useState<ClientSlug | null>(null);
@@ -443,6 +447,16 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
     setAddModalOpen(true);
   }, []);
 
+  const openRenameConnection = useCallback((serverId: string) => {
+    setSelectedConnectionId(serverId);
+    setActiveTab('connections');
+    setRenameConnectionId(serverId);
+  }, []);
+
+  const closeRenameConnection = useCallback(() => {
+    setRenameConnectionId(null);
+  }, []);
+
   const closeAddModal = useCallback(() => {
     setAddModalOpen(false);
   }, []);
@@ -543,6 +557,7 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
       resolvedTheme,
       addModalOpen,
       addModalTab,
+      renameConnectionId,
       commandPaletteOpen,
       diagnosticsOpen,
       connectClientSlug,
@@ -555,6 +570,8 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
       setActiveProfile,
       openAddModal,
       closeAddModal,
+      openRenameConnection,
+      closeRenameConnection,
       setCommandPaletteOpen,
       setDiagnosticsOpen,
       openConnectClientModal: setConnectClientSlug,
@@ -592,6 +609,7 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
       resolvedTheme,
       addModalOpen,
       addModalTab,
+      renameConnectionId,
       commandPaletteOpen,
       diagnosticsOpen,
       connectClientSlug,
@@ -601,6 +619,8 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
       setActiveProfile,
       openAddModal,
       closeAddModal,
+      openRenameConnection,
+      closeRenameConnection,
       setThemeMode,
       cycleTheme,
       refreshAll,

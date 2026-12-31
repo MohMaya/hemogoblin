@@ -9,6 +9,7 @@ import {
   KeyRound,
   LogOut,
   MoreHorizontal,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -19,6 +20,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  deriveAccountToolPrefix,
   displayConnectionTitle,
   formatAuthKind,
   formatLatencyUs,
@@ -66,6 +68,8 @@ export function ConnectionsView() {
     openConnection,
     setSelectedConnectionSubtab,
     openAddModal,
+    renameConnectionId,
+    closeRenameConnection,
     refreshAll,
     showToast,
     reportError,
@@ -89,6 +93,14 @@ export function ConnectionsView() {
   const [newAccountLabel, setNewAccountLabel] = useState('');
   const [newAccountPrefix, setNewAccountPrefix] = useState('');
   const [addingAccount, setAddingAccount] = useState(false);
+
+  // 1-click Rename connection / account dialog state
+  const [renameTarget, setRenameTarget] = useState<ConnectionAccount | null>(null);
+  const [renameName, setRenameName] = useState('');
+  const [renameAccountLabel, setRenameAccountLabel] = useState('');
+  const [renamePrefix, setRenamePrefix] = useState('');
+  const [renamePrefixDirty, setRenamePrefixDirty] = useState(false);
+  const [renaming, setRenaming] = useState(false);
 
   const filtered = useMemo(
     () => filterConnectionGroups(connectionGroups, search),
@@ -120,6 +132,7 @@ export function ConnectionsView() {
   const [draftName, setDraftName] = useState('');
   const [draftAccountLabel, setDraftAccountLabel] = useState('');
   const [draftPrefix, setDraftPrefix] = useState('');
+  const [draftPrefixDirty, setDraftPrefixDirty] = useState(false);
   const [draftUrl, setDraftUrl] = useState('');
   const [draftCommand, setDraftCommand] = useState('');
   const [draftArgs, setDraftArgs] = useState('');
@@ -132,6 +145,7 @@ export function ConnectionsView() {
     setDraftName(selectedAccount.name);
     setDraftAccountLabel(selectedAccount.account_label ?? '');
     setDraftPrefix(selectedAccount.custom_prefix ?? selectedAccount.prefix);
+    setDraftPrefixDirty(false);
     setDraftAllowTools(selectedAccount.filters.allow_tools.join(', '));
     setDraftDenyTools(selectedAccount.filters.deny_tools.join(', '));
     setStderrOpen(false);
@@ -360,22 +374,91 @@ export function ConnectionsView() {
     }
   };
 
+  const openRenameDialog = (acct: ConnectionAccount) => {
+    setRenameTarget(acct);
+    setRenameName(acct.name);
+    setRenameAccountLabel(acct.account_label ?? '');
+    setRenamePrefix(acct.custom_prefix ?? acct.prefix);
+    setRenamePrefixDirty(acct.custom_prefix !== null);
+  };
+
+  useEffect(() => {
+    if (!renameConnectionId) return;
+    for (const g of connectionGroups) {
+      const found = g.accounts.find((a) => a.id === renameConnectionId);
+      if (found) {
+        openRenameDialog(found);
+        closeRenameConnection();
+        return;
+      }
+    }
+    closeRenameConnection();
+  }, [renameConnectionId, connectionGroups, closeRenameConnection]);
+
+  const renameTargetGroup = useMemo(() => {
+    if (!renameTarget) return null;
+    return connectionGroups.find((g) => g.accounts.some((a) => a.id === renameTarget.id)) ?? null;
+  }, [renameTarget, connectionGroups]);
+
+  const renameEffectivePrefix = useMemo(() => {
+    if (!renameTarget) return '';
+    if (renamePrefixDirty) {
+      return renamePrefix.trim() || renameTarget.id;
+    }
+    return deriveAccountToolPrefix(
+      renameName.trim() || renameTarget.name,
+      renameAccountLabel,
+      renameTarget.id,
+    );
+  }, [renameTarget, renameName, renameAccountLabel, renamePrefix, renamePrefixDirty]);
+
+  const handleSaveRename = async () => {
+    if (!renameTarget) return;
+    const cleanName = renameName.trim();
+    if (!cleanName) return;
+    const cleanAccount = renameAccountLabel.trim() || null;
+    const nextPrefix = renameEffectivePrefix.trim() || renameTarget.id;
+    setRenaming(true);
+    try {
+      const res = await rpc.call('update_server', {
+        id: renameTarget.id,
+        name: cleanName,
+        account: cleanAccount,
+        prefix: nextPrefix,
+      });
+      await refreshAll();
+      showToast(
+        res.undo_label || `Renamed to ${displayConnectionTitle(cleanName, cleanAccount)}`,
+        { tone: 'ok', undoAvailable: true },
+      );
+      setRenameTarget(null);
+    } catch (err) {
+      reportError(err, 'Could not rename connection.');
+    } finally {
+      setRenaming(false);
+    }
+  };
+
   const commitBasicSettings = (acct: ConnectionAccount) => {
     const cleanName = draftName.trim();
     if (!cleanName) return;
     const cleanAccount = draftAccountLabel.trim() || null;
-    const cleanPrefix = draftPrefix.trim();
+    const autoPrefix =
+      !draftPrefixDirty && acct.custom_prefix === null
+        ? deriveAccountToolPrefix(cleanName, cleanAccount, acct.id)
+        : draftPrefix.trim();
+    const currentPrefix = acct.custom_prefix ?? acct.prefix;
     const changed =
       cleanName !== acct.name ||
       cleanAccount !== acct.account_label ||
-      cleanPrefix !== (acct.custom_prefix ?? acct.prefix);
+      (draftPrefixDirty && autoPrefix !== currentPrefix) ||
+      (!draftPrefixDirty && acct.custom_prefix === null && cleanAccount !== acct.account_label);
     if (!changed) return;
-    void commitServerPatch(acct, {
-      id: acct.id,
-      name: cleanName,
-      account: cleanAccount,
-      prefix: cleanPrefix,
-    });
+    const patch: Parameters<typeof rpc.call<'update_server'>>[1] =
+      draftPrefixDirty || (acct.custom_prefix === null && cleanAccount !== null)
+        ? { id: acct.id, name: cleanName, account: cleanAccount, prefix: autoPrefix }
+        : { id: acct.id, name: cleanName, account: cleanAccount };
+    void commitServerPatch(acct, patch);
   };
 
   const commitTransportSettings = (
@@ -566,7 +649,10 @@ export function ConnectionsView() {
                           </div>
                         </div>
                       </div>
-                      <span className="shrink-0 text-[11px] text-ink-muted tabular-nums">
+                      <span
+                        title={`${acct.active_tool_count} of ${acct.tool_count} tools active`}
+                        className="shrink-0 text-[11px] text-ink-muted tabular-nums"
+                      >
                         {acct.active_tool_count}/{acct.tool_count}
                       </span>
                     </button>
@@ -666,8 +752,34 @@ export function ConnectionsView() {
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-ink truncate">
-                        {displayConnectionTitle(selectedAccount.name, selectedAccount.account_label)}
+                        {displayConnectionTitle(
+                          selectedAccount.name,
+                          selectedAccount.account_label,
+                          selectedGroup && selectedGroup.accounts.length > 1
+                            ? selectedAccount.id
+                            : null,
+                        )}
                       </h2>
+                      <button
+                        type="button"
+                        onClick={() => openRenameDialog(selectedAccount)}
+                        aria-label="Rename connection"
+                        title="Rename connection or account label"
+                        className="inline-flex h-6 w-6 items-center justify-center rounded-[5px] text-ink-muted transition-colors hover:bg-hover hover:text-ink"
+                      >
+                        <Pencil size={12.5} aria-hidden="true" />
+                      </button>
+                      {selectedGroup &&
+                        selectedGroup.accounts.length > 1 &&
+                        !selectedAccount.account_label && (
+                          <button
+                            type="button"
+                            onClick={() => openRenameDialog(selectedAccount)}
+                            className="inline-flex items-center gap-1 rounded-full border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-hover hover:text-ink"
+                          >
+                            Name account
+                          </button>
+                        )}
                       <span className="inline-flex items-center gap-1.5 rounded-full border border-line-subtle bg-surface px-2 py-0.5 text-[11.5px] text-ink-secondary">
                         <span
                           aria-hidden="true"
@@ -735,6 +847,13 @@ export function ConnectionsView() {
                           className="min-w-[180px] rounded-[8px] border border-line bg-elevated p-1 text-[12.5px] text-ink"
                           style={{ boxShadow: 'var(--shadow-popover)' }}
                         >
+                          <Menu.Item
+                            onClick={() => openRenameDialog(selectedAccount)}
+                            className="flex cursor-pointer items-center gap-2 rounded-[5px] px-2.5 py-1.5 text-ink-secondary outline-none hover:bg-hover hover:text-ink data-[highlighted]:bg-hover data-[highlighted]:text-ink"
+                          >
+                            <Pencil size={13} aria-hidden="true" />
+                            <span>Rename…</span>
+                          </Menu.Item>
                           {selectedAccount.transport_kind === 'http' && (
                             <Menu.Item
                               onClick={() => {
@@ -857,7 +976,7 @@ export function ConnectionsView() {
                       aria-label="Account and authentication"
                       className="rounded-[9px] border border-line bg-surface p-4 space-y-3"
                     >
-                      <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
                             <KeyRound size={14} className="text-ink-muted" aria-hidden="true" />
@@ -879,7 +998,7 @@ export function ConnectionsView() {
                               {selectedAccount.auth_status_label}
                             </span>
                           </div>
-                          <div className="mt-1 text-[12px] text-ink-muted">
+                          <div className="mt-1 text-[12px] text-ink-muted break-all">
                             {selectedAccount.auth_issuer
                               ? `Issuer: ${selectedAccount.auth_issuer}`
                               : selectedAccount.transport.kind === 'http'
@@ -915,45 +1034,45 @@ export function ConnectionsView() {
                             </div>
                           )}
                         </div>
-
-                        {selectedAccount.auth_kind === 'oauth' && (
-                          <div className="flex flex-wrap items-center gap-2">
-                            <Button
-                              variant={
-                                selectedAccount.auth_status === 'authenticated'
-                                  ? 'secondary'
-                                  : 'primary'
-                              }
-                              size="sm"
-                              onClick={() => void handleStartOauth(selectedAccount)}
-                            >
-                              {selectedAccount.auth_status === 'authenticated'
-                                ? 'Re-authenticate'
-                                : 'Sign in'}
-                            </Button>
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              onClick={() => void handleCopyOauthLink(selectedAccount)}
-                              title="Open in another browser profile"
-                            >
-                              <Copy size={12} aria-hidden="true" />
-                              <span>Copy sign-in link</span>
-                            </Button>
-                            {selectedAccount.auth_status === 'authenticated' && (
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                className="text-err hover:text-err"
-                                onClick={() => setSignOutTarget(selectedAccount)}
-                              >
-                                <LogOut size={12} aria-hidden="true" />
-                                <span>Sign out</span>
-                              </Button>
-                            )}
-                          </div>
-                        )}
                       </div>
+
+                      {selectedAccount.auth_kind === 'oauth' && (
+                        <div className="flex flex-wrap items-center gap-2 border-t border-line-subtle pt-3">
+                          <Button
+                            variant={
+                              selectedAccount.auth_status === 'authenticated'
+                                ? 'secondary'
+                                : 'primary'
+                            }
+                            size="sm"
+                            onClick={() => void handleStartOauth(selectedAccount)}
+                          >
+                            {selectedAccount.auth_status === 'authenticated'
+                              ? 'Re-authenticate'
+                              : 'Sign in'}
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => void handleCopyOauthLink(selectedAccount)}
+                            title="Open in another browser profile"
+                          >
+                            <Copy size={12} aria-hidden="true" />
+                            <span>Copy sign-in link</span>
+                          </Button>
+                          {selectedAccount.auth_status === 'authenticated' && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="text-err hover:text-err"
+                              onClick={() => setSignOutTarget(selectedAccount)}
+                            >
+                              <LogOut size={12} aria-hidden="true" />
+                              <span>Sign out</span>
+                            </Button>
+                          )}
+                        </div>
+                      )}
                     </section>
 
                     {/* Other accounts in this Integration */}
@@ -978,30 +1097,47 @@ export function ConnectionsView() {
                         </div>
                         <div className="divide-y divide-line-subtle rounded-[9px] border border-line bg-surface">
                           {selectedGroup.accounts.map((peer) => (
-                            <button
+                            <div
                               key={peer.id}
-                              type="button"
-                              onClick={() => openConnection(peer.id, 'accounts')}
-                              className={`flex w-full items-center justify-between px-3.5 py-2.5 text-left text-[12.5px] transition-colors hover:bg-hover ${
+                              className={`flex w-full items-center justify-between gap-2 px-3.5 py-2 transition-colors hover:bg-hover ${
                                 peer.id === selectedAccount.id ? 'bg-active/60' : ''
                               }`}
                             >
-                              <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => openConnection(peer.id, 'accounts')}
+                                className="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left text-[12.5px]"
+                              >
                                 <span
                                   aria-hidden="true"
-                                  className={`h-[7px] w-[7px] rounded-full ${statusDotClass(peer.status)}`}
+                                  className={`h-[7px] w-[7px] shrink-0 rounded-full ${statusDotClass(peer.status)}`}
                                 />
-                                <span className="font-medium text-ink">
+                                <span className="truncate font-medium text-ink">
                                   {peer.account_label || peer.id}
                                 </span>
-                                <span className="font-mono text-[11.5px] text-ink-muted">
+                                <span className="truncate font-mono text-[11.5px] text-ink-muted">
                                   {peer.prefix}__*
                                 </span>
+                              </button>
+                              <div className="flex shrink-0 items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    openRenameDialog(peer);
+                                  }}
+                                  aria-label={`Rename ${peer.account_label || peer.id}`}
+                                  title="Rename account label and tool prefix"
+                                  className="inline-flex h-6 items-center gap-1 rounded-[5px] px-1.5 text-[11.5px] text-ink-muted transition-colors hover:bg-elevated hover:text-ink"
+                                >
+                                  <Pencil size={11} aria-hidden="true" />
+                                  <span>Rename</span>
+                                </button>
+                                <span className="text-[12px] text-ink-muted">
+                                  {formatServerStatus(peer.status, peer.enabled)}
+                                </span>
                               </div>
-                              <span className="text-[12px] text-ink-muted">
-                                {formatServerStatus(peer.status, peer.enabled)}
-                              </span>
-                            </button>
+                            </div>
                           ))}
                         </div>
                       </section>
@@ -1489,7 +1625,10 @@ export function ConnectionsView() {
                               id="conn-prefix-input"
                               type="text"
                               value={draftPrefix}
-                              onChange={(ev) => setDraftPrefix(ev.target.value)}
+                              onChange={(ev) => {
+                                setDraftPrefix(ev.target.value);
+                                setDraftPrefixDirty(true);
+                              }}
                               onBlur={() => commitBasicSettings(selectedAccount)}
                               onKeyDown={(ev) => {
                                 if (ev.key === 'Enter') {
@@ -1518,6 +1657,121 @@ export function ConnectionsView() {
           </div>
         )}
       </div>
+
+      {/* 1-Click Rename Connection / Account Dialog */}
+      <DialogShell
+        open={renameTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setRenameTarget(null);
+        }}
+        title={
+          renameTarget
+            ? `Rename ${displayConnectionTitle(
+                renameTarget.name,
+                renameTarget.account_label,
+                renameTargetGroup && renameTargetGroup.accounts.length > 1
+                  ? renameTarget.id
+                  : null,
+              )}`
+            : 'Rename connection'
+        }
+        description="Updates apply immediately without re-authenticating or interrupting your connection."
+        widthClass="max-w-[460px]"
+        footer={
+          <>
+            <span />
+            <div className="flex items-center gap-2">
+              <Button variant="secondary" size="sm" onClick={() => setRenameTarget(null)}>
+                Cancel
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={renaming || !renameName.trim()}
+                onClick={() => void handleSaveRename()}
+              >
+                {renaming ? 'Saving…' : 'Save name'}
+              </Button>
+            </div>
+          </>
+        }
+      >
+        <div className="space-y-3.5">
+          <div>
+            <label
+              htmlFor="rename-acct-label"
+              className="mb-1 block text-[12px] font-medium text-ink-secondary"
+            >
+              Account label
+            </label>
+            <input
+              id="rename-acct-label"
+              type="text"
+              autoFocus={Boolean(renameTargetGroup && renameTargetGroup.accounts.length > 1)}
+              value={renameAccountLabel}
+              onChange={(ev) => setRenameAccountLabel(ev.target.value)}
+              onKeyDown={(ev) => {
+                if (ev.key === 'Enter') {
+                  ev.preventDefault();
+                  void handleSaveRename();
+                }
+              }}
+              placeholder="Personal, Work (SmartAC), etc."
+              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor="rename-display-name"
+              className="mb-1 block text-[12px] font-medium text-ink-secondary"
+            >
+              Display name
+            </label>
+            <input
+              id="rename-display-name"
+              type="text"
+              autoFocus={!renameTargetGroup || renameTargetGroup.accounts.length <= 1}
+              value={renameName}
+              onChange={(ev) => setRenameName(ev.target.value)}
+              onKeyDown={(ev) => {
+                if (ev.key === 'Enter') {
+                  ev.preventDefault();
+                  void handleSaveRename();
+                }
+              }}
+              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 text-[12.5px] text-ink focus:border-line-strong focus:outline-none"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor="rename-prefix-input"
+              className="mb-1 block text-[12px] font-medium text-ink-secondary"
+            >
+              Tool prefix
+            </label>
+            <input
+              id="rename-prefix-input"
+              type="text"
+              value={renamePrefixDirty ? renamePrefix : renameEffectivePrefix}
+              onChange={(ev) => {
+                setRenamePrefix(ev.target.value);
+                setRenamePrefixDirty(true);
+              }}
+              onKeyDown={(ev) => {
+                if (ev.key === 'Enter') {
+                  ev.preventDefault();
+                  void handleSaveRename();
+                }
+              }}
+              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 font-mono text-[12px] text-ink focus:border-line-strong focus:outline-none"
+            />
+            <div className="mt-1.5 text-[11.5px] text-ink-muted">
+              Your AI apps will see{' '}
+              <span className="font-mono text-ink-secondary">{renameEffectivePrefix}__*</span>
+            </div>
+          </div>
+        </div>
+      </DialogShell>
 
       {/* Add Another Account Dialog */}
       <DialogShell

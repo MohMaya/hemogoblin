@@ -127,5 +127,6 @@ describe('Selectors: Connections grouping, Tools, Activity fallback, and Command
     expect(items.some((i) => i.action.kind === 'switch_profile')).toBe(true);
     expect(items.some((i) => i.action.kind === 'disable_unused_tools')).toBe(true);
     expect(items.some((i) => i.action.kind === 'open_diagnostics')).toBe(true);
+    expect(items.some((i) => i.action.kind === 'rename_connection')).toBe(true);
   });
 });

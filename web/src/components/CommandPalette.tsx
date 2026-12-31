@@ -5,6 +5,7 @@ import {
   KeyRound,
   Layers,
   MonitorSmartphone,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -52,6 +53,8 @@ function ItemIcon(props: { readonly item: CommandPaletteItem }) {
       return <Sparkles size={14} className={cls} aria-hidden="true" />;
     case 'select_tool':
       return <Wrench size={14} className={cls} aria-hidden="true" />;
+    case 'rename_connection':
+      return <Pencil size={14} className={cls} aria-hidden="true" />;
     default:
       return <Search size={14} className={cls} aria-hidden="true" />;
   }
@@ -76,6 +79,7 @@ export function CommandPalette() {
     triggerUndo,
     openConnectClientModal,
     openConnection,
+    openRenameConnection,
     setActiveProfile,
     openTool,
     refreshAll,
@@ -137,6 +141,9 @@ export function CommandPalette() {
           break;
         case 'select_connection':
           openConnection(act.serverId);
+          break;
+        case 'rename_connection':
+          openRenameConnection(act.serverId);
           break;
         case 'restart_connection':
           await rpc.call('restart_server', { id: act.serverId });

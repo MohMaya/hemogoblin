@@ -192,6 +192,7 @@ export type CommandItemAction =
   | { readonly kind: 'reload_config' }
   | { readonly kind: 'connect_client'; readonly slug: ClientInfo['slug'] }
   | { readonly kind: 'select_connection'; readonly serverId: string }
+  | { readonly kind: 'rename_connection'; readonly serverId: string }
   | { readonly kind: 'restart_connection'; readonly serverId: string }
   | { readonly kind: 'sign_in_connection'; readonly serverId: string }
   | { readonly kind: 'switch_profile'; readonly profileName: string }
@@ -350,8 +351,13 @@ export function buildCommandPaletteItems(input: {
   }
 
   for (const group of input.groups) {
+    const isMulti = group.accounts.length > 1;
     for (const acct of group.accounts) {
-      const display = acct.account_label ? `${acct.name} · ${acct.account_label}` : acct.name;
+      const display = acct.account_label
+        ? `${acct.name} · ${acct.account_label}`
+        : isMulti
+          ? `${acct.name} · ${acct.id}`
+          : acct.name;
       items.push({
         id: `conn:open:${acct.id}`,
         group: 'Connections',
@@ -359,6 +365,14 @@ export function buildCommandPaletteItems(input: {
         detail: `${acct.status_label} · ${acct.active_tool_count}/${acct.tool_count} tools`,
         keywords: [acct.id, acct.name, acct.account_label ?? '', acct.prefix],
         action: { kind: 'select_connection', serverId: acct.id },
+      });
+      items.push({
+        id: `conn:rename:${acct.id}`,
+        group: 'Connections',
+        label: `Rename ${display}`,
+        detail: 'Change label, display name, or tool prefix',
+        keywords: ['rename', 'label', 'account', 'prefix', acct.id, acct.name, acct.account_label ?? ''],
+        action: { kind: 'rename_connection', serverId: acct.id },
       });
       items.push({
         id: `conn:restart:${acct.id}`,

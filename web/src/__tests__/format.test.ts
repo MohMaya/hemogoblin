@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  deriveAccountToolPrefix,
+  displayConnectionTitle,
   formatAuthHint,
   formatAuthKind,
   formatBytes,
@@ -122,5 +124,22 @@ describe('Microcopy and formatting helpers', () => {
     expect(formatServerStatus('connected', true)).toBe('Connected');
     expect(formatServerStatus('error', true)).toBe('Needs attention');
     expect(formatServerStatus('needs_auth', true)).toBe('Sign in required');
+  });
+
+  test('deriveAccountToolPrefix and displayConnectionTitle format multi-account names cleanly', () => {
+    expect(deriveAccountToolPrefix('Linear', 'Personal', 'linear')).toBe('linear_personal');
+    expect(deriveAccountToolPrefix('Linear', 'Work (SmartAC)', 'linear_2')).toBe(
+      'linear_work_smartac',
+    );
+    expect(deriveAccountToolPrefix('Linear', 'linear_ops', 'linear_2')).toBe('linear_ops');
+    expect(deriveAccountToolPrefix('Linear', '  ', 'linear_2')).toBe('linear_2');
+    expect(deriveAccountToolPrefix('Linear', null, 'linear')).toBe('linear');
+
+    expect(displayConnectionTitle('Linear', 'Personal')).toBe('Linear · Personal');
+    expect(displayConnectionTitle('Linear', null)).toBe('Linear');
+    expect(displayConnectionTitle('Linear', null, 'linear_2')).toBe('Linear · linear_2');
+    expect(displayConnectionTitle('Linear', 'Work (SmartAC)', 'linear_2')).toBe(
+      'Linear · Work (SmartAC)',
+    );
   });
 });

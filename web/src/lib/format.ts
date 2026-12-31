@@ -450,9 +450,40 @@ export function validateToolSeparator(sep: string): string | null {
   return null;
 }
 
-export function displayConnectionTitle(name: string, accountLabel: string | null): string {
+function slugifySegment(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+export function deriveAccountToolPrefix(
+  baseName: string,
+  accountLabel: string | null,
+  fallbackId: string,
+): string {
+  const labelSlug = accountLabel ? slugifySegment(accountLabel) : '';
+  if (labelSlug.length === 0) {
+    return fallbackId;
+  }
+  const baseSlug = slugifySegment(baseName) || slugifySegment(fallbackId) || 'server';
+  if (labelSlug === baseSlug || labelSlug.startsWith(`${baseSlug}_`)) {
+    return labelSlug;
+  }
+  return `${baseSlug}_${labelSlug}`;
+}
+
+export function displayConnectionTitle(
+  name: string,
+  accountLabel: string | null,
+  fallbackSubtitle?: string | null,
+): string {
   if (accountLabel && accountLabel.trim().length > 0) {
     return `${name} · ${accountLabel.trim()}`;
+  }
+  if (fallbackSubtitle && fallbackSubtitle.trim().length > 0) {
+    return `${name} · ${fallbackSubtitle.trim()}`;
   }
   return name;
 }
