@@ -71,6 +71,20 @@ describe('catalog setup', () => {
     expect(buildCatalogSetup(regional, '', '', '', 'https://unknown.example.com')).toBeNull();
   });
 
+  test('keeps OAuth, bearer and local credentials separate for Resend', () => {
+    const resend = connector('resend');
+    expect(buildCatalogSetup(resend, '', 'stale', '')).toMatchObject({
+      start_oauth: true, transport: { headers: undefined },
+    });
+    expect(buildCatalogSetup(resend, '', ' ', '', '', { useToken: true })).toBeNull();
+    expect(buildCatalogSetup(resend, '', 'key', '', '', { useToken: true })).toMatchObject({
+      start_oauth: false, transport: { headers: [{ key: 'Authorization', value: 'Bearer key' }] },
+    });
+    expect(buildCatalogSetup(connector('resend-local'), '', 'key', '')?.transport).toMatchObject({
+      command: 'npx', args: ['-y', 'resend-mcp'], env: [{ key: 'RESEND_API_KEY', value: 'key' }],
+    });
+  });
+
   test('requires a GitHub token, adds Bearer, and preserves the account label', () => {
     const github = connector('github');
     expect(buildCatalogSetup(github, '', ' ', ' Work ')).toBeNull();

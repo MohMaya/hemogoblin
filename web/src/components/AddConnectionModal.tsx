@@ -80,12 +80,14 @@ export function AddConnectionModal() {
   const [catalogPath, setCatalogPath] = useState('');
   const [catalogEndpoint, setCatalogEndpoint] = useState('');
   const [catalogApiKey, setCatalogApiKey] = useState('');
+  const [useToken, setUseToken] = useState(false);
+  const catalogOAuth = selectedCatalog?.auth_hint === 'oauth' && !useToken;
   const [catalogBusy, setCatalogBusy] = useState(false);
   const catalogRequestRef = useRef(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const catalogChoosesFile = Boolean(selectedCatalog?.file_arg_placeholder);
   const catalogSetup = selectedCatalog
-    ? buildCatalogSetup(selectedCatalog, catalogPath, catalogApiKey, catalogAccountLabel, catalogEndpoint)
+    ? buildCatalogSetup(selectedCatalog, catalogPath, catalogApiKey, catalogAccountLabel, catalogEndpoint, { useToken })
     : null;
 
   // Import tab state
@@ -431,6 +433,7 @@ export function AddConnectionModal() {
   const activateCatalogConnector = (connector: CatalogConnector) => {
     if (catalogRequestRef.current) return;
     setSelectedCatalog(connector);
+    setUseToken(false);
     setCatalogAccountLabel('');
     setCatalogPath('');
     setCatalogEndpoint('');
@@ -634,7 +637,7 @@ export function AddConnectionModal() {
               <span className="inline-flex items-center gap-1.5">
                 <KbdShortcut shortcut="↵" variant="compact" />
                 <span>
-                  {selectedCatalog.auth_hint === 'oauth' ? 'Add & sign in' : `Add ${selectedCatalog.name}`}
+                  {catalogOAuth ? 'Add & sign in' : `Add ${selectedCatalog.name}`}
                 </span>
               </span>
             )}
@@ -805,10 +808,10 @@ export function AddConnectionModal() {
                             on your computer.
                           </p>
                         )}
-                        {selectedCatalog.auth_hint === 'oauth' && !selectedCatalog.sign_in_verified && (
+                        {catalogOAuth && !selectedCatalog.sign_in_verified && (
                           <p>Sign-in is in preview. {selectedCatalog.name} may decline Hemogoblin’s registration.</p>
                         )}
-                        {selectedCatalog.auth_hint === 'oauth' && (
+                        {catalogOAuth && (
                           <p>
                             {rpc.transportKind === 'native'
                               ? 'Finish sign-in in your browser. To try again, choose Sign in on the Overview tab.'
@@ -920,14 +923,34 @@ export function AddConnectionModal() {
                         </div>
                       )}
 
-                      {selectedCatalog.auth_hint === 'api_key' && (
+                      {selectedCatalog.auth_hint === 'oauth' && selectedCatalog.auth_header && (
+                        <div>
+                          <label htmlFor="catalog-auth" className="mb-1 block type-meta font-medium text-ink-secondary">
+                            Authentication
+                          </label>
+                          <select
+                            id="catalog-auth"
+                            value={useToken ? 'token' : 'oauth'}
+                            onChange={(event) => {
+                              setUseToken(event.target.value === 'token');
+                              setCatalogApiKey('');
+                            }}
+                            className="h-8 w-full rounded-[7px] border border-line bg-elevated px-2 type-meta text-ink"
+                          >
+                            <option value="oauth">Sign in with {selectedCatalog.name}</option>
+                            <option value="token">{catalogCredentialLabel(selectedCatalog)}</option>
+                          </select>
+                        </div>
+                      )}
+
+                      {(selectedCatalog.auth_hint === 'api_key' || useToken) && (
                         <div>
                           <label
                             htmlFor="catalog-apikey-input"
                             className="mb-1 block type-meta font-medium text-ink-secondary"
                           >
                             {catalogCredentialLabel(selectedCatalog)}
-                            {selectedCatalog.credential_required ? ' (required)' : ' (optional)'}
+                            {selectedCatalog.credential_required || useToken ? ' (required)' : ' (optional)'}
                           </label>
                           <TextField
                             ref={catalogApiKeyRef}
@@ -965,7 +988,7 @@ export function AddConnectionModal() {
                           <span>
                             {catalogBusy
                               ? 'Adding…'
-                              : selectedCatalog.auth_hint === 'oauth'
+                              : catalogOAuth
                                 ? 'Add & sign in'
                                 : `Add ${selectedCatalog.name}`}
                           </span>

@@ -59,22 +59,28 @@ export function catalogHeaders(
   });
 }
 
+export interface CatalogSetupOptions {
+  readonly useToken?: boolean;
+}
+
 export function buildCatalogSetup(
   connector: CatalogConnector,
   path: string,
   credentialInput: string,
   accountInput: string,
   selectedUrl = '',
+  options: CatalogSetupOptions = {},
 ): RpcMethodMap['add_server']['params'] | null {
-  const credential = connector.auth_hint === 'api_key' ? credentialInput.trim() : '';
-  if (connector.credential_required && !credential) return null;
+  const useToken = connector.auth_hint === 'oauth' && !!connector.auth_header && options.useToken;
+  const credential = connector.auth_hint === 'api_key' || useToken ? credentialInput.trim() : '';
+  if ((connector.credential_required || useToken) && !credential) return null;
 
   const account = accountInput.trim();
   const params = {
     name: connector.name,
     account: account || null,
     prefix: account ? deriveAccountToolPrefix(connector.name, account, connector.slug) : null,
-    start_oauth: connector.auth_hint === 'oauth',
+    start_oauth: connector.auth_hint === 'oauth' && !useToken,
   };
 
   if (connector.transport_kind === 'http') {

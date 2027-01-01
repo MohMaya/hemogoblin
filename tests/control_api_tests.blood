@@ -137,8 +137,14 @@ test "list_catalog offers usable transports, credentials and configured state" {
             assert jget(item, "verified_url")?.encode() == jget(item, "default_url")?.encode()
             assert jget(item, "default_url")?.is_str() == http
             assert jget(item, "default_command")?.is_str() == !http
-            assert jget(item, "credential_label")?.is_str() == uses_key
-            assert jget(item, "auth_header")?.is_str() == (uses_key && http)
+            let token_alternative = http && jget(item, "auth_hint")?.as_str() == .Some("oauth")
+                && jget(item, "auth_header")?.is_str()
+            if token_alternative {
+                assert jget(item, "auth_header")?.as_str() == .Some("Authorization")
+                assert jget(item, "credential_required")?.as_bool() == .Some(false)
+            }
+            assert jget(item, "credential_label")?.is_str() == (uses_key || token_alternative)
+            assert jget(item, "auth_header")?.is_str() == ((uses_key && http) || token_alternative)
             assert jget(item, "auth_env_hint")?.is_str() == (uses_key && !http)
             if !http {
                 assert jget(item, "auth_hint")?.as_str() != .Some("oauth")
