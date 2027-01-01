@@ -14,6 +14,16 @@ export function searchCatalog(connectors: readonly CatalogConnector[], search: s
   return exact ? [exact, ...matches.filter((c) => c !== exact)] : matches;
 }
 
+const endpointLabels = new Map([
+  ['paypal', 'Environment'],
+  ['launchdarkly', 'Tools'],
+  ['aws', 'Connection'],
+]);
+
+export function catalogEndpointLabel(slug: string) {
+  return endpointLabels.get(slug) ?? 'Region';
+}
+
 export function catalogCredentialLabel(connector: CatalogConnector): string {
   return connector.credential_label ?? connector.auth_env_hint ?? 'API key';
 }
@@ -68,7 +78,12 @@ const redirectPort = Number(new URL(clientMetadata.redirect_uris[0] ?? '').port)
 
 export interface CatalogSetupOptions {
   readonly useToken?: boolean;
+  readonly awsProfile?: string;
   readonly google?: GoogleSetup;
+}
+
+export function isAwsProfile(value: string) {
+  return /^[a-zA-Z0-9_@.][a-zA-Z0-9_@.+=-]*$/.test(value);
 }
 
 export function buildCatalogSetup(
@@ -131,6 +146,13 @@ export function buildCatalogSetup(
   const env = [];
   if (credential && envKey) env.push({ key: envKey, value: credential });
   let args = connector.default_args;
+  if (connector.slug === 'aws-local') {
+    const flag = args.indexOf('--profile');
+    const profile = (options.awsProfile ?? args[flag + 1] ?? '').trim();
+    // The proxy accepts multiple profiles. Pass exactly one literal argument.
+    if (flag < 0 || !args[flag + 1] || !isAwsProfile(profile)) return null;
+    args = args.map((arg, index) => index === flag + 1 ? profile : arg);
+  }
   if (filePlaceholder) {
     if (!args.includes(filePlaceholder)) return null;
     args = args.map((arg) => arg === filePlaceholder ? path : arg);

@@ -118,6 +118,25 @@ describe('catalog setup', () => {
     });
   });
 
+  test('distinguishes AWS account access, the signed proxy and public knowledge', () => {
+    expect(searchCatalog(connectors, 'AWS')[0]?.slug).toBe('aws');
+    expect(buildCatalogSetup(connector('aws'), '', '', '')).toMatchObject({
+      start_oauth: true,
+      transport: { url: 'https://aws-mcp.us-east-1.api.aws/mcp?oauth=initialize' },
+    });
+    const proxy = connector('aws-local');
+    const args = ['mcp-proxy-for-aws-cli@latest', 'https://aws-mcp.us-east-1.api.aws/mcp', '--read-only', '--profile'];
+    expect(buildCatalogSetup(proxy, '', '', 'Work')?.transport).toMatchObject({
+      command: 'uvx', args: [...args, 'default'],
+    });
+    expect(buildCatalogSetup(proxy, '', '', 'Personal', '', { awsProfile: 'team-readonly' })?.transport)
+      .toMatchObject({ command: 'uvx', args: [...args, 'team-readonly'], env: undefined });
+    for (const awsProfile of ['', '  ', '--skip-auth', 'one two', '${AWS_PROFILE}']) {
+      expect(buildCatalogSetup(proxy, '', '', '', '', { awsProfile })).toBeNull();
+    }
+    expect(buildCatalogSetup(connector('aws-knowledge'), '', '', '')?.start_oauth).toBe(false);
+  });
+
   test('requires a GitHub token, adds Bearer, and preserves the account label', () => {
     const github = connector('github');
     expect(buildCatalogSetup(github, '', ' ', ' Work ')).toBeNull();

@@ -231,7 +231,7 @@ export function IntegrationIcon(props: {
 
   const mark = providerMarks.get(s);
   if (mark) return <img src={mark} width={size} height={size} className="shrink-0" alt="" aria-hidden="true" />;
-  const logo = connectorLogos.get(s);
+  const logo = connectorLogos.get(s === 'aws' || s === 'aws-local' ? 'aws-knowledge' : s);
   if (logo) {
     return (
       <svg

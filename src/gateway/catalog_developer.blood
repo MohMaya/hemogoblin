@@ -152,5 +152,20 @@ pub fn developer_connectors() -> Vec<CatalogConnector> {
             setup_hint: .Some("Enable the Cloud CLI Execution API and grant MCP Tool User plus only the IAM roles you need. Commands can change or delete resources. Each call requires local approval.")
             docs_url: "https://docs.cloud.google.com/sdk/use-gcloud-mcp"
         },
+        CatalogConnector {
+            slug: "aws"
+            name: "AWS"
+            category: "cloud"
+            description: "Run commands in an AWS account with AWS Sign-in."
+            transport_kind: "http"
+            default_url: .Some("https://aws-mcp.us-east-1.api.aws/mcp?oauth=initialize")
+            endpoints: [
+                CatalogEndpoint { label: "Require sign-in at startup", url: "https://aws-mcp.us-east-1.api.aws/mcp?oauth=initialize" },
+                CatalogEndpoint { label: "Standard endpoint", url: "https://aws-mcp.us-east-1.api.aws/mcp" },
+            ]
+            auth_hint: "oauth"
+            setup_hint: .Some("Use a limited IAM role with signin:AuthorizeOAuth2Access and signin:CreateOAuth2Token. Agents can change resources. If AWS declines registration, use AWS (local proxy).")
+            docs_url: "https://docs.aws.amazon.com/agent-toolkit/latest/userguide/oauth-authentication.html"
+        },
     ]
 }

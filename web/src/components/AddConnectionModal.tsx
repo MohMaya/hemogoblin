@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { LayoutGroup, motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
-import { buildCatalogSetup, catalogAuthSummary, catalogCredentialLabel, searchCatalog } from '../lib/catalogSetup';
+import { buildCatalogSetup, isAwsProfile, catalogAuthSummary, catalogCredentialLabel, catalogEndpointLabel, searchCatalog } from '../lib/catalogSetup';
 import {
   CATALOG_FILTER_GROUPS,
   catalogCategoryToGroup,
@@ -84,14 +84,19 @@ export function AddConnectionModal() {
   const [catalogApiKey, setCatalogApiKey] = useState('');
   const [google, setGoogle] = useState(emptyGoogleSetup);
   const [useToken, setUseToken] = useState(false);
+  const [awsProfile, setAwsProfile] = useState('default');
   const catalogOAuth = selectedCatalog?.auth_hint === 'oauth' && !useToken;
   const [catalogBusy, setCatalogBusy] = useState(false);
   const catalogRequestRef = useRef(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const catalogChoosesFile = Boolean(selectedCatalog?.file_arg_placeholder);
   const catalogSetup = selectedCatalog
-    ? buildCatalogSetup(selectedCatalog, catalogPath, catalogApiKey, catalogAccountLabel, catalogEndpoint, { useToken, google })
+    ? buildCatalogSetup(selectedCatalog, catalogPath, catalogApiKey, catalogAccountLabel, catalogEndpoint, { useToken, google, awsProfile })
     : null;
+
+  const previewArgs = catalogSetup?.transport.kind === 'stdio'
+    ? catalogSetup.transport.args
+    : selectedCatalog?.default_args;
 
   // Import tab state
   const [importingSlug, setImportingSlug] = useState<string | null>(null);
@@ -437,6 +442,7 @@ export function AddConnectionModal() {
     if (catalogRequestRef.current) return;
     setSelectedCatalog(connector);
     setUseToken(false);
+    setAwsProfile('default');
     setGoogle(emptyGoogleSetup);
     setCatalogAccountLabel('');
     setCatalogPath('');
@@ -803,11 +809,11 @@ export function AddConnectionModal() {
                       <div id="catalog-setup-guidance" className="space-y-1 type-meta text-ink-secondary">
                         {!selectedCatalog.official && <p>Third-party server.</p>}
                         {selectedCatalog.setup_hint && <p>{selectedCatalog.setup_hint}</p>}
-                        {selectedCatalog.transport_kind === 'stdio' && (
+                        {selectedCatalog.transport_kind === 'stdio' && previewArgs && (selectedCatalog.slug !== 'aws-local' || catalogSetup) && (
                           <p>
                             Adding this connector can run{' '}
                             <code className="break-words font-mono">
-                              {[selectedCatalog.default_command, ...selectedCatalog.default_args].join(' ')}
+                              {[selectedCatalog.default_command, ...previewArgs].join(' ')}
                             </code>{' '}
                             on your computer.
                           </p>
@@ -874,10 +880,34 @@ export function AddConnectionModal() {
                         )}
                       </div>
 
+                      {selectedCatalog.slug === 'aws-local' && (
+                        <div>
+                          <label htmlFor="aws-profile" className="mb-1 block type-meta font-medium text-ink-secondary">
+                            AWS CLI profile (required)
+                          </label>
+                          <TextField
+                            id="aws-profile"
+                            size="md"
+                            mono
+                            required
+                            autoComplete="off"
+                            value={awsProfile}
+                            onChange={(event) => setAwsProfile(event.target.value)}
+                            aria-invalid={!isAwsProfile(awsProfile.trim())}
+                            aria-describedby="aws-profile-help"
+                          />
+                          <p id="aws-profile-help" className="mt-1 type-caption text-ink-muted">
+                            {isAwsProfile(awsProfile.trim())
+                              ? 'Run aws configure list-profiles to find a profile. Hemogoblin ignores the shell’s AWS_PROFILE.'
+                              : 'Enter one profile name, for example team-readonly.'}
+                          </p>
+                        </div>
+                      )}
+
                       {(selectedCatalog.endpoints?.length ?? 0) > 0 && (
                         <div>
                           <label htmlFor="catalog-endpoint" className="mb-1 block type-meta font-medium text-ink-secondary">
-                            {selectedCatalog.slug === 'launchdarkly' ? 'Tools' : selectedCatalog.slug === 'paypal' ? 'Environment' : 'Region'}
+                            {catalogEndpointLabel(selectedCatalog.slug)}
                           </label>
                           <select
                             id="catalog-endpoint"

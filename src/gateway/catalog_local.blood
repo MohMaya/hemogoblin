@@ -178,5 +178,17 @@ pub fn local_connectors() -> Vec<CatalogConnector> {
             setup_hint: .Some("Requires Node.js and npm. Run firebase login first. Labels do not switch your local Firebase CLI account. Check the project and require approval in your AI app before changes.")
             docs_url: "https://firebase.google.com/docs/ai-assistance/mcp-server"
         },
+        CatalogConnector {
+            slug: "aws-local"
+            name: "AWS (local proxy)"
+            category: "cloud"
+            description: "Use your local AWS credentials to access AWS through a read-only proxy."
+            transport_kind: "stdio"
+            default_command: .Some("uvx")
+            default_args: ["mcp-proxy-for-aws-cli@latest", "https://aws-mcp.us-east-1.api.aws/mcp", "--read-only", "--profile", "default"]
+            auth_hint: "none"
+            setup_hint: .Some("Requires uvx, Python 3.11 or later and local AWS credentials. Choose a local AWS CLI profile with a read-only IAM role. The account label only names the connection.")
+            docs_url: "https://github.com/aws/mcp-proxy-for-aws"
+        },
     ]
 }
