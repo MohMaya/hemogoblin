@@ -2,7 +2,6 @@ import {
   BookOpen,
   Clock,
   Cloud,
-  ContactRound,
   Flame,
   GraduationCap,
   Mail,
@@ -203,7 +202,6 @@ const connectorBrands = new Map([
 
 const connectorSymbols = new Map([
   ['apify', Workflow],
-  ['attio', ContactRound],
   ['aws-knowledge', BookOpen],
   ['azure', Cloud],
   ['close', Phone],
