@@ -1,7 +1,94 @@
-import type { ReactElement } from 'react';
+import { useId, type ReactElement } from 'react';
+
+// https://fireflies.ai/api/logos/file/fireflies.svg
+function FirefliesPaths() {
+  const id = useId();
+  return (
+    <>
+      <path d="M8.40366 1.5L1.5 1.5L1.5 8.35301H8.40366V1.5Z" fill={`url(#${id}-paint0)`} />
+      <path d="M16.5814 1.5L9.67773 1.5V8.35301H22.4997V7.37375C22.4996 5.81588 21.876 4.32189 20.7663 3.22037C19.6565 2.11884 18.1514 1.5 16.582 1.5H16.5814Z" fill={`url(#${id}-paint1)`} />
+      <path d="M1.5 9.77344L1.5 16.6264C1.50016 18.1843 2.12371 19.6783 3.23348 20.7799C4.34326 21.8814 5.84838 22.5002 7.41776 22.5002H8.40366V9.77344H1.5Z" fill={`url(#${id}-paint2)`} />
+      <path opacity="0.18" d="M1.5 1.5L8.40366 8.35301H1.5L1.5 1.5Z" fill={`url(#${id}-paint3)`} />
+      <path opacity="0.18" d="M1.5 16.6264C1.50016 18.1843 2.12371 19.6783 3.23348 20.7799C4.34326 21.8814 5.84838 22.5002 7.41776 22.5002H8.40366V9.77344L1.5 16.6264Z" fill={`url(#${id}-paint4)`} />
+      <path opacity="0.18" d="M16.582 1.5C18.1514 1.5 19.6565 2.11884 20.7663 3.22037C21.876 4.32189 22.4996 5.81588 22.4997 7.37375V8.35301H9.67773L16.582 1.5Z" fill={`url(#${id}-paint5)`} />
+      <path d="M16.5814 9.77344H9.67773V16.6265H16.5814V9.77344Z" fill={`url(#${id}-paint6)`} />
+      <path opacity="0.18" d="M9.67773 9.77344L16.5814 16.6264H9.67773V9.77344Z" fill={`url(#${id}-paint7)`} />
+      <defs>
+        <linearGradient id={`${id}-paint0`} x1="18.3863" y1="18.8381" x2="-10.6333" y2="-11.652" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#E82A73" />
+          <stop offset="0.113" stopColor="#DE2D7A" />
+          <stop offset="0.3" stopColor="#C5388F" />
+          <stop offset="0.54" stopColor="#9B4AB0" />
+          <stop offset="0.818" stopColor="#6262DE" />
+          <stop offset="0.994" stopColor="#3B73FF" />
+        </linearGradient>
+        <linearGradient id={`${id}-paint1`} x1="23.3075" y1="14.1575" x2="13.4745" y2="-21.4763" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#E82A73" />
+          <stop offset="0.113" stopColor="#DE2D7A" />
+          <stop offset="0.3" stopColor="#C5388F" />
+          <stop offset="0.54" stopColor="#9B4AB0" />
+          <stop offset="0.818" stopColor="#6262DE" />
+          <stop offset="0.994" stopColor="#3B73FF" />
+        </linearGradient>
+        <linearGradient id={`${id}-paint2`} x1="13.6297" y1="23.3656" x2="-21.571" y2="12.6417" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#E82A73" />
+          <stop offset="0.113" stopColor="#DE2D7A" />
+          <stop offset="0.3" stopColor="#C5388F" />
+          <stop offset="0.54" stopColor="#9B4AB0" />
+          <stop offset="0.818" stopColor="#6262DE" />
+          <stop offset="0.994" stopColor="#3B73FF" />
+        </linearGradient>
+        <linearGradient id={`${id}-paint3`} x1="-1.87589" y1="-7.05941" x2="7.9842" y2="15.5336" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#E82A73" />
+          <stop offset="0.114" stopColor="#DE286E" />
+          <stop offset="0.303" stopColor="#C52361" />
+          <stop offset="0.544" stopColor="#9B1A4D" />
+          <stop offset="0.825" stopColor="#620F30" />
+          <stop offset="0.994" stopColor="#3D081E" />
+        </linearGradient>
+        <linearGradient id={`${id}-paint4`} x1="-0.792015" y1="0.851978" x2="21.5387" y2="15.6868" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#E82A73" />
+          <stop offset="0.114" stopColor="#DE286E" />
+          <stop offset="0.303" stopColor="#C52361" />
+          <stop offset="0.544" stopColor="#9B1A4D" />
+          <stop offset="0.825" stopColor="#620F30" />
+          <stop offset="0.994" stopColor="#3D081E" />
+        </linearGradient>
+        <linearGradient id={`${id}-paint5`} x1="-487.329" y1="483.63" x2="-483.503" y2="513.841" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#E82A73" />
+          <stop offset="0.114" stopColor="#DE286E" />
+          <stop offset="0.303" stopColor="#C52361" />
+          <stop offset="0.544" stopColor="#9B1A4D" />
+          <stop offset="0.825" stopColor="#620F30" />
+          <stop offset="0.994" stopColor="#3D081E" />
+        </linearGradient>
+        <linearGradient id={`${id}-paint6`} x1="18.4868" y1="18.744" x2="-10.5328" y2="-11.7461" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#FF3C82" />
+          <stop offset="0.103" stopColor="#F53E88" />
+          <stop offset="0.274" stopColor="#DC4598" />
+          <stop offset="0.492" stopColor="#B251B2" />
+          <stop offset="0.745" stopColor="#7961D7" />
+          <stop offset="0.994" stopColor="#3B73FF" />
+        </linearGradient>
+        <linearGradient id={`${id}-paint7`} x1="6.30184" y1="1.21403" x2="16.1619" y2="23.8071" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#E82A73" />
+          <stop offset="0.114" stopColor="#DE286E" />
+          <stop offset="0.303" stopColor="#C52361" />
+          <stop offset="0.544" stopColor="#9B1A4D" />
+          <stop offset="0.825" stopColor="#620F30" />
+          <stop offset="0.994" stopColor="#3D081E" />
+        </linearGradient>
+      </defs>
+    </>
+  );
+}
 
 // BrandMark supplies the SVG frame. Keep artwork in the source coordinates.
 export const connectorLogos = new Map<string, { viewBox: string; paths: ReactElement }>([
+  ['fireflies', {
+    viewBox: '0 0 24 24',
+    paths: <FirefliesPaths />,
+  }],
   // https://drive.google.com/file/d/1LoJbdtbD_-GsI0BWV4pdX3-ixZ0LFxEK/view (Granola press kit)
   ['granola', {
     viewBox: '62 62 361 376',

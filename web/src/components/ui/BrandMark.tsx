@@ -1,5 +1,4 @@
 import {
-  AudioLines,
   BookOpen,
   Clock,
   Cloud,
@@ -213,7 +212,6 @@ const connectorSymbols = new Map([
   ['deepwiki', BookOpen],
   ['exa', Search],
   ['firecrawl', Flame],
-  ['fireflies', AudioLines],
   ['klaviyo', Mail],
   ['microsoft-learn', GraduationCap],
   ['tavily', Search],
