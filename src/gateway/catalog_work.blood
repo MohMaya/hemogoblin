@@ -89,5 +89,16 @@ pub fn work_connectors() -> Vec<CatalogConnector> {
             setup_hint: .Some("Review the requested access to bookings, team settings and personal contacts when you sign in.")
             docs_url: "https://cal.com/docs/mcp-server"
         },
+        CatalogConnector {
+            slug: "mobbin"
+            name: "Mobbin"
+            category: "design"
+            description: "Find real app screens and organize design references in collections."
+            transport_kind: "http"
+            default_url: .Some("https://api.mobbin.com/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Sign in with a Mobbin Pro, Team or Enterprise account.")
+            docs_url: "https://docs.mobbin.com/mcp/introduction"
+        },
     ]
 }

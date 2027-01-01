@@ -57,6 +57,7 @@ import {
   siWindsurf,
   siZedindustries,
 } from 'simple-icons';
+import mobbinMark from './brands/mobbin.svg';
 import type { ClientSlug } from '../../types/protocol';
 import { connectorLogos } from './connectorLogos';
 
@@ -194,6 +195,10 @@ const connectorBrands = new Map([
   ['zapier', siZapier],
 ]);
 
+const providerMarks = new Map<string, string>([
+  ['mobbin', mobbinMark],
+]);
+
 export function IntegrationIcon(props: {
   readonly slug: string;
   readonly transportKind?: 'http' | 'stdio';
@@ -203,6 +208,8 @@ export function IntegrationIcon(props: {
   const s = props.slug.toLowerCase();
   const cls = 'shrink-0 text-ink-secondary';
 
+  const mark = providerMarks.get(s);
+  if (mark) return <img src={mark} width={size} height={size} className="shrink-0" alt="" aria-hidden="true" />;
   const logo = connectorLogos.get(s);
   if (logo) {
     return (

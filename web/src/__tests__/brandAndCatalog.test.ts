@@ -48,7 +48,16 @@ describe('brand icons and catalog grouping', () => {
     for (const connector of catalog.connectors) {
       const icon = renderToStaticMarkup(createElement(IntegrationIcon, { slug: connector.icon_slug }));
       expect(icon).toContain('aria-hidden="true"');
-      expect(icon).toContain('<path');
+      if (icon.includes('<img')) {
+        const asset = icon.match(/<img src="([^"]+)"/)?.[1] ?? '';
+        const extension = asset.endsWith('.png') ? 'png' : 'svg';
+        expect(asset).toBe(resolve(WEB_SRC, 'components/ui/brands', `${connector.icon_slug}.${extension}`));
+        const data = readFileSync(asset);
+        if (extension === 'svg') expect(data.toString()).toContain('<path');
+        else expect(data.subarray(1, 4).toString()).toBe('PNG');
+      } else {
+        expect(icon).toContain('<path');
+      }
       if (icon.includes('lucide-')) generic.push(connector.slug);
     }
     expect(generic.sort()).toEqual(['fetch', 'filesystem', 'memory', 'time']);
