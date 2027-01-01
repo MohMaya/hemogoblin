@@ -245,7 +245,15 @@ priv fn catalog_endpoint_matches(c: CatalogConnector, key: str) -> bool {
 pub fn catalog_match_url(url: str) -> Option<CatalogConnector> {
     let key = normalize_endpoint_key(url)
     for c in official_connector_catalog() {
-        if catalog_endpoint_matches(c, key) { return .Some(c.clone()) }
+        if catalog_endpoint_matches(c, key) {
+            let matched = c.clone()
+            if matched.slug == "parallel" && key == "https://mcp.parallel.ai/mcp?login" {
+                matched.auth_hint = "oauth"
+                matched.auth_header = .None
+                matched.credential_label = .None
+            }
+            return .Some(matched)
+        }
     }
     .None
 }

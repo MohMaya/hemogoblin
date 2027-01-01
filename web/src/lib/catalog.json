@@ -1684,6 +1684,42 @@
       "already_configured": false
     },
     {
+      "slug": "parallel",
+      "name": "Parallel",
+      "category": "docs",
+      "description": "Search the web and extract page content.",
+      "icon_slug": "parallel",
+      "official": true,
+      "verified_url": "https://mcp.parallel.ai/mcp",
+      "transport_kind": "http",
+      "default_url": "https://mcp.parallel.ai/mcp",
+      "default_command": null,
+      "default_args": [],
+      "auth_hint": "api_key",
+      "auth_env_hint": null,
+      "sign_in_verified": false,
+      "auth_header": "Authorization",
+      "credential_label": "Parallel API key",
+      "credential_required": false,
+      "setup_hint": "Leave the key blank for anonymous access with lower limits. A key or sign-in raises limits and adds web research.",
+      "endpoints": [
+        {
+          "label": "Anonymous or API key",
+          "url": "https://mcp.parallel.ai/mcp"
+        },
+        {
+          "label": "Sign in with Parallel",
+          "url": "https://mcp.parallel.ai/mcp?login"
+        }
+      ],
+      "file_arg_placeholder": null,
+      "folder_env": null,
+      "needs_folder_picker": false,
+      "folder_arg_placeholder": null,
+      "docs_url": "https://docs.parallel.ai/integrations/mcp/installation",
+      "already_configured": false
+    },
+    {
       "slug": "filesystem",
       "name": "Filesystem",
       "category": "local",

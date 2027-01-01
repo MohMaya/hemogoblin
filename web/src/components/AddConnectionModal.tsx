@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { LayoutGroup, motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
-import { buildCatalogSetup, catalogAuthSummary, catalogCredentialLabel, catalogEndpointLabel, searchCatalog } from '../lib/catalogSetup';
+import { buildCatalogSetup, catalogAuthSummary, catalogCredentialLabel, catalogEndpointLabel, catalogUsesOAuth, searchCatalog } from '../lib/catalogSetup';
 import {
   CATALOG_FILTER_GROUPS,
   catalogCategoryToGroup,
@@ -84,7 +84,7 @@ export function AddConnectionModal() {
   const [catalogApiKey, setCatalogApiKey] = useState('');
   const [google, setGoogle] = useState(emptyGoogleSetup);
   const [useToken, setUseToken] = useState(false);
-  const catalogOAuth = selectedCatalog?.auth_hint === 'oauth' && !useToken;
+  const catalogOAuth = selectedCatalog && catalogUsesOAuth(selectedCatalog, catalogEndpoint) && !useToken;
   const [catalogBusy, setCatalogBusy] = useState(false);
   const catalogRequestRef = useRef(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -882,7 +882,10 @@ export function AddConnectionModal() {
                           <select
                             id="catalog-endpoint"
                             value={catalogEndpoint || selectedCatalog.endpoints[0]?.url}
-                            onChange={(event) => setCatalogEndpoint(event.target.value)}
+                            onChange={(event) => {
+                              setCatalogEndpoint(event.target.value);
+                              if (selectedCatalog.slug === 'parallel') setCatalogApiKey('');
+                            }}
                             className="h-8 w-full rounded-[7px] border border-line bg-elevated px-2 type-meta text-ink"
                           >
                             {selectedCatalog.endpoints.map((endpoint) => (
@@ -953,7 +956,7 @@ export function AddConnectionModal() {
                         </div>
                       )}
 
-                      {(selectedCatalog.auth_hint === 'api_key' || useToken) && (
+                      {!catalogOAuth && (selectedCatalog.auth_hint === 'api_key' || useToken) && (
                         <div>
                           <label
                             htmlFor="catalog-apikey-input"

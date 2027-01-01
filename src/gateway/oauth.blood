@@ -2006,7 +2006,12 @@ pub fn discover_oauth_metadata(
 ) -> (mcp.oauth.AuthServerMetadata, str, Option<str>) needs { http.Client } fails { OAuthError } {
     let challenge_prm_url: Option<str> = .None
     let challenge_scope: Option<str> = .None
-    if www_authenticate is .Some(hdr) && !hdr.trim().is_empty() {
+    // Parallel's login endpoint advertises a query-specific metadata URL.
+    // Sign-in from the catalog can start before the first 401 arrives.
+    let challenge = if www_authenticate.is_none() && endpoint_url == "https://mcp.parallel.ai/mcp?login" {
+        probe_www_authenticate(endpoint_url)
+    } else { www_authenticate }
+    if challenge is .Some(hdr) && !hdr.trim().is_empty() {
         if (try mcp.oauth.parse_www_authenticate(hdr)) is .Ok(challenges) {
             for ch in challenges {
                 if ch.resource_metadata is .Some(rm) && challenge_prm_url.is_none() {

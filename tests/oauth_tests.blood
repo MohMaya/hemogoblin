@@ -1229,3 +1229,37 @@ test "Google catalog connection needs sign-in after a restart without tokens" {
         assert snap.auth.get_view("cloud") is .Some(info) && info.kind == .OAuth
     }
 }
+
+test "Parallel catalog sign-in follows the query-specific challenge before initialization" {
+    let endpoint = "https://mcp.parallel.ai/mcp?login"
+    let stub = http.ClientStubConfig {}
+    let headers = http.ClientHeaders.new()
+    headers.append("WWW-Authenticate", r#"Bearer resource_metadata="https://mcp.parallel.ai/.well-known/oauth-protected-resource/mcp?login""#)?
+    stub.routes.push(http.StubRoute {
+        method: .Some(.Post)
+        matcher: .Url { url: endpoint.clone() }
+        reply: .Ok { status: 401u16, headers: move headers, body: std.bytes.of_str("{}") }
+    })
+    stub.routes.push(http.StubRoute {
+        method: .Some(.Get)
+        matcher: .Url { url: "https://mcp.parallel.ai/.well-known/oauth-protected-resource/mcp?login" }
+        reply: .Ok {
+            status: 200u16
+            headers: http.ClientHeaders.new()
+            body: std.bytes.of_str(r#"{"resource":"https://mcp.parallel.ai/mcp?login","authorization_servers":["https://platform.parallel.ai"]}"#)
+        }
+    })
+    stub.routes.push(http.StubRoute {
+        method: .Some(.Get)
+        matcher: .Url { url: "https://platform.parallel.ai/.well-known/oauth-authorization-server" }
+        reply: .Ok {
+            status: 200u16
+            headers: http.ClientHeaders.new()
+            body: std.bytes.of_str(r#"{"issuer":"https://platform.parallel.ai","authorization_endpoint":"https://platform.parallel.ai/auth","token_endpoint":"https://platform.parallel.ai/token","code_challenge_methods_supported":["S256"]}"#)
+        }
+    })
+    provide { http.Client.Stub(move stub) } {
+        let (meta, resource, _) = discover_oauth_metadata(endpoint, .None)?
+        assert meta.issuer == "https://platform.parallel.ai" && resource == endpoint
+    }
+}
