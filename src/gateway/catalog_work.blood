@@ -135,5 +135,16 @@ pub fn work_connectors() -> Vec<CatalogConnector> {
             setup_hint: .Some("Sign in with a Discord account that belongs to the Rex server. This read-only connection cannot control terminals.")
             docs_url: "https://www.superlogical.com/rex/docs/community/community-mcp"
         },
+        CatalogConnector {
+            slug: "drawio"
+            name: "draw.io"
+            category: "design"
+            description: "Turn XML, Mermaid or CSV into a diagram link."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.draw.io/mcp")
+            auth_hint: "none"
+            setup_hint: .Some("Diagram data goes to the hosted server. Open the returned link in draw.io when inline previews are unavailable.")
+            docs_url: "https://github.com/jgraph/drawio-mcp"
+        },
     ]
 }
