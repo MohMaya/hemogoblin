@@ -9,6 +9,7 @@ import type {
   WorkspacePolicy,
 } from '../types/protocol';
 import { Button } from './ui/Button';
+import { SelectField } from './ui/SelectField';
 import { ClientIcon } from './ui/BrandMark';
 import { DialogShell } from './ui/DialogShell';
 
@@ -208,18 +209,17 @@ export function ConnectClientModal() {
             >
               Sync mode
             </label>
-            <select
+            <SelectField
               id="sync-mode-select"
               value={mode}
               onChange={(ev) => {
                 const v = ev.target.value;
                 if (v === 'connect_and_migrate' || v === 'connect_only') setMode(v);
               }}
-              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 type-meta text-ink focus:border-line-strong focus:outline-none"
             >
               <option value="connect_and_migrate">Connect &amp; migrate existing servers</option>
               <option value="connect_only">Connect only (keep standalone servers)</option>
-            </select>
+            </SelectField>
           </div>
 
           <div>
@@ -229,18 +229,17 @@ export function ConnectClientModal() {
             >
               Tool profile
             </label>
-            <select
+            <SelectField
               id="sync-profile-select"
               value={profile}
               onChange={(ev) => setProfile(ev.target.value)}
-              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 type-meta text-ink focus:border-line-strong focus:outline-none"
             >
               {profiles.map((p) => (
                 <option key={p.name} value={p.name}>
                   {p.display_name} ({p.mode === 'dynamic' ? 'Dynamic' : pluralize(p.active_tools, 'tool')})
                 </option>
               ))}
-            </select>
+            </SelectField>
           </div>
         </div>
 
@@ -253,18 +252,18 @@ export function ConnectClientModal() {
             >
               Target config file
             </label>
-            <select
+            <SelectField
+              mono
               id="sync-file-select"
               value={filePath ?? ''}
               onChange={(ev) => setFilePath(ev.target.value)}
-              className="h-8 w-full rounded-[6px] border border-line bg-surface px-2.5 font-mono type-meta text-ink focus:border-line-strong focus:outline-none"
             >
               {activeClient.files.map((f) => (
                 <option key={f.path} value={f.path}>
                   [{f.scope}] {f.path}
                 </option>
               ))}
-            </select>
+            </SelectField>
           </div>
         )}
 

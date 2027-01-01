@@ -42,6 +42,7 @@ import type {
 import { emptyGoogleSetup, gmailEndpoint, needsGoogleClient } from '../lib/googleSetup';
 import { GoogleOAuthFields } from './GoogleOAuthFields';
 import { Button } from './ui/Button';
+import { SelectField } from './ui/SelectField';
 import { ClientIcon, IntegrationIcon } from './ui/BrandMark';
 import { DialogShell } from './ui/DialogShell';
 import { KbdShortcut } from './ui/Kbd';
@@ -877,7 +878,7 @@ export function AddConnectionModal() {
                           <label htmlFor="catalog-endpoint" className="mb-1 block type-meta font-medium text-ink-secondary">
                             {catalogEndpointLabel(selectedCatalog.slug)}
                           </label>
-                          <select
+                          <SelectField
                             id="catalog-endpoint"
                             value={catalogEndpoint || selectedCatalog.endpoints[0]?.url}
                             onChange={(event) => {
@@ -885,12 +886,11 @@ export function AddConnectionModal() {
                               if (selectedCatalog.slug === 'parallel') setCatalogApiKey('');
                               if (google.createDrafts) setGoogle({ ...google, createDrafts: false });
                             }}
-                            className="h-8 w-full rounded-[7px] border border-line bg-elevated px-2 type-meta text-ink"
                           >
                             {selectedCatalog.endpoints.map((endpoint) => (
                               <option key={endpoint.url} value={endpoint.url}>{endpoint.label}</option>
                             ))}
-                          </select>
+                          </SelectField>
                         </div>
                       )}
 
@@ -936,15 +936,14 @@ export function AddConnectionModal() {
                           <label htmlFor="gmail-access" className="mb-1 block type-meta font-medium text-ink-secondary">
                             Gmail access
                           </label>
-                          <select
+                          <SelectField
                             id="gmail-access"
                             value={google.createDrafts ? 'drafts' : 'read'}
                             onChange={(event) => setGoogle({ ...google, createDrafts: event.target.value === 'drafts' })}
-                            className="h-8 w-full rounded-[7px] border border-line bg-elevated px-2 type-meta text-ink"
                           >
                             <option value="read">Read only</option>
                             <option value="drafts">Read and create drafts</option>
-                          </select>
+                          </SelectField>
                         </div>
                       )}
                       {needsGoogleClient(selectedCatalog.slug) && (
@@ -956,18 +955,17 @@ export function AddConnectionModal() {
                           <label htmlFor="catalog-auth" className="mb-1 block type-meta font-medium text-ink-secondary">
                             Authentication
                           </label>
-                          <select
+                          <SelectField
                             id="catalog-auth"
                             value={useToken ? 'token' : 'oauth'}
                             onChange={(event) => {
                               setUseToken(event.target.value === 'token');
                               setCatalogApiKey('');
                             }}
-                            className="h-8 w-full rounded-[7px] border border-line bg-elevated px-2 type-meta text-ink"
                           >
                             <option value="oauth">Sign in with {selectedCatalog.name}</option>
                             <option value="token">{catalogCredentialLabel(selectedCatalog)}</option>
-                          </select>
+                          </SelectField>
                         </div>
                       )}
 

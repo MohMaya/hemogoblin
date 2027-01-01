@@ -46,6 +46,8 @@ Check **Tools** after connecting. [OAuth · Preview](connector-compatibility.md)
 
 ![Selecting a Datadog region before adding a token](assets/ui-connector-setup.png)
 
+For a region-specific server such as Knock, choose the region before you sign in or enter a token. The same region applies to both methods. See the setup in [light mode](assets/ui-knock-light.png) or [dark mode](assets/ui-knock-dark.png).
+
 ### Google Cloud
 
 Create a **Desktop app** OAuth client and enable the [Cloud CLI Execution API](https://docs.cloud.google.com/sdk/use-gcloud-mcp) on a billing-enabled project. Grant MCP Tool User and only the IAM roles needed for the commands you intend to run. Start Hemogoblin from an environment that supplies the client secret. For example, with `HEMOGOBLIN_GOOGLE_CLIENT_SECRET` already exported, run `/Applications/Hemogoblin.app/Contents/MacOS/hemogoblin ui` after quitting the existing app. Enter the variable name, client ID and quota project ID in setup. The private config stores the variable name. The OAuth store retains client credentials for refresh.
