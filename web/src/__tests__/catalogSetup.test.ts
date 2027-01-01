@@ -150,6 +150,19 @@ describe('catalog setup', () => {
     });
   });
 
+  test('Knock uses the EU endpoint for both sign-in and service tokens', () => {
+    const knock = connector('knock');
+    const eu = 'https://mcp.eu.knock.app/mcp';
+    expect(buildCatalogSetup(knock, '', 'stale', '', eu)).toMatchObject({
+      start_oauth: true, transport: { url: eu, headers: undefined },
+    });
+    expect(buildCatalogSetup(knock, '', 'token', '', eu, { useToken: true })).toMatchObject({
+      start_oauth: false, transport: { url: eu, headers: [{ key: 'Authorization', value: 'Bearer token' }] },
+    });
+    expect(buildCatalogSetup(knock, '', '', '', eu, { useToken: true })).toBeNull();
+    expect(buildCatalogSetup(knock, '', '', '')?.transport).toMatchObject({ url: 'https://mcp.knock.app/mcp' });
+  });
+
   test('requires a GitHub token, adds Bearer, and preserves the account label', () => {
     const github = connector('github');
     expect(buildCatalogSetup(github, '', ' ', ' Work ')).toBeNull();

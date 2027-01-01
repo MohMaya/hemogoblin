@@ -181,5 +181,22 @@ pub fn work_connectors() -> Vec<CatalogConnector> {
             setup_hint: .Some("Requires an Excalidraw+ workspace. Grant only the drawing permissions your agent needs.")
             docs_url: "https://plus.excalidraw.com/docs/mcp"
         },
+        CatalogConnector {
+            slug: "knock"
+            name: "Knock"
+            category: "communication"
+            description: "Inspect notification deliveries and manage workflows."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.knock.app/mcp")
+            endpoints: [
+                CatalogEndpoint { label: "Global (via US)", url: "https://mcp.knock.app/mcp" },
+                CatalogEndpoint { label: "EU only", url: "https://mcp.eu.knock.app/mcp" },
+            ]
+            auth_hint: "oauth"
+            auth_header: .Some("Authorization")
+            credential_label: .Some("Knock service token")
+            setup_hint: .Some("Choose EU only to keep traffic in the EU. At sign-in, select your account and choose Read only to prevent edits. Service tokens can allow changes.")
+            docs_url: "https://docs.knock.app/ai/mcp-server"
+        },
     ]
 }
