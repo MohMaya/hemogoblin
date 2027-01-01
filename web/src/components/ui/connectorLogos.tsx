@@ -172,6 +172,18 @@ export const connectorLogos = new Map<string, { viewBox: string; paths: ReactEle
     viewBox: '10 10 219.05 150',
     paths: <path className="fill-[#232426] [[data-theme=dark]_&]:fill-[#FFFAF3]" fillRule="evenodd" d="M10 10H229.045L185.735 84.9857L229.045 159.979H116.994L116.987 160H115.173L115.165 159.979H10V10Z" />,
   }],
+  // https://learn.microsoft.com/ · Microsoft Learn site header
+  ['microsoft-learn', {
+    viewBox: '0 0 25 25',
+    paths: (
+      <>
+        <path d="M11.5216 0.5H0V11.9067H11.5216V0.5Z" fill="#f25022" />
+        <path d="M24.2418 0.5H12.7202V11.9067H24.2418V0.5Z" fill="#7fba00" />
+        <path d="M11.5216 13.0933H0V24.5H11.5216V13.0933Z" fill="#00a4ef" />
+        <path d="M24.2418 13.0933H12.7202V24.5H24.2418V13.0933Z" fill="#ffb900" />
+      </>
+    ),
+  }],
   // https://cdn.prod.website-files.com/656da6fea306219773d04208/69f1f07236c38c800a45a687_monday-logo.svg
   ['monday', {
     viewBox: '11 17.8 24 14',

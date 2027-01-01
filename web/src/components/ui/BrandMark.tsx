@@ -2,7 +2,6 @@ import {
   BookOpen,
   Clock,
   Flame,
-  GraduationCap,
   Search,
   Workflow,
   Activity,
@@ -202,7 +201,6 @@ const connectorSymbols = new Map([
   ['aws-knowledge', BookOpen],
   ['exa', Search],
   ['firecrawl', Flame],
-  ['microsoft-learn', GraduationCap],
   ['tavily', Search],
   ['time', Clock],
 ]);
