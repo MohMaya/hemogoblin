@@ -288,6 +288,7 @@ pub struct ToolRoute {
     pub upstream_name: str
     pub description: str
     pub enabled: bool
+    pub confirm_cloud_command: bool = false
     pub locked: bool = false
     pub connection_id: u64 = 0u64
     pub schema_bytes: u64
@@ -494,6 +495,12 @@ priv fn build_route_table_inner(
                     }
                 }
             }
+            // Both Cloud CLI tools accept arbitrary commands, including writes.
+            // Decide once per server, independent of account labels and tool prefixes.
+            let confirm_cloud_command = match srv.transport {
+                .Http { url, .. } => normalize_endpoint_key(url) == "https://cloudcli.googleapis.com/mcp"
+                .Stdio { .. } => false
+            }
             for tool in inv.tools {
                 let raw_name = tool.name.clone()
                 let desc = tool.description.clone() ?? ""
@@ -553,6 +560,7 @@ priv fn build_route_table_inner(
                     upstream_name: raw_name
                     description: desc
                     enabled: allowed
+                    confirm_cloud_command
                     locked: locked || !srv.enabled
                     connection_id: inv.connection_id
                     schema_bytes

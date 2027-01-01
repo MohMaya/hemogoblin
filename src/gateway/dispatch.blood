@@ -852,6 +852,19 @@ pub fn GatewayEngine.dispatch_tool_call_checked(
 
     // 2. HTTP upstream path (exclusive checkout, pre-call OAuth refresh, 401 retry once, 404 re-init retry once)
     if is_http {
+        // Prompt outside the gateway lock, before reserving a pool slot. The
+        // checkout below rejects a connection replaced while the user decided.
+        if route.confirm_cloud_command {
+            let detail = "Hemogoblin · ${route.server_id} · ${route.upstream_name}\nThis may change or delete resources.\n$arguments_raw"
+            let approved = ProcessMetricsSys.confirm_cloud_command(detail) == 1i32
+            let cancelled = cancel_flag is .Some(cf) && (cf.with { a => a.load(.Acquire) })
+            if !approved || cancelled || eng.should_stop() {
+                let msg = "Google Cloud command stopped. Local approval is required for each call. Check the desktop prompt or shorten the command."
+                let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+                record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), "", msg, .Some(msg.clone()), .None, client_name)
+                return mcp.Tool.Result.error(msg)
+            }
+        }
         match disp_checkout_http_client(eng, route.server_id, connection, call_timeout_ms) {
             .Replaced => {
                 let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64

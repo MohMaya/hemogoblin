@@ -1181,3 +1181,51 @@ test "Calendly dynamic registration alone uses a localhost callback" {
     assert oauth_callback_uri("https://mcp.calendly.com.example.org", 3456u16, true) == ip
     assert oauth_callback_uri("https://mcp.linear.app/mcp", 3456u16, true) == ip
 }
+
+test "Google catalog discovery uses the exact Google issuer and requested scopes" {
+    let stub = http.ClientStubConfig {}
+    stub.routes.push(http.StubRoute {
+        method: .Some(.Get)
+        matcher: .Url { url: "https://cloudcli.googleapis.com/.well-known/oauth-protected-resource/mcp" }
+        reply: .Ok {
+            status: 200u16
+            headers: http.ClientHeaders.new()
+            body: std.bytes.of_str(r#"{"resource":"https://cloudcli.googleapis.com/mcp","authorization_servers":["https://accounts.google.com/"],"scopes_supported":["extra"]}"#)
+        }
+    })
+    stub.routes.push(http.StubRoute {
+        method: .Some(.Get)
+        matcher: .Url { url: "https://accounts.google.com/.well-known/oauth-authorization-server" }
+        reply: .Ok {
+            status: 200u16
+            headers: http.ClientHeaders.new()
+            body: std.bytes.of_str(r#"{"issuer":"https://accounts.google.com","authorization_endpoint":"https://accounts.google.com/o/oauth2/v2/auth","token_endpoint":"https://oauth2.googleapis.com/token","code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["client_secret_post","client_secret_basic"]}"#)
+        }
+    })
+    provide { http.Client.Stub(move stub) } {
+        let (meta, _, sc) = discover_oauth_metadata("https://cloudcli.googleapis.com/mcp", .None, ["https://www.googleapis.com/auth/cloud-platform"])?
+        assert meta.issuer == "https://accounts.google.com"
+        assert sc == .Some("https://www.googleapis.com/auth/cloud-platform")
+    }
+}
+
+test "Google catalog connection needs sign-in after a restart without tokens" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
+        let cfg = GatewayConfig {}
+        cfg.servers.push(ServerConfig {
+            id: "cloud"
+            name: "Google Cloud"
+            transport: .Http {
+                url: "https://cloudcli.googleapis.com/mcp"
+                oauth_client_id: .Some("123-test.apps.googleusercontent.com")
+                oauth_client_secret_env: .Some("TEST_GOOGLE_SECRET")
+            }
+        })
+        let eng = GatewayEngine.new(move cfg, .None)?
+        defer eng.release()
+        eng.connect_server_with_env("cloud", Map.new())
+        let snap = eng.snapshot()
+        assert snap.statuses.get_view("cloud") is .Some(.NeedsAuth { .. })
+        assert snap.auth.get_view("cloud") is .Some(info) && info.kind == .OAuth
+    }
+}

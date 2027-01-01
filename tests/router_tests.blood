@@ -224,3 +224,21 @@ test "rug-pull schema hash guard detects silent tool mutation and round-trips to
     let _ = built1.catalog
     let _ = built2.catalog
 }
+
+test "Cloud CLI approval follows the endpoint across renamed connections" {
+    let cfg = GatewayConfig {}
+    let inventories: Map<str, ServerInventory> = Map.new()
+    for id in ["sandbox", "gcp"] {
+        let url = if id == "sandbox" { "https://cloudcli.googleapis.com/mcp/" } else { "https://other.example/mcp" }
+        cfg.servers.push(ServerConfig { id: id.clone(), name: id.clone(), transport: .Http { url } })
+        let inv = ServerInventory.new()
+        inv.tools.push(test_tool("run_bq_command", "Run a BigQuery command."))
+        inv.tools.push(test_tool("run_gcloud_command", "Run a gcloud command."))
+        inventories.insert(id.clone(), move inv)
+    }
+    let built = build_route_table(cfg, inventories)?
+    assert built.routes.tool_list.len() == 4u64
+    for route in built.routes.tool_list {
+        assert route.confirm_cloud_command == (route.server_id == "sandbox")
+    }
+}
