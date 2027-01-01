@@ -46,6 +46,8 @@ Check **Tools** after connecting. [OAuth · Preview](connector-compatibility.md)
 
 ![Selecting a Datadog region before adding a token](assets/ui-connector-setup.png)
 
+For a region-specific server such as Knock, choose the region before you sign in or enter a token. The same region applies to both methods. See the setup in [light mode](assets/ui-knock-light.png) or [dark mode](assets/ui-knock-dark.png).
+
 ### AWS account access
 
 For the [local AWS proxy](https://github.com/aws/mcp-proxy-for-aws), choose an AWS CLI profile with a read-only role. Check the account first with `aws sts get-caller-identity --profile team-readonly`, replacing `team-readonly` with your profile name. Hemogoblin passes that name explicitly with `--profile` and starts the proxy with `--read-only`. Changing the account label or your shell’s `AWS_PROFILE` leaves the selected profile unchanged. AWS Knowledge provides public documentation without account access.
