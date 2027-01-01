@@ -46,6 +46,10 @@ Check **Tools** after connecting. [OAuth · Preview](connector-compatibility.md)
 
 ![Selecting a Datadog region before adding a token](assets/ui-connector-setup.png)
 
+### AWS account access
+
+For the [local AWS proxy](https://github.com/aws/mcp-proxy-for-aws), choose an AWS CLI profile with a read-only role. Check the account first with `aws sts get-caller-identity --profile team-readonly`, replacing `team-readonly` with your profile name. Hemogoblin passes that name explicitly with `--profile` and starts the proxy with `--read-only`. Changing the account label or your shell’s `AWS_PROFILE` leaves the selected profile unchanged. AWS Knowledge provides public documentation without account access.
+
 ### Google Cloud
 
 Create a **Desktop app** OAuth client and enable the [Cloud CLI Execution API](https://docs.cloud.google.com/sdk/use-gcloud-mcp) on a billing-enabled project. Grant MCP Tool User and only the IAM roles needed for the commands you intend to run. Start Hemogoblin from an environment that supplies the client secret. For example, with `HEMOGOBLIN_GOOGLE_CLIENT_SECRET` already exported, run `/Applications/Hemogoblin.app/Contents/MacOS/hemogoblin ui` after quitting the existing app. Enter the variable name, client ID and quota project ID in setup. The private config stores the variable name. The OAuth store retains client credentials for refresh.

@@ -1405,6 +1405,42 @@
       "already_configured": false
     },
     {
+      "slug": "aws",
+      "name": "AWS",
+      "category": "cloud",
+      "description": "Run commands in an AWS account with AWS Sign-in.",
+      "icon_slug": "aws",
+      "official": true,
+      "verified_url": "https://aws-mcp.us-east-1.api.aws/mcp?oauth=initialize",
+      "transport_kind": "http",
+      "default_url": "https://aws-mcp.us-east-1.api.aws/mcp?oauth=initialize",
+      "default_command": null,
+      "default_args": [],
+      "auth_hint": "oauth",
+      "auth_env_hint": null,
+      "sign_in_verified": false,
+      "auth_header": null,
+      "credential_label": null,
+      "credential_required": false,
+      "setup_hint": "Use a limited IAM role with signin:AuthorizeOAuth2Access and signin:CreateOAuth2Token. Agents can change resources. If AWS declines registration, use AWS (local proxy).",
+      "endpoints": [
+        {
+          "label": "Require sign-in at startup",
+          "url": "https://aws-mcp.us-east-1.api.aws/mcp?oauth=initialize"
+        },
+        {
+          "label": "Standard endpoint",
+          "url": "https://aws-mcp.us-east-1.api.aws/mcp"
+        }
+      ],
+      "file_arg_placeholder": null,
+      "folder_env": null,
+      "needs_folder_picker": false,
+      "folder_arg_placeholder": null,
+      "docs_url": "https://docs.aws.amazon.com/agent-toolkit/latest/userguide/oauth-authentication.html",
+      "already_configured": false
+    },
+    {
       "slug": "deepwiki",
       "name": "DeepWiki",
       "category": "developer",
@@ -2046,6 +2082,39 @@
       "needs_folder_picker": false,
       "folder_arg_placeholder": null,
       "docs_url": "https://firebase.google.com/docs/ai-assistance/mcp-server",
+      "already_configured": false
+    },
+    {
+      "slug": "aws-local",
+      "name": "AWS (local proxy)",
+      "category": "cloud",
+      "description": "Use your local AWS credentials to access AWS through a read-only proxy.",
+      "icon_slug": "aws-local",
+      "official": true,
+      "verified_url": null,
+      "transport_kind": "stdio",
+      "default_url": null,
+      "default_command": "uvx",
+      "default_args": [
+        "mcp-proxy-for-aws-cli@latest",
+        "https://aws-mcp.us-east-1.api.aws/mcp",
+        "--read-only",
+        "--profile",
+        "default"
+      ],
+      "auth_hint": "none",
+      "auth_env_hint": null,
+      "sign_in_verified": false,
+      "auth_header": null,
+      "credential_label": null,
+      "credential_required": false,
+      "setup_hint": "Requires uvx, Python 3.11 or later and local AWS credentials. Choose a local AWS CLI profile with a read-only IAM role. The account label only names the connection.",
+      "endpoints": [],
+      "file_arg_placeholder": null,
+      "folder_env": null,
+      "needs_folder_picker": false,
+      "folder_arg_placeholder": null,
+      "docs_url": "https://github.com/aws/mcp-proxy-for-aws",
       "already_configured": false
     }
   ]

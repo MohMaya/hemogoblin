@@ -260,6 +260,7 @@ pub fn catalog_icon_for_server(srv: ServerConfig) -> str {
         }
         .Stdio { command, args, .. } => {
             let joined = std.text.ascii_lower_str("$command ${std.text.join(args, " ")}")
+            if args.contains("mcp-proxy-for-aws-cli@latest") { return "aws-local" }
             if args.contains("firebase-tools@latest") && args.contains("mcp") { return "firebase" }
             if args.contains("@drawio/mcp") { return "drawio-local" }
             if args.contains("resend-mcp") { return "resend-local" }
