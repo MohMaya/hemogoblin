@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import catalog from '../lib/catalog.json';
+import client from '../../../docs/oauth-client.json';
 import { buildCatalogSetup, catalogAuthSummary, catalogHeaders, searchCatalog, googleServiceEndpoint } from '../lib/catalogSetup';
 import { decodeListCatalogResult } from '../lib/decoders';
 
@@ -91,12 +92,21 @@ describe('catalog setup', () => {
     });
   });
 
-  test('registers tldraw with the published identity and an exact loopback callback', () => {
-    expect(buildCatalogSetup(connector('tldraw'), '', '', '')).toMatchObject({
-      start_oauth: true,
-      oauth_client_metadata_url: 'https://cdn.jsdelivr.net/gh/MohMaya/hemogoblin@main/docs/oauth-client.json',
-      oauth_redirect_port: 43123,
-    });
+  test('uses the published native identity and its exact callback for metadata clients', () => {
+    expect(client.redirect_uris).toEqual(['http://127.0.0.1:43123/callback']);
+    expect(client.token_endpoint_auth_method).toBe('none');
+    for (const slug of ['vercel', 'tldraw', 'excalidraw-plus']) {
+      expect(buildCatalogSetup(connector(slug), '', '', '')).toMatchObject({
+        start_oauth: true,
+        oauth_client_metadata_url: 'https://cdn.jsdelivr.net/gh/MohMaya/hemogoblin@main/docs/oauth-client.json',
+        oauth_redirect_port: 43123,
+      });
+    }
+    expect(buildCatalogSetup(connector('vercel'), '', '', '')?.transport)
+      .toEqual({ kind: 'http', url: 'https://mcp.vercel.com' });
+    const key = buildCatalogSetup(connector('excalidraw-plus'), '', 'test', '', '', { useToken: true });
+    expect(key?.oauth_client_metadata_url).toBeUndefined();
+    expect(key?.oauth_redirect_port).toBeUndefined();
     expect(buildCatalogSetup(connector('linear'), '', '', '')?.oauth_client_metadata_url).toBeUndefined();
   });
 

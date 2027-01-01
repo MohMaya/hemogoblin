@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { LayoutGroup, motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
-import { buildCatalogSetup, catalogAuthSummary, catalogCredentialLabel, catalogConnectionName, catalogEndpointLabel, catalogUsesOAuth, searchCatalog, googleServiceEndpoint } from '../lib/catalogSetup';
+import { buildCatalogSetup, catalogAuthSummary, catalogCredentialLabel, catalogConnectionName, catalogEndpointLabel, catalogUsesOAuth, searchCatalog, signInPreviewHint, googleServiceEndpoint } from '../lib/catalogSetup';
 import {
   CATALOG_FILTER_GROUPS,
   catalogCategoryToGroup,
@@ -813,9 +813,7 @@ export function AddConnectionModal() {
                           </p>
                         )}
                         {catalogOAuth && !selectedCatalog.sign_in_verified && (
-                          <p>Sign-in is in preview. {needsGoogleClient(selectedCatalog.slug)
-                            ? 'Use a Google OAuth client you control.'
-                            : selectedCatalog.name + ' may decline Hemogoblin’s registration.'}</p>
+                          <p>Sign-in is in preview. {signInPreviewHint(selectedCatalog)}</p>
                         )}
                         {catalogOAuth && (
                           <p>
