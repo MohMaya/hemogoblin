@@ -198,5 +198,27 @@ pub fn work_connectors() -> Vec<CatalogConnector> {
             setup_hint: .Some("Choose EU only to keep traffic in the EU. At sign-in, select your account and choose Read only to prevent edits. Service tokens can allow changes.")
             docs_url: "https://docs.knock.app/ai/mcp-server"
         },
+        CatalogConnector {
+            slug: "google-workspace"
+            name: "Google Workspace"
+            category: "communication"
+            description: "Connect Gmail, Drive, Docs, Sheets, Slides, Calendar, Chat, Tasks or People."
+            transport_kind: "http"
+            default_url: .Some("https://gmailmcp.googleapis.com/mcp/v1")
+            endpoints: [
+                CatalogEndpoint { label: "Gmail", url: "https://gmailmcp.googleapis.com/mcp/v1" },
+                CatalogEndpoint { label: "Google Drive", url: "https://drivemcp.googleapis.com/mcp/v1" },
+                CatalogEndpoint { label: "Google Docs", url: "https://docsmcp.googleapis.com/mcp/v1" },
+                CatalogEndpoint { label: "Google Sheets", url: "https://sheetsmcp.googleapis.com/mcp/v1" },
+                CatalogEndpoint { label: "Google Slides", url: "https://slidesmcp.googleapis.com/mcp/v1" },
+                CatalogEndpoint { label: "Google Calendar", url: "https://calendarmcp.googleapis.com/mcp/v1" },
+                CatalogEndpoint { label: "Google Chat", url: "https://chatmcp.googleapis.com/mcp/v1" },
+                CatalogEndpoint { label: "Google Tasks", url: "https://tasksmcp.googleapis.com/mcp/v1" },
+                CatalogEndpoint { label: "Google People", url: "https://people.googleapis.com/mcp/v1" },
+            ]
+            auth_hint: "oauth"
+            setup_hint: .Some("Add one service at a time. Enable its MCP API and select “Use this client for an AI-powered agent” in Google Cloud. Personal mode is for your own account. Access starts read-only. Tools that need Google approval forms are unavailable.")
+            docs_url: "https://developers.google.com/workspace/guides/configure-mcp-servers"
+        },
     ]
 }

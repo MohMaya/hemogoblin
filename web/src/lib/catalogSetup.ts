@@ -9,7 +9,7 @@ export function searchCatalog(connectors: readonly CatalogConnector[], search: s
   // Enter should open GitHub even when it is configured and DeepWiki mentions GitHub.
   const exact = connectors.find((c) => c.slug === query || c.name.toLowerCase() === query);
   const matches = connectors.filter((c) =>
-    [c.slug, c.name, c.description, c.category].some((field) => field.toLowerCase().includes(query)),
+    [c.slug, c.name, c.description, c.category, ...c.endpoints.map(({ label }) => label)].some((field) => field.toLowerCase().includes(query)),
   );
   return exact ? [exact, ...matches.filter((c) => c !== exact)] : matches;
 }
@@ -19,10 +19,26 @@ const endpointLabels = new Map([
   ['launchdarkly', 'Tools'],
   ['aws', 'Connection'],
   ['parallel', 'Access'],
+  ['google-workspace', 'Service'],
+  ['gcp', 'Service'],
 ]);
 
 export function catalogEndpointLabel(slug: string) {
   return endpointLabels.get(slug) ?? 'Region';
+}
+
+export function googleServiceEndpoint(connector: CatalogConnector, search: string) {
+  const query = search.trim().toLowerCase();
+  if (!needsGoogleClient(connector.slug) || !query) return '';
+  return connector.endpoints.find(({ label }) =>
+    label.toLowerCase().replace(/^google /, '').startsWith(query.replace(/^google /, '')),
+  )?.url ?? '';
+}
+
+export function catalogConnectionName(connector: CatalogConnector, url: string) {
+  if (!needsGoogleClient(connector.slug)) return connector.name;
+  if (connector.slug === 'gcp' && (!url || url === connector.default_url)) return connector.name;
+  return connector.endpoints.find((option) => option.url === (url || connector.default_url))?.label ?? connector.name;
 }
 
 export function catalogCredentialLabel(connector: CatalogConnector): string {
@@ -107,10 +123,11 @@ export function buildCatalogSetup(
   if ((connector.credential_required || useToken) && !credential) return null;
 
   const account = accountInput.trim();
+  const name = catalogConnectionName(connector, selectedUrl);
   const params = {
-    name: connector.name,
+    name,
     account: account || null,
-    prefix: account ? deriveAccountToolPrefix(connector.name, account, connector.slug) : null,
+    prefix: account ? deriveAccountToolPrefix(name, account, connector.slug) : null,
     start_oauth: startOAuth,
   };
 
@@ -124,7 +141,7 @@ export function buildCatalogSetup(
     const header = connector.auth_header;
     if (!url || (credential && !header)) return null;
     if (needsGoogleClient(connector.slug)) {
-      const google = googleConfig(connector.slug, options.google ?? emptyGoogleSetup);
+      const google = googleConfig(connector.slug, url, options.google ?? emptyGoogleSetup);
       if (!google) return null;
       return { ...params, transport: { kind: 'http', url, ...google } };
     }

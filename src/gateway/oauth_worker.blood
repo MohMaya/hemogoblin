@@ -235,7 +235,7 @@ priv fn run_oauth_worker(
         .Some(r) => r.scope.clone()
         .None => .None
     }
-    let effective_scopes = compute_step_up_scopes(prev_scope, www_opt.clone(), oauth_scopes.view_of())
+    let effective_scopes = compute_step_up_scopes(prev_scope, www_opt.clone(), oauth_scopes.view_of(), oauth_client_id)
 
     let state_ref = eng.state.share()
     let stop_ref = eng.stop_flag.share()

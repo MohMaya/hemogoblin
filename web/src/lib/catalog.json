@@ -912,6 +912,70 @@
       "already_configured": false
     },
     {
+      "slug": "google-workspace",
+      "name": "Google Workspace",
+      "category": "communication",
+      "description": "Connect Gmail, Drive, Docs, Sheets, Slides, Calendar, Chat, Tasks or People.",
+      "icon_slug": "google-workspace",
+      "official": true,
+      "verified_url": "https://gmailmcp.googleapis.com/mcp/v1",
+      "transport_kind": "http",
+      "default_url": "https://gmailmcp.googleapis.com/mcp/v1",
+      "default_command": null,
+      "default_args": [],
+      "auth_hint": "oauth",
+      "auth_env_hint": null,
+      "sign_in_verified": false,
+      "auth_header": null,
+      "credential_label": null,
+      "credential_required": false,
+      "setup_hint": "Add one service at a time. Enable its MCP API and select “Use this client for an AI-powered agent” in Google Cloud. Personal mode is for your own account. Access starts read-only. Tools that need Google approval forms are unavailable.",
+      "endpoints": [
+        {
+          "label": "Gmail",
+          "url": "https://gmailmcp.googleapis.com/mcp/v1"
+        },
+        {
+          "label": "Google Drive",
+          "url": "https://drivemcp.googleapis.com/mcp/v1"
+        },
+        {
+          "label": "Google Docs",
+          "url": "https://docsmcp.googleapis.com/mcp/v1"
+        },
+        {
+          "label": "Google Sheets",
+          "url": "https://sheetsmcp.googleapis.com/mcp/v1"
+        },
+        {
+          "label": "Google Slides",
+          "url": "https://slidesmcp.googleapis.com/mcp/v1"
+        },
+        {
+          "label": "Google Calendar",
+          "url": "https://calendarmcp.googleapis.com/mcp/v1"
+        },
+        {
+          "label": "Google Chat",
+          "url": "https://chatmcp.googleapis.com/mcp/v1"
+        },
+        {
+          "label": "Google Tasks",
+          "url": "https://tasksmcp.googleapis.com/mcp/v1"
+        },
+        {
+          "label": "Google People",
+          "url": "https://people.googleapis.com/mcp/v1"
+        }
+      ],
+      "file_arg_placeholder": null,
+      "folder_env": null,
+      "needs_folder_picker": false,
+      "folder_arg_placeholder": null,
+      "docs_url": "https://developers.google.com/workspace/guides/configure-mcp-servers",
+      "already_configured": false
+    },
+    {
       "slug": "apollo",
       "name": "Apollo",
       "category": "communication",
@@ -1417,7 +1481,7 @@
       "slug": "gcp",
       "name": "Google Cloud (GCP)",
       "category": "cloud",
-      "description": "Run gcloud and BigQuery commands through the Cloud CLI preview.",
+      "description": "Run gcloud and bq commands or connect to a specific Cloud service.",
       "icon_slug": "gcp",
       "official": true,
       "verified_url": "https://cloudcli.googleapis.com/mcp",
@@ -1431,8 +1495,33 @@
       "auth_header": null,
       "credential_label": null,
       "credential_required": false,
-      "setup_hint": "Enable the Cloud CLI Execution API and grant MCP Tool User plus only the IAM roles you need. Commands can change or delete resources. Each call requires local approval.",
-      "endpoints": [],
+      "setup_hint": "Enable the selected API and grant MCP Tool User plus only the IAM roles you need. Cloud CLI requires the Cloud CLI Execution API. Tools can change or delete resources. Each call requires local approval.",
+      "endpoints": [
+        {
+          "label": "Cloud CLI (gcloud and bq)",
+          "url": "https://cloudcli.googleapis.com/mcp"
+        },
+        {
+          "label": "BigQuery",
+          "url": "https://bigquery.googleapis.com/mcp"
+        },
+        {
+          "label": "Cloud Monitoring",
+          "url": "https://monitoring.googleapis.com/mcp"
+        },
+        {
+          "label": "Cloud Run",
+          "url": "https://run.googleapis.com/mcp"
+        },
+        {
+          "label": "Cloud Storage",
+          "url": "https://storage.googleapis.com/storage/mcp"
+        },
+        {
+          "label": "Firestore",
+          "url": "https://firestore.googleapis.com/mcp"
+        }
+      ],
       "file_arg_placeholder": null,
       "folder_env": null,
       "needs_folder_picker": false,
