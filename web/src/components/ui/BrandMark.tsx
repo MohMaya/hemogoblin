@@ -58,6 +58,7 @@ import {
   siZedindustries,
 } from 'simple-icons';
 import mobbinMark from './brands/mobbin.svg';
+import paperMark from './brands/paper.png';
 import type { ClientSlug } from '../../types/protocol';
 import { connectorLogos } from './connectorLogos';
 
@@ -196,6 +197,7 @@ const connectorBrands = new Map([
 ]);
 
 const providerMarks = new Map<string, string>([
+  ['paper', paperMark],
   ['mobbin', mobbinMark],
 ]);
 
