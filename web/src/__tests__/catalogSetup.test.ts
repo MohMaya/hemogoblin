@@ -11,6 +11,12 @@ function connector(slug: string) {
   return item;
 }
 
+const google = {
+  clientId: '123-test.apps.googleusercontent.com',
+  secretEnv: 'GOOGLE_DESKTOP_SECRET',
+  project: 'demo-test',
+};
+
 const remote = connector('context7');
 const context7Url = 'https://mcp.context7.com/mcp';
 
@@ -18,15 +24,15 @@ describe('catalog setup', () => {
   test('every advertised choice produces a complete request with the correct sign-in flow', () => {
     for (const c of connectors) {
       const path = '/tmp/Database folder/sample.db';
-      const request = buildCatalogSetup(c, path, 'example', '');
+      const request = buildCatalogSetup(c, path, 'example', '', '', { google });
       if (!request) throw new Error(`Cannot configure ${c.name}`);
       expect(request.start_oauth).toBe(c.auth_hint === 'oauth');
-      expect(buildCatalogSetup(c, path, '', '') === null).toBe(c.credential_required);
+      expect(buildCatalogSetup(c, path, '', '', '', { google }) === null).toBe(c.credential_required);
       if (request.transport.kind === 'http') {
         expect(request.transport.url).toBe(c.default_url ?? '');
-        expect(request.transport.headers !== undefined).toBe(c.auth_hint === 'api_key');
+        expect(request.transport.headers?.some(({ key }) => key === c.auth_header) ?? false).toBe(c.auth_hint === 'api_key');
         for (const { url } of c.endpoints) {
-          expect(buildCatalogSetup(c, path, 'example', '', url)?.transport).toMatchObject({ url });
+          expect(buildCatalogSetup(c, path, 'example', '', url, { google })?.transport).toMatchObject({ url });
         }
       } else {
         expect(request.transport.args).not.toContain('<file>');
@@ -92,6 +98,24 @@ describe('catalog setup', () => {
       oauth_redirect_port: 43123,
     });
     expect(buildCatalogSetup(connector('linear'), '', '', '')?.oauth_client_metadata_url).toBeUndefined();
+  });
+
+  test('GCP requires a desktop OAuth client and sends its quota project separately', () => {
+    const cloud = connector('gcp');
+    expect(buildCatalogSetup(cloud, '', '', '')).toBeNull();
+    for (const bad of [{ secretEnv: 'a-secret-value' }, { project: 'bad project' }, { clientId: 'invalid' }]) {
+      expect(buildCatalogSetup(cloud, '', '', '', '', { google: { ...google, ...bad } })).toBeNull();
+    }
+    expect(buildCatalogSetup(cloud, '', 'stale', '', '', { google })).toMatchObject({
+      start_oauth: true,
+      transport: {
+        url: 'https://cloudcli.googleapis.com/mcp',
+        headers: [{ key: 'x-goog-user-project', value: google.project }],
+        oauth_client_id: google.clientId,
+        oauth_client_secret_env: google.secretEnv,
+        oauth_scopes: ['https://www.googleapis.com/auth/cloud-platform'],
+      },
+    });
   });
 
   test('requires a GitHub token, adds Bearer, and preserves the account label', () => {

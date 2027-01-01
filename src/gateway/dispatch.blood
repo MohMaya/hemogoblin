@@ -777,6 +777,7 @@ pub fn GatewayEngine.dispatch_tool_call_checked(
     let dbg_on = eng.is_debug_enabled()
     let dbg_sp = DebugSpan.begin(dbg_on)
     let route_opt: Option<ToolRoute> = .None
+    let cloud_approval: Option<bool> = .None
     let mock_opt: Option<MockServerDef> = .None
     let connection: u64 = 0u64
     let is_http = false
@@ -791,6 +792,9 @@ pub fn GatewayEngine.dispatch_tool_call_checked(
                 mock_opt = .Some(mk.to_owned())
             } else if eng_has_http_client(st, tr.server_id) {
                 is_http = true
+                if st.http_resolved_configs.get_view(tr.server_id) is .Some(template) {
+                    cloud_approval = .Some(template.confirm_cloud_command)
+                }
             }
         }
     }
@@ -852,6 +856,23 @@ pub fn GatewayEngine.dispatch_tool_call_checked(
 
     // 2. HTTP upstream path (exclusive checkout, pre-call OAuth refresh, 401 retry once, 404 re-init retry once)
     if is_http {
+        // Prompt outside the gateway lock, before reserving a pool slot. The
+        // checkout below rejects a connection replaced while the user decided.
+        let .Some(needs_approval) = cloud_approval else {
+            return mcp.Tool.Result.error("Connection details unavailable. Reconnect before running this tool.")
+        }
+        if needs_approval {
+            let detail = "Hemogoblin · ${route.server_id} · ${route.upstream_name}\nThis may change or delete resources.\n$arguments_raw"
+            let already_cancelled = cancel_flag is .Some(cf) && (cf.with { a => a.load(.Acquire) })
+            let approved = !already_cancelled && !eng.should_stop() && ProcessMetricsSys.confirm_cloud_command(detail) == 1i32
+            let cancelled = cancel_flag is .Some(cf) && (cf.with { a => a.load(.Acquire) })
+            if !approved || cancelled || eng.should_stop() {
+                let msg = "Google Cloud command stopped. Local approval is required for each call. Check the desktop prompt or shorten the command."
+                let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+                record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), "", msg, .Some(msg.clone()), .None, client_name)
+                return mcp.Tool.Result.error(msg)
+            }
+        }
         match disp_checkout_http_client(eng, route.server_id, connection, call_timeout_ms) {
             .Replaced => {
                 let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64

@@ -1,5 +1,29 @@
 namespace hemogoblin
 
+/// The catalog and the command approval policy must cover the same endpoints.
+pub fn google_cloud_endpoints() -> Vec<CatalogEndpoint> {
+    [
+        CatalogEndpoint { label: "Cloud CLI (gcloud and bq)", url: "https://cloudcli.googleapis.com/mcp" },
+        CatalogEndpoint { label: "BigQuery", url: "https://bigquery.googleapis.com/mcp" },
+        CatalogEndpoint { label: "Cloud Monitoring", url: "https://monitoring.googleapis.com/mcp" },
+        CatalogEndpoint { label: "Cloud Run", url: "https://run.googleapis.com/mcp" },
+        CatalogEndpoint { label: "Cloud Storage", url: "https://storage.googleapis.com/storage/mcp" },
+        CatalogEndpoint { label: "Firestore", url: "https://firestore.googleapis.com/mcp" },
+    ]
+}
+
+pub fn is_google_cloud_endpoint(url: str) -> bool {
+    // Query parameters, an explicit default port and account names do not
+    // change which service is executing the call.
+    let parsed = std.url.parse(url.trim()) ?? return false
+    if parsed.scheme != "https" || !parsed.host.ends_with(".googleapis.com") { return false }
+    let key = normalize_endpoint_key("https://${parsed.host}${parsed.path}")
+    for service in google_cloud_endpoints() {
+        if key == service.url { return true }
+    }
+    false
+}
+
 pub fn developer_connectors() -> Vec<CatalogConnector> {
     [
         CatalogConnector {
@@ -116,6 +140,17 @@ pub fn developer_connectors() -> Vec<CatalogConnector> {
             credential_label: .Some("LaunchDarkly access token")
             setup_hint: .Some("Unavailable for EU and Federal instances. Hiding write tools leaves account permissions unchanged. Limit your role or token. Sign in again every 90 days with OAuth.")
             docs_url: "https://launchdarkly.com/docs/home/getting-started/mcp-hosted"
+        },
+        CatalogConnector {
+            slug: "gcp"
+            name: "Google Cloud (GCP)"
+            category: "cloud"
+            description: "Run gcloud and BigQuery commands through the Cloud CLI preview."
+            transport_kind: "http"
+            default_url: .Some("https://cloudcli.googleapis.com/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Enable the Cloud CLI Execution API and grant MCP Tool User plus only the IAM roles you need. Commands can change or delete resources. Each call requires local approval.")
+            docs_url: "https://docs.cloud.google.com/sdk/use-gcloud-mcp"
         },
     ]
 }

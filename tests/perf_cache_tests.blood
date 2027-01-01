@@ -218,6 +218,7 @@ test "client session register/remove bump ui_state_revision and bearer_env scale
         // When resolved config is present, eng_retire_http_client clears it cleanly.
         std.sync.Shared.with_mutex(eng.state) { mut st =>
             st.http_resolved_configs.insert("tok_srv", ResolvedHttpClientTemplate {
+                confirm_cloud_command: false
                 endpoint_url: "http://127.0.0.1:1/mcp"
                 headers: Map.new()
                 static_bearer: .Some("secret-tok")

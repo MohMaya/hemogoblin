@@ -2055,7 +2055,12 @@ pub fn discover_oauth_metadata(
     let issuer_candidates: Vec<str> = []
     if prm_opt is .Some(prm) && !prm.authorization_servers.is_empty() {
         for cand in prm.authorization_servers {
-            let trimmed = cand.trim()
+            // Google advertises the origin with a slash in protected-resource
+            // metadata, but signs and publishes the issuer without it. Keep
+            // exact issuer validation for every metadata response.
+            let trimmed = if cand.trim() == "https://accounts.google.com/" {
+                "https://accounts.google.com"
+            } else { cand.trim() }
             if !trimmed.is_empty() && !issuer_candidates.contains(trimmed) {
                 issuer_candidates.push(trimmed.clone())
             }
@@ -2831,7 +2836,15 @@ pub fn run_interactive_oauth_flow(
     needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, ProcessMetricsSys }
     fails { OAuthError }
 {
+    let google_client = pre_client_id is .Some(id) && id.ends_with(".apps.googleusercontent.com")
+    if google_client && (pre_client_secret ?? "").trim().is_empty() {
+        fail oauth_err("Set the Google client secret environment variable, restart Hemogoblin and sign in again.")
+    }
     let (as_meta, resource_uri, scope) = discover_oauth_metadata(endpoint_url, www_authenticate, extra_scopes)?
+    if google_client && (as_meta.issuer != "https://accounts.google.com"
+        || as_meta.token_endpoint != "https://oauth2.googleapis.com/token") {
+        fail oauth_err("This Google client requires Google’s own authorization server.", .UnsafeEndpoint)
+    }
 
     let bind_port = redirect_port ?? 0u16
     let listener = try { http.listen_on(http.LOOPBACK, bind_port)? } catch {

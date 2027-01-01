@@ -112,13 +112,15 @@ pub struct ConfigUndoEntry {
     pub config: GatewayConfig
 }
 
-/// Core mutable gateway state protected by a `Mutex`.
+/// Resolved once at connection time. Pool clients and local approval must use the same endpoint.
 pub struct ResolvedHttpClientTemplate {
+    pub confirm_cloud_command: bool
     pub endpoint_url: str
     pub headers: Map<str, str>
     pub static_bearer: Option<str>
 }
 
+/// Core mutable gateway state protected by a `Mutex`.
 pub struct GatewayState {
     // Desktop discovery shares the watch worker so external edits and queued
     // connection attempts are serialized. Headless callers connect inline.

@@ -1,4 +1,5 @@
 import clientMetadata from '../../../docs/oauth-client.json';
+import { emptyGoogleSetup, googleConfig, needsGoogleClient, type GoogleSetup } from './googleSetup';
 import { deriveAccountToolPrefix, formatAuthHint } from './format';
 import type { CatalogConnector, RpcMethodMap, SecretEntryInput } from '../types/protocol';
 
@@ -67,6 +68,7 @@ const redirectPort = Number(new URL(clientMetadata.redirect_uris[0] ?? '').port)
 
 export interface CatalogSetupOptions {
   readonly useToken?: boolean;
+  readonly google?: GoogleSetup;
 }
 
 export function buildCatalogSetup(
@@ -98,6 +100,11 @@ export function buildCatalogSetup(
       : connector.default_url ?? connector.verified_url;
     const header = connector.auth_header;
     if (!url || (credential && !header)) return null;
+    if (needsGoogleClient(connector.slug)) {
+      const google = googleConfig(connector.slug, options.google ?? emptyGoogleSetup);
+      if (!google) return null;
+      return { ...params, transport: { kind: 'http', url, ...google } };
+    }
     return {
       ...params,
       ...(params.start_oauth && metadataClients.has(connector.slug)
