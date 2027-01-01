@@ -89,5 +89,16 @@ pub fn developer_connectors() -> Vec<CatalogConnector> {
             setup_hint: .Some("Requires Node.js LTS, npm, npx and Azure CLI on PATH, plus network access to npm and Azure. Run az login with this computer account and choose a subscription you can read.")
             docs_url: "https://learn.microsoft.com/en-us/azure/developer/azure-mcp-server/get-started"
         },
+        CatalogConnector {
+            slug: "expo"
+            name: "Expo"
+            category: "developer"
+            description: "Look up Expo SDK guidance, run builds and check workflows."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.expo.dev/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Sign in with an Expo account. Some tools need a paid plan. For simulator tools, run a development server with expo-mcp on SDK 54 or later.")
+            docs_url: "https://docs.expo.dev/mcp/"
+        },
     ]
 }
