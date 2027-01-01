@@ -199,6 +199,9 @@ test "list_catalog offers usable transports, credentials and configured state" {
         assert found_linear && found_fs && found_context7 && found_github
         assert catalog_match_url("https://mcp.linear.app/mcp/").is_some()
         assert catalog_match_url("https://nonlinear.example.org/mcp").is_none()
+        assert catalog_match_url("https://mcp.parallel.ai/mcp") is .Some(anon) && anon.auth_hint == "api_key"
+        assert catalog_match_url("https://mcp.parallel.ai/mcp?login") is .Some(login) && login.auth_hint == "oauth"
+        assert catalog_match_url("https://mcp.parallel.ai/mcp?other").is_none()
         assert catalog_icon_for_server(ServerConfig {
             id: "my_linear"
             name: "Linear Work"

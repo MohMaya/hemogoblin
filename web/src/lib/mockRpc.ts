@@ -23,7 +23,7 @@ import type {
   ToolItem,
 } from '../types/protocol';
 import catalog from './catalog.json';
-import { catalogForUrl } from './catalogSetup';
+import { catalogForUrl, catalogUsesOAuth } from './catalogSetup';
 import { decodeListCatalogResult } from './decoders';
 import {
   formatLatencyUs,
@@ -2201,14 +2201,14 @@ export function createMockRpcTransport(): MockRpcHandle {
           return err('validation_error', 'Enter a valid http:// or https:// URL.', 'url');
         }
         const catalogMatch = catalogForUrl(OFFICIAL_CATALOG, url);
-        const requiresOauth = !catalogMatch || catalogMatch.auth_hint === 'oauth';
+        const requiresOauth = !catalogMatch || catalogUsesOAuth(catalogMatch, url);
         const derivedId = catalogMatch ? catalogMatch.slug : slugifyIdentifier(hostLabel);
         return ok({
           url,
           reachable: true,
           http_status: requiresOauth ? 401 : 200,
           requires_oauth: requiresOauth,
-          auth_hint: catalogMatch ? catalogMatch.auth_hint : requiresOauth ? 'oauth' : 'none',
+          auth_hint: requiresOauth ? 'oauth' : catalogMatch?.auth_hint ?? 'none',
           www_authenticate: requiresOauth ? 'Bearer realm="mcp"' : null,
           derived_name: catalogMatch ? catalogMatch.name : titleCaseWord(hostLabel),
           derived_id: derivedId,
@@ -2244,7 +2244,7 @@ export function createMockRpcTransport(): MockRpcHandle {
         }
         const url = isHttp && 'url' in tr && typeof tr.url === 'string' ? tr.url : '';
         const connector = catalogForUrl(OFFICIAL_CATALOG, url);
-        const requiresOauth = isHttp && (!connector || connector.auth_hint === 'oauth');
+        const requiresOauth = isHttp && (!connector || catalogUsesOAuth(connector, url));
         return ok({
           ok: true,
           status: requiresOauth ? 'needs_auth' : 'connected',
@@ -2301,7 +2301,7 @@ export function createMockRpcTransport(): MockRpcHandle {
         } : parsed;
         const isHttp = transport.kind === 'http';
         const connector = isHttp ? catalogForUrl(OFFICIAL_CATALOG, transport.url) : undefined;
-        const startOauth = isHttp && Boolean(paramsObj.start_oauth) && (!connector || connector.auth_hint === 'oauth');
+        const startOauth = isHttp && Boolean(paramsObj.start_oauth) && (!connector || catalogUsesOAuth(connector, transport.url));
         let authKind: ConnectionAccount['auth_kind'] = 'none';
         let authStatus: ConnectionAccount['auth_status'] = 'not_required';
         if (startOauth) {

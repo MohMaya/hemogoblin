@@ -18,6 +18,7 @@ const endpointLabels = new Map([
   ['paypal', 'Environment'],
   ['launchdarkly', 'Tools'],
   ['aws', 'Connection'],
+  ['parallel', 'Access'],
 ]);
 
 export function catalogEndpointLabel(slug: string) {
@@ -28,7 +29,13 @@ export function catalogCredentialLabel(connector: CatalogConnector): string {
   return connector.credential_label ?? connector.auth_env_hint ?? 'API key';
 }
 
+export function catalogUsesOAuth(connector: CatalogConnector, url: string): boolean {
+  return connector.auth_hint === 'oauth' ||
+    (connector.slug === 'parallel' && url === connector.endpoints[1]?.url);
+}
+
 export function catalogAuthSummary(connector: CatalogConnector): string {
+  if (connector.slug === 'parallel') return 'Anonymous · API key · OAuth preview';
   const local = connector.transport_kind === 'stdio';
   if (connector.auth_hint === 'api_key') {
     const label = catalogCredentialLabel(connector);
@@ -95,7 +102,8 @@ export function buildCatalogSetup(
   options: CatalogSetupOptions = {},
 ): RpcMethodMap['add_server']['params'] | null {
   const useToken = connector.auth_hint === 'oauth' && !!connector.auth_header && options.useToken;
-  const credential = connector.auth_hint === 'api_key' || useToken ? credentialInput.trim() : '';
+  const startOAuth = catalogUsesOAuth(connector, selectedUrl) && !useToken;
+  const credential = !startOAuth && (connector.auth_hint === 'api_key' || useToken) ? credentialInput.trim() : '';
   if ((connector.credential_required || useToken) && !credential) return null;
 
   const account = accountInput.trim();
@@ -103,7 +111,7 @@ export function buildCatalogSetup(
     name: connector.name,
     account: account || null,
     prefix: account ? deriveAccountToolPrefix(connector.name, account, connector.slug) : null,
-    start_oauth: connector.auth_hint === 'oauth' && !useToken,
+    start_oauth: startOAuth,
   };
 
   if (connector.transport_kind === 'http') {
