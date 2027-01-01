@@ -8,7 +8,6 @@ import {
   Mail,
   Phone,
   Search,
-  Users,
   Workflow,
   Activity,
   Brain,
@@ -204,7 +203,6 @@ const connectorBrands = new Map([
 
 const connectorSymbols = new Map([
   ['apify', Workflow],
-  ['apollo', Users],
   ['attio', ContactRound],
   ['aws-knowledge', BookOpen],
   ['azure', Cloud],
