@@ -84,6 +84,8 @@ pub struct ServerAuthInfo {
 
 /// Persisted OAuth 2.1 token and client registration record stored in `oauth-tokens.json` (`0600`).
 pub struct StoredOAuthRecord {
+    // One ID per completed sign-in, preserved across token rotations. Older stores have no ID.
+    pub login_id: str = ""
     pub access_token: str
     pub token_type: str = "Bearer"
     pub refresh_token: Option<str> = .None
@@ -109,6 +111,7 @@ pub struct RegisteredOAuthClient {
 /// Clones a `StoredOAuthRecord`.
 pub fn StoredOAuthRecord.clone_val(r: StoredOAuthRecord) -> StoredOAuthRecord {
     StoredOAuthRecord {
+        login_id: r.login_id.clone()
         access_token: r.access_token.clone()
         token_type: r.token_type.clone()
         refresh_token: r.refresh_token.clone()
@@ -177,6 +180,10 @@ pub fn encode_oauth_store_json(records: Map<str, StoredOAuthRecord>) -> str {
         if records.get_view(k) is .Some(r) {
             buf.push_str("{\"access_token\":")
             std.json.push_str(mut buf, r.access_token)
+            if !r.login_id.is_empty() {
+                buf.push_str(",\"login_id\":")
+                std.json.push_str(mut buf, r.login_id)
+            }
             buf.push_str(",\"token_type\":")
             std.json.push_str(mut buf, r.token_type)
             if r.refresh_token is .Some(rt) {
@@ -256,6 +263,7 @@ pub fn parse_oauth_store_json(text: str) -> Option<Map<str, StoredOAuthRecord>> 
         let auth_method = match obj.get("auth_method") { .Some(v) => v.as_str() ?? "none", .None => "none" }
         let endpoint_url = match obj.get("endpoint_url") { .Some(v) => v.as_str() ?? resource.clone(), .None => resource.clone() }
         out.insert(f.key_str(), StoredOAuthRecord {
+            login_id: match obj.get("login_id") { .Some(v) => v.as_str() ?? "", .None => "" }
             access_token
             token_type
             refresh_token
@@ -387,6 +395,12 @@ pub fn delete_oauth_record_if_token_matches(
 /// Returns true when a stored OAuth record is bound to the same normalized MCP endpoint URL.
 pub fn stored_record_matches_url(rec: StoredOAuthRecord, url: str) -> bool {
     !rec.endpoint_url.trim().is_empty() && normalize_endpoint_key(rec.endpoint_url) == normalize_endpoint_key(url)
+}
+
+// Without a login ID, a different token could be a new account at the same URL.
+priv fn same_oauth_login(a: StoredOAuthRecord, b: StoredOAuthRecord) -> bool {
+    a.login_id == b.login_id && (!a.login_id.is_empty() || a.access_token == b.access_token)
+        && a.client_id == b.client_id && a.issuer == b.issuer && stored_record_matches_url(a, b.endpoint_url)
 }
 
 /// Finds the first header name that appears to carry an API key or auth credential.
@@ -2367,6 +2381,7 @@ pub fn refresh_oauth_token(
         .None => rec.scope.clone()
     }
     StoredOAuthRecord {
+        login_id: rec.login_id.clone()
         access_token: ts.access_token
         token_type: ts.token_type
         refresh_token: next_rt
@@ -2465,7 +2480,10 @@ pub fn refresh_oauth_token_locked(
     }
     let now_s = now_unix_secs()
     let active_rec = match records.get_view(server_id) {
-        .Some(disk_rec) if stored_record_matches_url(disk_rec, fallback_rec.endpoint_url) => {
+        .Some(disk_rec) => {
+            if !same_oauth_login(disk_rec, fallback_rec) {
+                fail oauth_err("Sign-in changed during refresh. Reconnect to use the new account.")
+            }
             // Another worker/process already rotated this token while we waited for the lock!
             if disk_rec.access_token != fallback_rec.access_token {
                 let act = try mcp.oauth.token_action(.Some(disk_rec.to_token_set()), now_s, false, mcp.oauth.TokenPolicy {})
@@ -2475,7 +2493,7 @@ pub fn refresh_oauth_token_locked(
             }
             disk_rec.clone_val()
         }
-        _ => fallback_rec.clone_val()
+        .None => fail oauth_err("Signed out during refresh. Sign in again to reconnect.")
     }
 
     let refreshed = refresh_oauth_token(active_rec)?
@@ -2969,7 +2987,11 @@ pub fn run_interactive_oauth_flow(
     let ts = try { mcp.oauth.parse_token_response(body, now_unix_secs())? } catch {
         e => fail oauth_err("invalid token exchange response: ${e.message}")
     }
+    let login_bytes = try { std.sys.Random.bytes(16u64)? } catch {
+        e => fail oauth_err("failed to identify the new sign-in: $e")
+    }
     StoredOAuthRecord {
+        login_id: oauth_hex_encode(login_bytes.view_of())
         access_token: ts.access_token
         token_type: ts.token_type
         refresh_token: ts.refresh_token
