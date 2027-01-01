@@ -825,6 +825,7 @@ test "refresh_oauth_token_locked returns fresh disk token without re-calling tok
 
         // Disk already holds a fresh token rotated by another process/thread.
         let fresh_rec = StoredOAuthRecord {
+            login_id: "same-login"
             access_token: "fresh-tok-2"
             refresh_token: .Some("rt-2")
             expires_at_secs: .Some(now_unix_secs() + 3600i64)
@@ -853,6 +854,19 @@ test "refresh_oauth_token_locked returns fresh disk token without re-calling tok
         let got = refresh_oauth_token_singleflight(gate, store_path, "linear", stale_rec)?
         assert got.access_token == "fresh-tok-2"
         assert got.refresh_token == .Some("rt-2")
+        assert got.login_id == "same-login"
+
+        // A new sign-in at the same endpoint is not a token rotation.
+        let previous = stale_rec.clone_val()
+        previous.login_id = "other-login"
+        let changed = try refresh_oauth_token_singleflight(gate, store_path, "linear", previous)
+        assert changed is .Err(reason) && reason.message.contains("Sign-in changed")
+        previous.login_id = ""
+        assert (try refresh_oauth_token_singleflight(gate, store_path, "linear", previous)) is .Err
+        delete_oauth_record(store_path, "linear")?
+        let removed = try refresh_oauth_token_singleflight(gate, store_path, "linear", stale_rec)
+        assert removed is .Err(reason) && reason.message.contains("Signed out")
+        assert http.ClientStubCtrl.request_count() == 0u64
     }
 }
 
@@ -1180,4 +1194,120 @@ test "Calendly dynamic registration alone uses a localhost callback" {
     assert oauth_callback_uri("https://mcp.calendly.com", 3456u16, false) == ip
     assert oauth_callback_uri("https://mcp.calendly.com.example.org", 3456u16, true) == ip
     assert oauth_callback_uri("https://mcp.linear.app/mcp", 3456u16, true) == ip
+}
+
+test "Google catalog discovery uses the exact Google issuer and requested scopes" {
+    let stub = http.ClientStubConfig {}
+    stub.routes.push(http.StubRoute {
+        method: .Some(.Get)
+        matcher: .Url { url: "https://cloudcli.googleapis.com/.well-known/oauth-protected-resource/mcp" }
+        reply: .Ok {
+            status: 200u16
+            headers: http.ClientHeaders.new()
+            body: std.bytes.of_str(r#"{"resource":"https://cloudcli.googleapis.com/mcp","authorization_servers":["https://accounts.google.com/"],"scopes_supported":["extra"]}"#)
+        }
+    })
+    stub.routes.push(http.StubRoute {
+        method: .Some(.Get)
+        matcher: .Url { url: "https://accounts.google.com/.well-known/oauth-authorization-server" }
+        reply: .Ok {
+            status: 200u16
+            headers: http.ClientHeaders.new()
+            body: std.bytes.of_str(r#"{"issuer":"https://accounts.google.com","authorization_endpoint":"https://accounts.google.com/o/oauth2/v2/auth","token_endpoint":"https://oauth2.googleapis.com/token","code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["client_secret_post","client_secret_basic"]}"#)
+        }
+    })
+    provide { http.Client.Stub(move stub) } {
+        let (meta, _, sc) = discover_oauth_metadata("https://cloudcli.googleapis.com/mcp", .None, ["https://www.googleapis.com/auth/cloud-platform"])?
+        assert meta.issuer == "https://accounts.google.com"
+        assert sc == .Some("https://www.googleapis.com/auth/cloud-platform")
+    }
+}
+
+test "Google catalog connection needs sign-in after a restart without tokens" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
+        let cfg = GatewayConfig {}
+        cfg.servers.push(ServerConfig {
+            id: "cloud"
+            name: "Google Cloud"
+            transport: .Http {
+                url: "https://cloudcli.googleapis.com/mcp"
+                oauth_client_id: .Some("123-test.apps.googleusercontent.com")
+                oauth_client_secret_env: .Some("TEST_GOOGLE_SECRET")
+            }
+        })
+        let eng = GatewayEngine.new(move cfg, .None)?
+        defer eng.release()
+        eng.connect_server_with_env("cloud", Map.new())
+        let snap = eng.snapshot()
+        assert snap.statuses.get_view("cloud") is .Some(.NeedsAuth { .. })
+        assert snap.auth.get_view("cloud") is .Some(info) && info.kind == .OAuth
+    }
+}
+
+test "OAuth refresh retry only reuses credentials from the original connection" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+        let eng = GatewayEngine.new(GatewayConfig {}, .None)?
+        defer eng.release()
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            eng_install_inventory_with_id(mut st, "docs", 2u64, ServerInventory.new())
+            st.oauth_records.insert("docs", StoredOAuthRecord {
+                access_token: "second"
+                issuer: "https://example.test"
+                resource: "https://example.test/mcp"
+                token_endpoint: "https://example.test/token"
+                client_id: "test"
+                endpoint_url: "https://example.test/mcp"
+            })
+        }
+        let stale = disp_singleflight_oauth_refresh(eng, "docs", 1u64, .Some("first"))
+        assert stale is .Err(reason) && reason.contains("connection changed")
+        let current = disp_singleflight_oauth_refresh(eng, "docs", 2u64, .Some("expired"))
+        assert current is .Ok(token) && token == "second"
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "OAuth reload retires a changed login before the first reconnect starts" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+        let url = "https://cloudcli.googleapis.com/mcp"
+        let cfg = GatewayConfig {}
+        for id in ["earlier", "later"] {
+            cfg.servers.push(ServerConfig { id: id.clone(), name: id.clone(), transport: .Http { url: url.clone() } })
+        }
+        let eng = GatewayEngine.new(move cfg, .None)?
+        defer eng.release()
+        let original = StoredOAuthRecord {
+            login_id: "first"
+            access_token: "before"
+            issuer: "https://example.test"
+            resource: url.clone()
+            token_endpoint: "https://example.test/token"
+            client_id: "test"
+            endpoint_url: url.clone()
+        }
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            for id in ["earlier", "later"] {
+                eng_install_inventory_with_id(mut st, id, 1u64, ServerInventory.new())
+                st.oauth_records.insert(id.clone(), original.clone_val())
+            }
+        }
+        let records: Map<str, StoredOAuthRecord> = Map.new()
+        let rotated = original.clone_val()
+        rotated.access_token = "rotated"
+        records.insert("earlier", rotated)
+        let replacement = original.clone_val()
+        replacement.login_id = "second"
+        replacement.access_token = "after"
+        records.insert("later", replacement)
+
+        // Pause between publishing the reload and dialing even the first server.
+        let ids = apply_oauth_reload(eng, "", move records, Map.new())
+        assert ids.len() == 2u64 && ids[0] == "earlier"
+        assert disp_checkout_http_client(eng, "later", 1u64, 50u64) is .Replaced
+        let retry = disp_singleflight_oauth_refresh(eng, "later", 1u64, .Some("before"))
+        assert retry is .Err(reason) && reason.contains("connection changed")
+        let unchanged = disp_singleflight_oauth_refresh(eng, "earlier", 1u64, .Some("before"))
+        assert unchanged is .Ok(token) && token == "rotated"
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
 }

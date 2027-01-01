@@ -132,6 +132,19 @@ function toSecretEntries(inputs: readonly SecretEntryInput[] | undefined, existi
     });
 }
 
+function httpInput(input: Record<string, unknown>): ServerTransportInput {
+  return {
+    kind: 'http',
+    url: String(input.url ?? ''),
+    headers: readSecretInputs(input.headers),
+    bearer_env: typeof input.bearer_env === 'string' ? input.bearer_env : null,
+    oauth_client_id: typeof input.oauth_client_id === 'string' ? input.oauth_client_id : null,
+    oauth_client_secret_env: typeof input.oauth_client_secret_env === 'string' ? input.oauth_client_secret_env : null,
+    oauth_scopes: Array.isArray(input.oauth_scopes)
+      ? input.oauth_scopes.filter((scope): scope is string => typeof scope === 'string') : [],
+  };
+}
+
 function transportFromInput(input: ServerTransportInput, prev?: ServerTransport): ServerTransport {
   if (input.kind === 'http') {
     const prevHeaders = prev && prev.kind === 'http' ? prev.headers : [];
@@ -2267,12 +2280,7 @@ export function createMockRpcTransport(): MockRpcHandle {
         const trObj: Record<string, unknown> = Object.fromEntries(Object.entries(rawTransport));
         const input: ServerTransportInput =
           trObj.kind === 'http'
-            ? {
-                kind: 'http',
-                url: String(trObj.url ?? ''),
-                headers: readSecretInputs(trObj.headers),
-                bearer_env: typeof trObj.bearer_env === 'string' ? trObj.bearer_env : null,
-              }
+            ? httpInput(trObj)
             : {
                 kind: 'stdio',
                 command: String(trObj.command ?? ''),
@@ -2397,14 +2405,7 @@ export function createMockRpcTransport(): MockRpcHandle {
         if (typeof paramsObj.transport === 'object' && paramsObj.transport !== null) {
           const tObj: Record<string, unknown> = Object.fromEntries(Object.entries(paramsObj.transport));
           if (tObj.kind === 'http') {
-            srv.transport = transportFromInput(
-              {
-                kind: 'http',
-                url: String(tObj.url ?? ''),
-                headers: readSecretInputs(tObj.headers),
-              },
-              srv.transport,
-            );
+            srv.transport = transportFromInput(httpInput(tObj), srv.transport);
           } else if (tObj.kind === 'stdio') {
             srv.transport = transportFromInput(
               {

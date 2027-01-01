@@ -584,24 +584,7 @@ priv fn cli_reload_oauth_with_env(
     env_snap: Map<str, str>,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     let records = load_oauth_store(oauth_store_path)
-    let now_s = now_unix_secs()
-    let http_ids: Vec<str> = std.sync.Shared.with_mutex(eng.state) { mut st =>
-        st.oauth_store_path = oauth_store_path.clone()
-        st.oauth_records = records
-        let ids: Vec<str> = []
-        for s in st.config.servers {
-            let rec_opt: Option<StoredOAuthRecord> = match st.oauth_records.get_view(s.id) {
-                .Some(r) => .Some(r.clone_val())
-                .None => .None
-            }
-            st.auth.insert(s.id.clone(), compute_static_auth_info(s, env_snap, rec_opt, now_s))
-            if s.enabled && s.transport is .Http { .. } {
-                ids.push(s.id.clone())
-            }
-        }
-        st.revision = st.revision + 1u64
-        ids
-    }
+    let http_ids = apply_oauth_reload(eng, oauth_store_path, move records, env_snap)
     for id in http_ids {
         eng.connect_server_with_env(id, env_snap)
     }

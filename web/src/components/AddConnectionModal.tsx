@@ -39,6 +39,8 @@ import type {
   ServerTransportInput,
   TestServerConnectionResult,
 } from '../types/protocol';
+import { emptyGoogleSetup, needsGoogleClient } from '../lib/googleSetup';
+import { GoogleOAuthFields } from './GoogleOAuthFields';
 import { Button } from './ui/Button';
 import { ClientIcon, IntegrationIcon } from './ui/BrandMark';
 import { DialogShell } from './ui/DialogShell';
@@ -80,6 +82,7 @@ export function AddConnectionModal() {
   const [catalogPath, setCatalogPath] = useState('');
   const [catalogEndpoint, setCatalogEndpoint] = useState('');
   const [catalogApiKey, setCatalogApiKey] = useState('');
+  const [google, setGoogle] = useState(emptyGoogleSetup);
   const [useToken, setUseToken] = useState(false);
   const catalogOAuth = selectedCatalog?.auth_hint === 'oauth' && !useToken;
   const [catalogBusy, setCatalogBusy] = useState(false);
@@ -87,7 +90,7 @@ export function AddConnectionModal() {
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const catalogChoosesFile = Boolean(selectedCatalog?.file_arg_placeholder);
   const catalogSetup = selectedCatalog
-    ? buildCatalogSetup(selectedCatalog, catalogPath, catalogApiKey, catalogAccountLabel, catalogEndpoint, { useToken })
+    ? buildCatalogSetup(selectedCatalog, catalogPath, catalogApiKey, catalogAccountLabel, catalogEndpoint, { useToken, google })
     : null;
 
   // Import tab state
@@ -434,6 +437,7 @@ export function AddConnectionModal() {
     if (catalogRequestRef.current) return;
     setSelectedCatalog(connector);
     setUseToken(false);
+    setGoogle(emptyGoogleSetup);
     setCatalogAccountLabel('');
     setCatalogPath('');
     setCatalogEndpoint('');
@@ -809,7 +813,9 @@ export function AddConnectionModal() {
                           </p>
                         )}
                         {catalogOAuth && !selectedCatalog.sign_in_verified && (
-                          <p>Sign-in is in preview. {selectedCatalog.name} may decline Hemogoblin’s registration.</p>
+                          <p>Sign-in is in preview. {needsGoogleClient(selectedCatalog.slug)
+                            ? 'Use a Google OAuth client you control.'
+                            : selectedCatalog.name + ' may decline Hemogoblin’s registration.'}</p>
                         )}
                         {catalogOAuth && (
                           <p>
@@ -921,6 +927,10 @@ export function AddConnectionModal() {
                             <p className="mt-1 type-caption text-err">Enter an absolute path starting with /.</p>
                           )}
                         </div>
+                      )}
+
+                      {needsGoogleClient(selectedCatalog.slug) && (
+                        <GoogleOAuthFields setup={google} onChange={setGoogle} quotaProject={selectedCatalog.slug === 'gcp'} />
                       )}
 
                       {selectedCatalog.auth_hint === 'oauth' && selectedCatalog.auth_header && (
