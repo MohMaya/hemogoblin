@@ -139,5 +139,20 @@ pub fn local_connectors() -> Vec<CatalogConnector> {
             setup_hint: .Some("Requires uv. Uses this machine's clock and local time zone by default.")
             docs_url: "https://github.com/modelcontextprotocol/servers/tree/main/src/time"
         }
+        CatalogConnector {
+            slug: "resend-local"
+            name: "Resend (local)"
+            category: "local"
+            description: "Run the Resend email tools on this computer."
+            transport_kind: "stdio"
+            default_command: .Some("npx")
+            default_args: ["-y", "resend-mcp"]
+            auth_hint: "api_key"
+            auth_env_hint: .Some("RESEND_API_KEY")
+            credential_label: .Some("Resend API key")
+            credential_required: true
+            setup_hint: .Some("Requires Node.js 22 or later and npm. Agents can send real email with this key.")
+            docs_url: "https://github.com/resend/resend-mcp"
+        },
     ]
 }

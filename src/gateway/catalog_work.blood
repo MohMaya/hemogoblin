@@ -111,5 +111,18 @@ pub fn work_connectors() -> Vec<CatalogConnector> {
             setup_hint: .Some("Use your Paper account. The remote server is in early access and pricing may change.")
             docs_url: "https://paper.design/docs/mcp"
         },
+        CatalogConnector {
+            slug: "resend"
+            name: "Resend"
+            category: "communication"
+            description: "Inspect delivery logs, manage domains and send email."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.resend.com/mcp")
+            auth_hint: "oauth"
+            auth_header: .Some("Authorization")
+            credential_label: .Some("Resend API key")
+            setup_hint: .Some("Agents can send real email. For sending only, use a key limited to one domain.")
+            docs_url: "https://github.com/resend/resend-mcp"
+        },
     ]
 }
