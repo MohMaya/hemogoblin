@@ -70,6 +70,7 @@ import {
   siWindsurf,
   siZedindustries,
 } from 'simple-icons';
+import mobbinMark from './brands/mobbin.svg';
 import type { ClientSlug } from '../../types/protocol';
 
 // Official 24x24 SVG paths sourced from simple-icons@11.15.0 for brands removed in v16.
@@ -206,6 +207,10 @@ const connectorBrands = new Map([
   ['zapier', siZapier],
 ]);
 
+const providerMarks = new Map<string, string>([
+  ['mobbin', mobbinMark],
+]);
+
 const connectorSymbols = new Map([
   ['apify', Workflow],
   ['apollo', Users],
@@ -234,6 +239,8 @@ export function IntegrationIcon(props: {
   const s = props.slug.toLowerCase();
   const cls = 'shrink-0 text-ink-secondary';
 
+  const mark = providerMarks.get(s);
+  if (mark) return <img src={mark} width={size} height={size} className="shrink-0" alt="" />;
   const brand = connectorBrands.get(s);
   if (brand) {
     const color = brand.hex === '000000' || brand.hex === 'FFFFFF' ? undefined : `#${brand.hex}`;
