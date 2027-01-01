@@ -1,7 +1,6 @@
 import {
   BookOpen,
   Clock,
-  Cloud,
   Flame,
   GraduationCap,
   Search,
@@ -201,7 +200,6 @@ const connectorBrands = new Map([
 const connectorSymbols = new Map([
   ['apify', Workflow],
   ['aws-knowledge', BookOpen],
-  ['azure', Cloud],
   ['deepwiki', BookOpen],
   ['exa', Search],
   ['firecrawl', Flame],
