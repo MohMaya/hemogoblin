@@ -449,7 +449,7 @@ priv fn disp_connect_http_client_for_server(
     match try mcp.http.Client.connect(move hc_cfg_auto) {
         .Ok(new_hc) => .Ok(new_hc)
         .Err(ce) => {
-            if ce.inner.kind is .VersionMismatch { .. } {
+            if should_fallback_to_legacy_connect(ce.inner, ce.fallback_error) {
                 let hc_cfg_leg = match try build_http_client_config_with_env(url, headers, .None, startup_ms, call_ms, max_bytes, empty_env, bearer, .Legacy) {
                     .Ok(c) => c
                     .Err(e) => return .Err(up_make_error("failed to rebuild legacy HTTP client config: $e"))

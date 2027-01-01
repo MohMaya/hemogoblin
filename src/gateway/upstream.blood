@@ -527,6 +527,31 @@ pub fn build_http_client_config(
     build_http_client_config_with_env(url, headers, bearer_env, startup_timeout_ms, call_timeout_ms, max_message_bytes, snapshot_env())?
 }
 
+/// Reports whether an `.Auto` `server/discover` probe failure warrants a single `.Legacy`
+/// `initialize` retry.
+///
+/// Covers explicit `.VersionMismatch` responses (JSON-RPC `-32022` or `server/discover`
+/// without `2026-07-28`) as well as pre-handshake JSON-RPC `.Protocol` rejections
+/// (`execution == .NotStarted`), such as legacy Streamable HTTP servers returning HTTP 404/200
+/// with JSON-RPC `-32000` ("Bad Request: Unsupported protocol version...").
+///
+/// Never retries when `mcp.http.Client` already attempted legacy fallback (`fallback_error` is
+/// `.Some`), or on auth (`401`/`403`), timeout/rate-limit (`408`/`429`), or post-probe errors
+/// (`execution == .MayHaveRun`).
+pub fn should_fallback_to_legacy_connect(
+    err: mcp.client.Error,
+    fallback_error: Option<mcp.client.Error> = .None,
+) -> bool {
+    if fallback_error.is_some() {
+        return false
+    }
+    match err.kind {
+        .VersionMismatch { .. } => true
+        .Protocol { .. } => err.execution is .NotStarted
+        _ => false
+    }
+}
+
 priv fn up_has_capability(caps: Option<mcp.JsonObject>, key: str) -> bool {
     let .Some(obj) = caps else { return false }
     let .Ok(doc) = try std.json.Doc.parse(obj.as_str()) else { return false }
@@ -959,8 +984,9 @@ pub fn open_stdio_upstream_with_env(
     try {
         open_stdio_upstream_with_mode(command, args, cwd, env, startup_timeout_ms, call_timeout_ms, max_message_bytes, parent_env, .Auto, login_shell_path)?
     } catch {
-        mcp.client.Error { kind, message, .. } => {
-            if kind is .VersionMismatch { .. } {
+        mcp.client.Error { kind, execution, message, retry_after } => {
+            let probe_err = mcp.client.Error { kind, execution, message: message.clone(), retry_after }
+            if should_fallback_to_legacy_connect(probe_err) {
                 try {
                     open_stdio_upstream_with_mode(command, args, cwd, env, startup_timeout_ms, call_timeout_ms, max_message_bytes, parent_env, .Legacy, login_shell_path)?
                 } catch {
