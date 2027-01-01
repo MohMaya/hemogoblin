@@ -168,5 +168,16 @@ pub fn developer_connectors() -> Vec<CatalogConnector> {
             setup_hint: .Some("Use a limited IAM role with signin:AuthorizeOAuth2Access and signin:CreateOAuth2Token. Agents can change resources. If AWS declines registration, use AWS (local proxy).")
             docs_url: "https://docs.aws.amazon.com/agent-toolkit/latest/userguide/oauth-authentication.html"
         },
+        CatalogConnector {
+            slug: "vercel"
+            name: "Vercel"
+            category: "cloud"
+            description: "Inspect deployments, logs and analytics and manage projects."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.vercel.com")
+            auth_hint: "oauth"
+            setup_hint: .Some("Choose the team and projects to share with Hemogoblin when you sign in. Review deployment permissions before granting access.")
+            docs_url: "https://vercel.com/docs/agent-resources/vercel-mcp"
+        },
     ]
 }
