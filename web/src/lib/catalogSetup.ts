@@ -1,3 +1,4 @@
+import clientMetadata from '../../../docs/oauth-client.json';
 import { deriveAccountToolPrefix, formatAuthHint } from './format';
 import type { CatalogConnector, RpcMethodMap, SecretEntryInput } from '../types/protocol';
 
@@ -59,6 +60,11 @@ export function catalogHeaders(
   });
 }
 
+// These services accept a published native client identity. Keep the listener
+// and the client ID tied to the same document the provider fetches.
+const metadataClients = new Set(['tldraw']);
+const redirectPort = Number(new URL(clientMetadata.redirect_uris[0] ?? '').port);
+
 export interface CatalogSetupOptions {
   readonly useToken?: boolean;
 }
@@ -94,6 +100,9 @@ export function buildCatalogSetup(
     if (!url || (credential && !header)) return null;
     return {
       ...params,
+      ...(params.start_oauth && metadataClients.has(connector.slug)
+        ? { oauth_client_metadata_url: clientMetadata.client_id, oauth_redirect_port: redirectPort }
+        : {}),
       transport: {
         kind: 'http',
         url,

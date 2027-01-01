@@ -644,12 +644,16 @@ test "New accounts inherit restrictions, separate credentials and reject ambiguo
         name: "Documents"
         account: .Some("Work")
         prefix: .Some("team")
+        oauth_client_metadata_url: .Some("https://example.org/client.json")
+        oauth_redirect_port: .Some(43123u16)
         filters: FilterConfig { deny_tools: ["delete_*"], disabled_tools: ["send"] }
         transport: .Http { url: "https://example.org/MCP", headers, bearer_env: .Some("DOCS_KEY") }
     })
     let other = cfg.new_account("docs", " Personal ", .None)?
     assert other.id == "docs_personal"
     assert other.filters == cfg.servers[0].filters
+    assert other.oauth_client_metadata_url == .Some("https://example.org/client.json")
+    assert other.oauth_redirect_port == .Some(43123u16)
     let .Http { headers: copied, bearer_env, .. } = other.transport else { assert false; return }
     assert bearer_env.is_none()
     assert !copied.contains("Authorization")

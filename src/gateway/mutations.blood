@@ -612,6 +612,8 @@ pub fn GatewayConfig.new_account(cfg: GatewayConfig, base_server_id: str, accoun
         }
         prefix: match custom_prefix { .Some(p) if !p.trim().is_empty() => .Some(p.trim().clone()), _ => .None }
         account: .Some(label.clone())
+        oauth_client_metadata_url: base.oauth_client_metadata_url.clone()
+        oauth_redirect_port: base.oauth_redirect_port
         filters: base.filters.clone()
         auto_restart: base.auto_restart
         lazy_start: false
