@@ -143,8 +143,8 @@ function transportFromInput(input: ServerTransportInput, prev?: ServerTransport)
       oauth_client_id: input.oauth_client_id ?? null,
       oauth_client_secret_env: input.oauth_client_secret_env ?? null,
       oauth_scopes: input.oauth_scopes ? [...input.oauth_scopes] : [],
-      oauth_client_metadata_url: null,
-      oauth_redirect_port: null,
+      oauth_client_metadata_url: prev?.kind === 'http' ? prev.oauth_client_metadata_url : null,
+      oauth_redirect_port: prev?.kind === 'http' ? prev.oauth_redirect_port : null,
     };
   }
   const prevEnv = prev && prev.kind === 'stdio' ? prev.env : [];
@@ -2284,7 +2284,13 @@ export function createMockRpcTransport(): MockRpcHandle {
               };
         const undoLabel = `Add ${name}`;
         pushUndo(undoLabel);
-        const transport = transportFromInput(input);
+        const parsed = transportFromInput(input);
+        const transport = parsed.kind === 'http' ? {
+          ...parsed,
+          oauth_client_metadata_url: typeof paramsObj.oauth_client_metadata_url === 'string'
+            ? paramsObj.oauth_client_metadata_url : null,
+          oauth_redirect_port: typeof paramsObj.oauth_redirect_port === 'number' ? paramsObj.oauth_redirect_port : null,
+        } : parsed;
         const isHttp = transport.kind === 'http';
         const connector = isHttp ? catalogForUrl(OFFICIAL_CATALOG, transport.url) : undefined;
         const startOauth = isHttp && Boolean(paramsObj.start_oauth) && (!connector || connector.auth_hint === 'oauth');

@@ -146,5 +146,16 @@ pub fn work_connectors() -> Vec<CatalogConnector> {
             setup_hint: .Some("Diagram data goes to the hosted server. Open the returned link in draw.io when inline previews are unavailable.")
             docs_url: "https://github.com/jgraph/drawio-mcp"
         },
+        CatalogConnector {
+            slug: "tldraw"
+            name: "tldraw"
+            category: "design"
+            description: "Find boards, edit drawings and discuss comments on tldraw.com."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.tldraw.com/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Sign in with an account that can open the file. Keep the board open in your browser while your agent edits the canvas.")
+            docs_url: "https://mcp.tldraw.com/"
+        },
     ]
 }

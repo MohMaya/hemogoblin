@@ -85,6 +85,15 @@ describe('catalog setup', () => {
     });
   });
 
+  test('registers tldraw with the published identity and an exact loopback callback', () => {
+    expect(buildCatalogSetup(connector('tldraw'), '', '', '')).toMatchObject({
+      start_oauth: true,
+      oauth_client_metadata_url: 'https://cdn.jsdelivr.net/gh/MohMaya/hemogoblin@main/docs/oauth-client.json',
+      oauth_redirect_port: 43123,
+    });
+    expect(buildCatalogSetup(connector('linear'), '', '', '')?.oauth_client_metadata_url).toBeUndefined();
+  });
+
   test('requires a GitHub token, adds Bearer, and preserves the account label', () => {
     const github = connector('github');
     expect(buildCatalogSetup(github, '', ' ', ' Work ')).toBeNull();
