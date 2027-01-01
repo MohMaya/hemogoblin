@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { LayoutGroup, motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
-import { buildCatalogSetup, catalogAuthSummary, catalogCredentialLabel, searchCatalog } from '../lib/catalogSetup';
+import { buildCatalogSetup, catalogAuthSummary, catalogCredentialLabel, catalogEndpointLabel, searchCatalog } from '../lib/catalogSetup';
 import {
   CATALOG_FILTER_GROUPS,
   catalogCategoryToGroup,
@@ -877,7 +877,7 @@ export function AddConnectionModal() {
                       {(selectedCatalog.endpoints?.length ?? 0) > 0 && (
                         <div>
                           <label htmlFor="catalog-endpoint" className="mb-1 block type-meta font-medium text-ink-secondary">
-                            {selectedCatalog.slug === 'launchdarkly' ? 'Tools' : selectedCatalog.slug === 'paypal' ? 'Environment' : 'Region'}
+                            {catalogEndpointLabel(selectedCatalog.slug)}
                           </label>
                           <select
                             id="catalog-endpoint"

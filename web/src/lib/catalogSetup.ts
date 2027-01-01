@@ -14,6 +14,16 @@ export function searchCatalog(connectors: readonly CatalogConnector[], search: s
   return exact ? [exact, ...matches.filter((c) => c !== exact)] : matches;
 }
 
+const endpointLabels = new Map([
+  ['paypal', 'Environment'],
+  ['launchdarkly', 'Tools'],
+  ['aws', 'Connection'],
+]);
+
+export function catalogEndpointLabel(slug: string) {
+  return endpointLabels.get(slug) ?? 'Region';
+}
+
 export function catalogCredentialLabel(connector: CatalogConnector): string {
   return connector.credential_label ?? connector.auth_env_hint ?? 'API key';
 }

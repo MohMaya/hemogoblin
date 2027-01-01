@@ -118,6 +118,18 @@ describe('catalog setup', () => {
     });
   });
 
+  test('distinguishes AWS account access, the signed proxy and public knowledge', () => {
+    expect(searchCatalog(connectors, 'AWS')[0]?.slug).toBe('aws');
+    expect(buildCatalogSetup(connector('aws'), '', '', '')).toMatchObject({
+      start_oauth: true,
+      transport: { url: 'https://aws-mcp.us-east-1.api.aws/mcp?oauth=initialize' },
+    });
+    expect(buildCatalogSetup(connector('aws-local'), '', '', '')?.transport).toMatchObject({
+      command: 'uvx', args: ['mcp-proxy-for-aws-cli@latest', 'https://aws-mcp.us-east-1.api.aws/mcp', '--read-only'],
+    });
+    expect(buildCatalogSetup(connector('aws-knowledge'), '', '', '')?.start_oauth).toBe(false);
+  });
+
   test('requires a GitHub token, adds Bearer, and preserves the account label', () => {
     const github = connector('github');
     expect(buildCatalogSetup(github, '', ' ', ' Work ')).toBeNull();
