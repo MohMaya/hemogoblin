@@ -1,8 +1,7 @@
 import {
-  BookOpen,
-  Clock,
   Activity,
   Brain,
+  Clock,
   FolderOpen,
   Globe,
   Server,
@@ -193,11 +192,6 @@ const connectorBrands = new Map([
   ['zapier', siZapier],
 ]);
 
-const connectorSymbols = new Map([
-  ['aws-knowledge', BookOpen],
-  ['time', Clock],
-]);
-
 export function IntegrationIcon(props: {
   readonly slug: string;
   readonly transportKind?: 'http' | 'stdio';
@@ -228,8 +222,7 @@ export function IntegrationIcon(props: {
     return <SimpleIconSvg path={brand.path} size={size} color={color} />;
   }
   if (s === 'openai-docs') return <SimpleIconSvg path={OPENAI_PATH} size={size} />;
-  const SymbolIcon = connectorSymbols.get(s);
-  if (SymbolIcon) return <SymbolIcon size={size} className={cls} aria-hidden="true" />;
+  if (s === 'time') return <Clock size={size} className={cls} aria-hidden="true" />;
 
   if (s.includes('linear')) return <SimpleIconSvg path={siLinear.path} size={size} color="#5E6AD2" />;
   if (s.includes('github')) return <SimpleIconSvg path={siGithub.path} size={size} />;

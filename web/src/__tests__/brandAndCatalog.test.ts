@@ -1,6 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { IntegrationIcon } from '../components/ui/BrandMark';
+import catalog from '../lib/catalog.json';
 import { CATALOG_FILTER_GROUPS, catalogCategoryToGroup } from '../lib/format';
 import type { CatalogCategory } from '../types/protocol';
 
@@ -37,6 +41,17 @@ describe('brand icons and catalog grouping', () => {
       const grp = catalogCategoryToGroup(cat);
       expect(['work', 'developer', 'data', 'local']).toContain(grp);
     }
+  });
+
+  test('only unbranded utilities use a generic icon in the connector catalog', () => {
+    const generic: string[] = [];
+    for (const connector of catalog.connectors) {
+      const icon = renderToStaticMarkup(createElement(IntegrationIcon, { slug: connector.icon_slug }));
+      expect(icon).toContain('aria-hidden="true"');
+      expect(icon).toContain('<path');
+      if (icon.includes('lucide-')) generic.push(connector.slug);
+    }
+    expect(generic.sort()).toEqual(['fetch', 'filesystem', 'memory', 'time']);
   });
 
   test('BrandMark.tsx uses official simple-icons symbols instead of Lucide Layers for Linear', () => {
