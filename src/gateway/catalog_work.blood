@@ -157,5 +157,29 @@ pub fn work_connectors() -> Vec<CatalogConnector> {
             setup_hint: .Some("Sign in with an account that can open the file. Keep the board open in your browser while your agent edits the canvas.")
             docs_url: "https://mcp.tldraw.com/"
         },
+        CatalogConnector {
+            slug: "excalidraw"
+            name: "Excalidraw"
+            category: "design"
+            description: "Create diagram checkpoints with the public Excalidraw MCP App."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.excalidraw.com/mcp")
+            auth_hint: "none"
+            setup_hint: .Some("Rendering needs an MCP Apps viewer. Through Hemogoblin, a successful call may only return a checkpoint. Use Excalidraw+ for workspace drawings.")
+            docs_url: "https://github.com/excalidraw/excalidraw-mcp"
+        },
+        CatalogConnector {
+            slug: "excalidraw-plus"
+            name: "Excalidraw+"
+            category: "design"
+            description: "Find, edit and share scenes in your Excalidraw+ workspace."
+            transport_kind: "http"
+            default_url: .Some("https://api.excalidraw.com/api/v1/mcp")
+            auth_hint: "oauth"
+            auth_header: .Some("Authorization")
+            credential_label: .Some("Excalidraw+ API key")
+            setup_hint: .Some("Requires an Excalidraw+ workspace. Grant only the drawing permissions your agent needs.")
+            docs_url: "https://plus.excalidraw.com/docs/mcp"
+        },
     ]
 }

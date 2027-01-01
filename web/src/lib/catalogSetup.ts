@@ -62,7 +62,7 @@ export function catalogHeaders(
 
 // These services accept a published native client identity. Keep the listener
 // and the client ID tied to the same document the provider fetches.
-const metadataClients = new Set(['tldraw']);
+const metadataClients = new Set(['tldraw', 'excalidraw-plus']);
 const redirectPort = Number(new URL(clientMetadata.redirect_uris[0] ?? '').port);
 
 export interface CatalogSetupOptions {
