@@ -23,6 +23,7 @@ import type {
   ToolItem,
 } from '../types/protocol';
 import catalog from './catalog.json';
+import { needsGoogleClient } from './googleSetup';
 import { catalogForUrl, catalogUsesOAuth } from './catalogSetup';
 import { decodeListCatalogResult } from './decoders';
 import {
@@ -2306,7 +2307,8 @@ export function createMockRpcTransport(): MockRpcHandle {
         servers.push({
           id,
           name,
-          groupKey: connector?.slug ?? slugifyIdentifier(name),
+          groupKey: connector && needsGoogleClient(connector.slug)
+            ? slugifyIdentifier(name) : connector?.slug ?? slugifyIdentifier(name),
           iconSlug: connector?.icon_slug ?? slugifyIdentifier(name),
           accountLabel: typeof paramsObj.account === 'string' && paramsObj.account.trim() ? paramsObj.account.trim() : null,
           customPrefix: typeof paramsObj.prefix === 'string' ? paramsObj.prefix : null,

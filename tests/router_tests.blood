@@ -226,6 +226,13 @@ test "rug-pull schema hash guard detects silent tool mutation and round-trips to
 }
 
 test "Cloud CLI approval follows the endpoint across renamed connections" {
+    for endpoint in google_cloud_endpoints() {
+        assert is_google_cloud_endpoint(endpoint.url)
+    }
+    assert is_google_cloud_endpoint("https://storage.googleapis.com/storage/mcp")
+    assert is_google_cloud_endpoint("https://cloudcli.googleapis.com:443/mcp?project=demo")
+    assert !is_google_cloud_endpoint("https://cloudcli.googleapis.com.example.com/mcp")
+    assert !is_google_cloud_endpoint("https://gmailmcp.googleapis.com/mcp/v1")
     let cfg = GatewayConfig {}
     let inventories: Map<str, ServerInventory> = Map.new()
     for id in ["sandbox", "gcp"] {

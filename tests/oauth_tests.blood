@@ -714,6 +714,14 @@ test "parse_oauth_error_response classifies invalid_grant vs transient 5xx and s
     assert transient.kind == .Transient
     assert transient.http_status == .Some(503u16)
 
+    let google = compute_step_up_scopes(
+        .None,
+        .Some(r#"Bearer error="insufficient_scope", scope="https://www.googleapis.com/auth/gmail.send""#),
+        ["https://www.googleapis.com/auth/gmail.readonly"],
+        .Some("123-test.apps.googleusercontent.com")
+    )
+    assert google.len() == 1u64 && google[0] == "https://www.googleapis.com/auth/gmail.readonly"
+
     let stepped = compute_step_up_scopes(
         .Some("read"),
         .Some("Bearer error=\"insufficient_scope\", scope=\"read write admin\""),

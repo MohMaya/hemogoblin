@@ -50,11 +50,19 @@ Check **Tools** after connecting. [OAuth · Preview](connector-compatibility.md)
 
 Create a **Desktop app** OAuth client and enable the [Cloud CLI Execution API](https://docs.cloud.google.com/sdk/use-gcloud-mcp) on a billing-enabled project. Grant MCP Tool User and only the IAM roles needed for the commands you intend to run. Start Hemogoblin from an environment that supplies the client secret. For example, with `HEMOGOBLIN_GOOGLE_CLIENT_SECRET` already exported, run `/Applications/Hemogoblin.app/Contents/MacOS/hemogoblin ui` after quitting the existing app. Enter the variable name, client ID and quota project ID in setup. The private config stores the variable name. The OAuth store retains client credentials for refresh.
 
-Both Cloud CLI tools can make changes. Hemogoblin asks on the gateway computer before each call, including reads. Check the connection, project and command. Cancel, timeout, a second simultaneous prompt or a missing desktop dialog prevents execution. Linux requires Zenity at `/usr/bin/zenity`. Shorten requests that exceed the 1,024-byte prompt limit. For APIs outside gcloud and bq, consult Google’s [service-specific servers](https://docs.cloud.google.com/mcp/supported-products).
+The service menu also offers BigQuery, Cloud Monitoring, Cloud Run, Cloud Storage and Firestore. Enable the [corresponding API and MCP service](https://docs.cloud.google.com/mcp/supported-products) for each one you add. Choose a limited IAM role. Hemogoblin asks on the gateway computer before each call, including reads. Check the connection, project and command. Cancel, timeout, a second simultaneous prompt or a missing desktop dialog prevents execution. Linux requires Zenity at `/usr/bin/zenity`. Shorten requests that exceed the 1,024-byte prompt limit.
+
+### Google Workspace
+
+Follow [Google’s setup guide](https://developers.google.com/workspace/guides/configure-mcp-servers) to enable each service’s MCP API. Create a Desktop app client with **Use this client for an AI-powered agent** selected. For your own account, use personal mode. Supply the secret to Hemogoblin through the environment as described above. Use separate connections for each service and account.
+
+The catalog requests read access only for the selected service. Gmail can also [create new drafts](https://developers.google.com/workspace/gmail/api/reference/mcp/tools_list/create_draft) if you choose that option. Sending is excluded. Gmail access uses [restricted scopes](https://developers.google.com/workspace/gmail/api/auth/scopes). Public apps can require verification and a security assessment.
+
+Google can list tools outside your grant. Calls that require [Google approval forms](https://developers.google.com/workspace/guides/mcp-elicitation) cannot complete in Hemogoblin. For a smaller tool list you can change the endpoint from `/mcp/v1` to `/mcp/v1self` and sign in again, except for People.
 
 ### Providers that require extra registration
 
-The catalog omits [Figma](https://developers.figma.com/docs/figma-mcp-server/remote-server-installation/), [Slack](https://docs.slack.dev/ai/slack-mcp-server/) and [Google Drive](https://developers.google.com/workspace/drive/api/guides/configure-mcp-server). They require an approved client, a registered app or a separately configured OAuth project. Removing a catalog entry leaves saved connections and custom configuration unchanged.
+The catalog omits [Figma](https://developers.figma.com/docs/figma-mcp-server/remote-server-installation/) and [Slack](https://docs.slack.dev/ai/slack-mcp-server/). They require an approved client or a registered app. Removing a catalog entry leaves saved connections and custom configuration unchanged.
 
 ## Commands & Flags
 

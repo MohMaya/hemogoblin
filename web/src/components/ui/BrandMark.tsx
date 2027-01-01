@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import {
   siAirtable,
+  siGoogle,
   siGooglecloud,
   siFirebase,
   siExcalidraw,
@@ -198,6 +199,7 @@ export function BrandMark(props: { readonly size?: number; readonly className?: 
 }
 
 const connectorBrands = new Map([
+  ['google-workspace', siGoogle],
   ['gcp', siGooglecloud],
   ['firebase', siFirebase],
   ['excalidraw-plus', siExcalidraw],

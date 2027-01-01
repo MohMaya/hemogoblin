@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import catalog from '../lib/catalog.json';
-import { buildCatalogSetup, catalogAuthSummary, catalogHeaders, searchCatalog } from '../lib/catalogSetup';
+import { buildCatalogSetup, catalogAuthSummary, catalogHeaders, searchCatalog, googleServiceEndpoint } from '../lib/catalogSetup';
 import { decodeListCatalogResult } from '../lib/decoders';
 
 const { connectors } = decodeListCatalogResult(catalog);
@@ -102,6 +102,11 @@ describe('catalog setup', () => {
 
   test('GCP requires a desktop OAuth client and sends its quota project separately', () => {
     const cloud = connector('gcp');
+    expect(buildCatalogSetup(cloud, '', '', 'Work', googleServiceEndpoint(cloud, 'BigQuery'), { google }))
+      .toMatchObject({
+        name: 'BigQuery', prefix: 'bigquery_work',
+        transport: { url: 'https://bigquery.googleapis.com/mcp', oauth_scopes: ['https://www.googleapis.com/auth/bigquery'] },
+      });
     expect(buildCatalogSetup(cloud, '', '', '')).toBeNull();
     for (const bad of [{ secretEnv: 'a-secret-value' }, { project: 'bad project' }, { clientId: 'invalid' }]) {
       expect(buildCatalogSetup(cloud, '', '', '', '', { google: { ...google, ...bad } })).toBeNull();
@@ -154,6 +159,42 @@ describe('catalog setup', () => {
     });
     expect(buildCatalogSetup(knock, '', '', '', eu, { useToken: true })).toBeNull();
     expect(buildCatalogSetup(knock, '', '', '')?.transport).toMatchObject({ url: 'https://mcp.knock.app/mcp' });
+  });
+
+  test('Workspace grants access only to the service selected in search or setup', () => {
+    const workspace = connector('google-workspace');
+    const services = [
+      ['Gmail', 'gmailmcp', 'gmail.readonly'],
+      ['Google Drive', 'drivemcp', 'drive.readonly'],
+      ['Google Docs', 'docsmcp', 'documents.readonly'],
+      ['Google Sheets', 'sheetsmcp', 'spreadsheets.readonly'],
+      ['Google Slides', 'slidesmcp', 'presentations.readonly'],
+      ['Google Calendar', 'calendarmcp', 'calendar.calendarlist.readonly', 'calendar.events.readonly'],
+      ['Google Chat', 'chatmcp', 'chat.spaces.readonly', 'chat.memberships.readonly', 'chat.messages.readonly'],
+      ['Google Tasks', 'tasksmcp', 'tasks.readonly'],
+      ['Google People', 'people', 'contacts.readonly', 'userinfo.profile'],
+    ];
+    expect(workspace.endpoints).toHaveLength(services.length);
+    expect(buildCatalogSetup(workspace, '', '', '')).toBeNull();
+    for (const [name, host, ...scopes] of services) {
+      const url = `https://${host}.googleapis.com/mcp/v1`;
+      if (!name) throw new Error('Missing service name');
+      expect(searchCatalog(connectors, name)).toContain(workspace);
+      expect(googleServiceEndpoint(workspace, name.replace('Google ', ''))).toBe(url);
+      const setup = buildCatalogSetup(workspace, '', 'ignored', 'Work', url, { google: { ...google, project: '' } });
+      expect(setup).toMatchObject({
+        name, start_oauth: true, prefix: name.toLowerCase().replace(' ', '_') + '_work',
+        transport: { url, oauth_scopes: scopes.map((scope) => `https://www.googleapis.com/auth/${scope}`) },
+      });
+      expect(setup?.transport).not.toHaveProperty('headers');
+    }
+    const drafts = { google: { ...google, createDrafts: true } };
+    expect(buildCatalogSetup(workspace, '', '', '', '', drafts)?.transport).toMatchObject({
+      oauth_scopes: ['https://www.googleapis.com/auth/gmail.readonly', 'https://www.googleapis.com/auth/gmail.drafts.create'],
+    });
+    expect(buildCatalogSetup(workspace, '', '', '', googleServiceEndpoint(workspace, 'Drive'), drafts)?.transport)
+      .toMatchObject({ oauth_scopes: ['https://www.googleapis.com/auth/drive.readonly'] });
+    expect(buildCatalogSetup(workspace, '', '', '', 'https://example.com', drafts)).toBeNull();
   });
 
   test('requires a GitHub token, adds Bearer, and preserves the account label', () => {

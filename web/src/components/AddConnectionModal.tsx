@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { LayoutGroup, motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
-import { buildCatalogSetup, catalogAuthSummary, catalogCredentialLabel, catalogEndpointLabel, catalogUsesOAuth, searchCatalog } from '../lib/catalogSetup';
+import { buildCatalogSetup, catalogAuthSummary, catalogCredentialLabel, catalogConnectionName, catalogEndpointLabel, catalogUsesOAuth, searchCatalog, googleServiceEndpoint } from '../lib/catalogSetup';
 import {
   CATALOG_FILTER_GROUPS,
   catalogCategoryToGroup,
@@ -39,7 +39,7 @@ import type {
   ServerTransportInput,
   TestServerConnectionResult,
 } from '../types/protocol';
-import { emptyGoogleSetup, needsGoogleClient } from '../lib/googleSetup';
+import { emptyGoogleSetup, gmailEndpoint, needsGoogleClient } from '../lib/googleSetup';
 import { GoogleOAuthFields } from './GoogleOAuthFields';
 import { Button } from './ui/Button';
 import { ClientIcon, IntegrationIcon } from './ui/BrandMark';
@@ -440,7 +440,7 @@ export function AddConnectionModal() {
     setGoogle(emptyGoogleSetup);
     setCatalogAccountLabel('');
     setCatalogPath('');
-    setCatalogEndpoint('');
+    setCatalogEndpoint(googleServiceEndpoint(connector, catSearch));
     setCatalogApiKey('');
     setCatalogError(null);
   };
@@ -864,7 +864,7 @@ export function AddConnectionModal() {
                             Tools will appear as{' '}
                             <span className="font-mono text-ink-secondary">
                               {deriveAccountToolPrefix(
-                                selectedCatalog.name,
+                                catalogConnectionName(selectedCatalog, catalogEndpoint),
                                 catalogAccountLabel,
                                 selectedCatalog.slug,
                               )}
@@ -885,6 +885,7 @@ export function AddConnectionModal() {
                             onChange={(event) => {
                               setCatalogEndpoint(event.target.value);
                               if (selectedCatalog.slug === 'parallel') setCatalogApiKey('');
+                              if (google.createDrafts) setGoogle({ ...google, createDrafts: false });
                             }}
                             className="h-8 w-full rounded-[7px] border border-line bg-elevated px-2 type-meta text-ink"
                           >
@@ -932,6 +933,22 @@ export function AddConnectionModal() {
                         </div>
                       )}
 
+                      {(catalogEndpoint || selectedCatalog.default_url) === gmailEndpoint && (
+                        <div>
+                          <label htmlFor="gmail-access" className="mb-1 block type-meta font-medium text-ink-secondary">
+                            Gmail access
+                          </label>
+                          <select
+                            id="gmail-access"
+                            value={google.createDrafts ? 'drafts' : 'read'}
+                            onChange={(event) => setGoogle({ ...google, createDrafts: event.target.value === 'drafts' })}
+                            className="h-8 w-full rounded-[7px] border border-line bg-elevated px-2 type-meta text-ink"
+                          >
+                            <option value="read">Read only</option>
+                            <option value="drafts">Read and create drafts</option>
+                          </select>
+                        </div>
+                      )}
                       {needsGoogleClient(selectedCatalog.slug) && (
                         <GoogleOAuthFields setup={google} onChange={setGoogle} quotaProject={selectedCatalog.slug === 'gcp'} />
                       )}

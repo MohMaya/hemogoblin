@@ -498,7 +498,7 @@ priv fn build_route_table_inner(
             // Both Cloud CLI tools accept arbitrary commands, including writes.
             // Decide once per server, independent of account labels and tool prefixes.
             let confirm_cloud_command = match srv.transport {
-                .Http { url, .. } => normalize_endpoint_key(url) == "https://cloudcli.googleapis.com/mcp"
+                .Http { url, .. } => is_google_cloud_endpoint(url)
                 .Stdio { .. } => false
             }
             for tool in inv.tools {
