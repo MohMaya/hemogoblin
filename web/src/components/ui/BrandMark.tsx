@@ -1,20 +1,7 @@
 import {
-  AudioLines,
-  BookOpen,
-  Clock,
-  Cloud,
-  ContactRound,
-  Flame,
-  GraduationCap,
-  ListChecks,
-  Mail,
-  NotebookText,
-  Phone,
-  Search,
-  Users,
-  Workflow,
   Activity,
   Brain,
+  Clock,
   FolderOpen,
   Globe,
   Server,
@@ -70,6 +57,7 @@ import {
   siZedindustries,
 } from 'simple-icons';
 import type { ClientSlug } from '../../types/protocol';
+import { connectorLogos } from './connectorLogos';
 
 // Official 24x24 SVG paths sourced from simple-icons@11.15.0 for brands removed in v16.
 const OPENAI_PATH =
@@ -204,25 +192,6 @@ const connectorBrands = new Map([
   ['zapier', siZapier],
 ]);
 
-const connectorSymbols = new Map([
-  ['apify', Workflow],
-  ['apollo', Users],
-  ['attio', ContactRound],
-  ['aws-knowledge', BookOpen],
-  ['azure', Cloud],
-  ['close', Phone],
-  ['deepwiki', BookOpen],
-  ['exa', Search],
-  ['firecrawl', Flame],
-  ['fireflies', AudioLines],
-  ['granola', NotebookText],
-  ['klaviyo', Mail],
-  ['microsoft-learn', GraduationCap],
-  ['monday', ListChecks],
-  ['tavily', Search],
-  ['time', Clock],
-]);
-
 export function IntegrationIcon(props: {
   readonly slug: string;
   readonly transportKind?: 'http' | 'stdio';
@@ -232,14 +201,28 @@ export function IntegrationIcon(props: {
   const s = props.slug.toLowerCase();
   const cls = 'shrink-0 text-ink-secondary';
 
+  const logo = connectorLogos.get(s);
+  if (logo) {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox={logo.viewBox}
+        fill="currentColor"
+        aria-hidden="true"
+        className="shrink-0 text-ink"
+      >
+        {logo.paths}
+      </svg>
+    );
+  }
   const brand = connectorBrands.get(s);
   if (brand) {
     const color = brand.hex === '000000' || brand.hex === 'FFFFFF' ? undefined : `#${brand.hex}`;
     return <SimpleIconSvg path={brand.path} size={size} color={color} />;
   }
   if (s === 'openai-docs') return <SimpleIconSvg path={OPENAI_PATH} size={size} />;
-  const SymbolIcon = connectorSymbols.get(s);
-  if (SymbolIcon) return <SymbolIcon size={size} className={cls} aria-hidden="true" />;
+  if (s === 'time') return <Clock size={size} className={cls} aria-hidden="true" />;
 
   if (s.includes('linear')) return <SimpleIconSvg path={siLinear.path} size={size} color="#5E6AD2" />;
   if (s.includes('github')) return <SimpleIconSvg path={siGithub.path} size={size} />;
