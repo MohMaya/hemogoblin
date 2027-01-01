@@ -5,7 +5,7 @@ struct DiscoveryFailure {
     challenge: Option<str> = .None
     code: Option<u16> = .None
     sign_in_required: bool = false
-    version_mismatch: bool = false
+    legacy_fallback: bool = false
     transient: bool = false
 }
 
@@ -50,7 +50,7 @@ priv fn attempt_http_connect_mode(
                         message: ce.inner.message.clone()
                         challenge: ce.www_authenticate.clone()
                         code: http_code
-                        version_mismatch: ce.inner.kind is .VersionMismatch { .. }
+                        legacy_fallback: should_fallback_to_legacy_connect(ce.inner, ce.fallback_error)
                         transient: retryable_discovery(ce.inner)
                     })
                 }
@@ -63,7 +63,7 @@ priv fn attempt_http_connect_mode(
                                 message: ue.message.clone()
                                 challenge: ue.www_authenticate.clone()
                                 code: ue.http_code
-                                version_mismatch: false
+                                legacy_fallback: false
                                 transient: ue.transient
                             })
                         }
@@ -87,7 +87,7 @@ priv fn attempt_http_connect(
     needs { std.sys.Clock, http.Client }
 {
     let result = attempt_http_connect_mode(url, headers, bearer_env, startup_ms, call_ms, max_bytes, parent_env, tok_opt, .Auto)
-    if result is .Err(err) && err.version_mismatch {
+    if result is .Err(err) && err.legacy_fallback {
         return attempt_http_connect_mode(url, headers, bearer_env, startup_ms, call_ms, max_bytes, parent_env, tok_opt, .Legacy)
     }
     move result
