@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import {
   siAirtable,
+  siExcalidraw,
   siTldraw,
   siResend,
   siExpo,
@@ -177,6 +178,8 @@ export function BrandMark(props: { readonly size?: number; readonly className?: 
 }
 
 const connectorBrands = new Map([
+  ['excalidraw-plus', siExcalidraw],
+  ['excalidraw', siExcalidraw],
   ['tldraw', siTldraw],
   ['resend-local', siResend],
   ['resend', siResend],
