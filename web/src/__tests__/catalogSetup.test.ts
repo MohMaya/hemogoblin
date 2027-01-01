@@ -137,6 +137,19 @@ describe('catalog setup', () => {
     expect(buildCatalogSetup(connector('aws-knowledge'), '', '', '')?.start_oauth).toBe(false);
   });
 
+  test('keeps anonymous Parallel, API key and sign-in requests separate', () => {
+    const parallel = connector('parallel');
+    expect(buildCatalogSetup(parallel, '', '', '')).toMatchObject({
+      start_oauth: false, transport: { url: 'https://mcp.parallel.ai/mcp', headers: undefined },
+    });
+    expect(buildCatalogSetup(parallel, '', 'key', '')?.transport).toMatchObject({
+      headers: [{ key: 'Authorization', value: 'Bearer key' }],
+    });
+    expect(buildCatalogSetup(parallel, '', 'stale', '', 'https://mcp.parallel.ai/mcp?login')).toMatchObject({
+      start_oauth: true, transport: { url: 'https://mcp.parallel.ai/mcp?login', headers: undefined },
+    });
+  });
+
   test('requires a GitHub token, adds Bearer, and preserves the account label', () => {
     const github = connector('github');
     expect(buildCatalogSetup(github, '', ' ', ' Work ')).toBeNull();

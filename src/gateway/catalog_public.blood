@@ -102,5 +102,22 @@ pub fn public_docs_connectors() -> Vec<CatalogConnector> {
             auth_hint: "none"
             docs_url: "https://github.com/awslabs/mcp/tree/main/src/aws-knowledge-mcp-server"
         },
+        CatalogConnector {
+            slug: "parallel"
+            name: "Parallel"
+            category: "docs"
+            description: "Search the web and extract page content."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.parallel.ai/mcp")
+            endpoints: [
+                CatalogEndpoint { label: "Anonymous or API key", url: "https://mcp.parallel.ai/mcp" },
+                CatalogEndpoint { label: "Sign in with Parallel", url: "https://mcp.parallel.ai/mcp?login" },
+            ]
+            auth_hint: "api_key"
+            auth_header: .Some("Authorization")
+            credential_label: .Some("Parallel API key")
+            setup_hint: .Some("Leave the key blank for anonymous access with lower limits. A key or sign-in raises limits and adds web research.")
+            docs_url: "https://docs.parallel.ai/integrations/mcp/installation"
+        },
     ]
 }
