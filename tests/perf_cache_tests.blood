@@ -212,7 +212,7 @@ test "client session register/remove bump ui_state_revision and bearer_env scale
         assert ui2 > ui1
 
         // Without resolved HTTP env config, disp_connect_http_client_for_server must refuse to dial unauthenticated.
-        let res = disp_connect_http_client_for_server(eng, "tok_srv")
+        let res = disp_connect_http_client_for_server(eng, "tok_srv", 0u64)
         assert res is .Err(e) && e.message.contains("environment credentials unavailable")
 
         // When resolved config is present, eng_retire_http_client clears it cleanly.

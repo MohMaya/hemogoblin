@@ -1271,3 +1271,26 @@ test "Parallel catalog sign-in follows the query-specific challenge before initi
         assert meta.issuer == "https://platform.parallel.ai" && resource == endpoint
     }
 }
+
+test "OAuth refresh retry only reuses credentials from the original connection" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
+        let eng = GatewayEngine.new(GatewayConfig {}, .None)?
+        defer eng.release()
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            eng_install_inventory_with_id(mut st, "docs", 2u64, ServerInventory.new())
+            st.oauth_records.insert("docs", StoredOAuthRecord {
+                access_token: "second"
+                issuer: "https://example.test"
+                resource: "https://example.test/mcp"
+                token_endpoint: "https://example.test/token"
+                client_id: "test"
+                endpoint_url: "https://example.test/mcp"
+            })
+        }
+        let stale = disp_singleflight_oauth_refresh(eng, "docs", 1u64, .Some("first"))
+        assert stale is .Err(reason) && reason.contains("connection changed")
+        let current = disp_singleflight_oauth_refresh(eng, "docs", 2u64, .Some("expired"))
+        assert current is .Ok(token) && token == "second"
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}

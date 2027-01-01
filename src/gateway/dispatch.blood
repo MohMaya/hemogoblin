@@ -7,10 +7,11 @@ priv enum DispHttpCheckout {
     Timeout
 }
 
-priv fn disp_release_http_slot(eng: GatewayEngine, server_id: str, connection: u64) {
+/// A replaced connection owns a separate pool. Never release a slot from that pool.
+priv fn disp_release_http_slot(eng: GatewayEngine, server_id: str, connection: u64) -> bool {
     std.sync.Shared.with_mutex(eng.state) { mut st =>
         if connection != 0u64 && connection_id(st, server_id) != connection {
-            return
+            return false
         }
         let cur: u64 = match st.http_in_flight.get_view(server_id) {
             .Some(n) => n
@@ -21,6 +22,7 @@ priv fn disp_release_http_slot(eng: GatewayEngine, server_id: str, connection: u
         } else {
             st.http_in_flight.insert(server_id.clone(), cur - 1u64)
         }
+        true
     }
 }
 
@@ -79,7 +81,7 @@ priv fn disp_checkout_http_client(
             return move res
         }
         if should_dial {
-            match disp_connect_http_client_for_server(eng, server_id) {
+            match disp_connect_http_client_for_server(eng, server_id, connection) {
                 .Ok(new_hc) => {
                     let still_current = std.sync.Shared.with_mutex(eng.state) { mut st =>
                         connection == 0u64 || connection_id(st, server_id) == connection
@@ -87,12 +89,12 @@ priv fn disp_checkout_http_client(
                     if still_current {
                         return .Client { hc: move new_hc }
                     }
-                    disp_release_http_slot(eng, server_id, connection)
+                    let _ = disp_release_http_slot(eng, server_id, connection)
                     new_hc.close()
                     return .Replaced
                 }
                 .Err(_) => {
-                    disp_release_http_slot(eng, server_id, connection)
+                    let _ = disp_release_http_slot(eng, server_id, connection)
                     attempted_scale_out = true
                 }
             }
@@ -195,6 +197,7 @@ priv fn disp_mark_needs_auth(
 priv fn disp_singleflight_oauth_refresh(
     eng: GatewayEngine,
     server_id: str,
+    connection: u64,
     failed_access_token: Option<str>,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys } {
     let my_gen = auth_gen_of(eng, server_id)
@@ -213,6 +216,11 @@ priv fn disp_singleflight_oauth_refresh(
         let fast_tok = ""
         let fast_err = ""
         std.sync.Shared.with_mutex(eng.state) { mut st =>
+            if connection != 0u64 && connection_id(st, server_id) != connection {
+                action = 3i32
+                fast_err = "server connection changed during OAuth refresh"
+                return
+            }
             let .Some(rec) = st.oauth_records.get_view(server_id) else {
                 action = 3i32
                 fast_err = "Sign in required (no stored OAuth credentials)"
@@ -269,7 +277,8 @@ priv fn disp_singleflight_oauth_refresh(
                 let cur_gen = match gm.get_view(server_id) { .Some(v) => v, .None => 0u64 }
                 std.sync.Shared.with_mutex(eng.state) { mut st =>
                     let _ = st.oauth_refreshing.remove(server_id)
-                    if cur_gen != my_gen || !server_matches_http_url(st, server_id, rec.endpoint_url) {
+                    if cur_gen != my_gen || (connection != 0u64 && connection_id(st, server_id) != connection)
+                        || !server_matches_http_url(st, server_id, rec.endpoint_url) {
                         return .None
                     }
                     st.oauth_records.insert(server_id.clone(), refreshed.clone_val())
@@ -315,12 +324,18 @@ priv fn disp_prepare_http_auth(
     connection: u64,
     mut hc: mcp.http.Client,
 ) -> Result<Option<str>, UpstreamError> needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys } {
+    let replaced = false
     let rec_opt: Option<StoredOAuthRecord> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        if connection != 0u64 && connection_id(st, server_id) != connection {
+            replaced = true
+            return .None
+        }
         match st.oauth_records.get_view(server_id) {
             .Some(r) => .Some(r.clone_val())
             .None => .None
         }
     }
+    if replaced { return .Err(up_make_error("server connection changed before authorization")) }
     let .Some(rec) = rec_opt else {
         return .Ok(.None)
     }
@@ -334,7 +349,7 @@ priv fn disp_prepare_http_auth(
             .Ok(.Some(rec.access_token))
         }
         .Ok(.Refresh) => {
-            match disp_singleflight_oauth_refresh(eng, server_id, .Some(rec.access_token.clone())) {
+            match disp_singleflight_oauth_refresh(eng, server_id, connection, .Some(rec.access_token.clone())) {
                 .Ok(new_tok) => {
                     if (try hc.set_bearer(.Some(new_tok.clone()))) is .Err(e) {
                         return .Err(up_make_error("invalid refreshed OAuth bearer token: ${e.inner.message}", false, false, .None, .Some(401u16)))
@@ -376,9 +391,14 @@ priv fn disp_is_session_expired(ce: mcp.http.Client.Error) -> bool {
 priv fn disp_connect_http_client_for_server(
     eng: GatewayEngine,
     server_id: str,
+    connection: u64,
 ) -> Result<mcp.http.Client, UpstreamError> needs { std.sys.Clock, http.Client } {
     let resolved_err: Option<str> = .None
     let cfg_info: Option<(str, Map<str, str>, Option<str>, u64, u64, u64)> = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        // Check the connection under the same lock that reads the endpoint and credentials.
+        if connection != 0u64 && connection_id(st, server_id) != connection {
+            return .None
+        }
         let startup_ms = st.config.gateway.startup_timeout_ms
         let call_ms = st.config.gateway.call_timeout_ms
         let max_bytes = st.config.gateway.max_message_bytes
@@ -449,10 +469,22 @@ priv fn disp_connect_http_client_for_server(
 priv fn disp_reinit_http_client(
     eng: GatewayEngine,
     server_id: str,
+    connection: u64,
     move old_hc: mcp.http.Client,
 ) -> Result<mcp.http.Client, UpstreamError> needs { std.sys.Clock, http.Client } {
     old_hc.close()
-    disp_connect_http_client_for_server(eng, server_id)
+    let fresh = match disp_connect_http_client_for_server(eng, server_id, connection) {
+        .Ok(client) => move client
+        .Err(e) => return .Err(e)
+    }
+    let current = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        connection == 0u64 || connection_id(st, server_id) == connection
+    }
+    if !current {
+        fresh.close()
+        return .Err(up_make_error("server connection changed during session recovery"))
+    }
+    .Ok(move fresh)
 }
 
 /// Drains buffered events from `mcp.http.Client` after an RPC, forwarding progress and refreshing on `ListChanged`.
@@ -908,7 +940,7 @@ pub fn GatewayEngine.dispatch_tool_call_checked(
                 // Retry once on 401 (OAuth refresh) or 404 (SessionExpired re-init).
                 if call_res is .Err(ce) {
                     if disp_is_auth_error(ce) {
-                        match disp_singleflight_oauth_refresh(eng, route.server_id, used_tok) {
+                        match disp_singleflight_oauth_refresh(eng, route.server_id, connection, used_tok) {
                             .Ok(new_tok) => {
                                 if (try hc.set_bearer(.Some(new_tok))) is .Err(be) {
                                     disp_mark_needs_auth(eng, route.server_id, connection, "Invalid refreshed OAuth token: ${be.inner.message}", .None)
@@ -924,12 +956,15 @@ pub fn GatewayEngine.dispatch_tool_call_checked(
                             }
                         }
                     } else if disp_is_session_expired(ce) {
-                        if disp_reinit_http_client(eng, route.server_id, move hc) is .Ok(reinit_hc) {
+                        if disp_reinit_http_client(eng, route.server_id, connection, move hc) is .Ok(reinit_hc) {
                             hc = move reinit_hc
                             call_res = try { hc.call_tool(route.upstream_name, args_obj.clone())? }
                         } else {
                             let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
-                            disp_release_http_slot(eng, route.server_id, connection)
+                            if !disp_release_http_slot(eng, route.server_id, connection) {
+                                let changed = eng.report_replaced(transport, "tools/call", public_name, lat_us, arguments_raw.len(), client_name)
+                                return mcp.Tool.Result.error(changed)
+                            }
                             let msg = "upstream HTTP session expired and could not reinitialize"
                             record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), arguments_raw, msg, .Some(msg.clone()), .None, client_name)
                             if dbg_on { eng.record_debug("dispatch", "dispatch.tools_call", public_name, "error", dbg_sp.finish(), msg) }
@@ -1135,7 +1170,7 @@ pub fn GatewayEngine.dispatch_read_resource_ctrl(
                 let r_res = try { hc.read_resource(upstream_uri)? }
                 if r_res is .Err(ce) {
                     if disp_is_auth_error(ce) {
-                        match disp_singleflight_oauth_refresh(eng, server_id, used_tok) {
+                        match disp_singleflight_oauth_refresh(eng, server_id, connection, used_tok) {
                             .Ok(new_tok) => {
                                 if (try hc.set_bearer(.Some(new_tok))) is .Err(be) {
                                     disp_mark_needs_auth(eng, server_id, connection, "Invalid refreshed OAuth token: ${be.inner.message}", .None)
@@ -1151,13 +1186,16 @@ pub fn GatewayEngine.dispatch_read_resource_ctrl(
                             }
                         }
                     } else if disp_is_session_expired(ce) {
-                        if disp_reinit_http_client(eng, server_id, move hc) is .Ok(reinit_hc) {
+                        if disp_reinit_http_client(eng, server_id, connection, move hc) is .Ok(reinit_hc) {
                             hc = move reinit_hc
                             r_res = try { hc.read_resource(upstream_uri)? }
                         } else {
-                            disp_release_http_slot(eng, server_id, connection)
-                            let msg = "upstream HTTP session expired and could not reinitialize"
                             let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+                            if !disp_release_http_slot(eng, server_id, connection) {
+                                let changed = eng.report_replaced(transport, "resources/read", uri, lat_us, uri.len(), client_name)
+                                fail up_make_error(changed)
+                            }
+                            let msg = "upstream HTTP session expired and could not reinitialize"
                             record_gateway_call(eng, transport, server_id, "resources/read", uri, .Error, lat_us, uri.len(), msg.len(), uri, msg, .Some(msg.clone()), .None, client_name)
                             if dbg_on { eng.record_debug("dispatch", "dispatch.resources_read", uri, "error", dbg_sp.finish(), msg) }
                             fail up_make_error(msg)
@@ -1315,7 +1353,7 @@ pub fn GatewayEngine.dispatch_get_prompt_ctrl(
                 let p_res = try { hc.get_prompt(route.upstream_name, arguments)? }
                 if p_res is .Err(ce) {
                     if disp_is_auth_error(ce) {
-                        match disp_singleflight_oauth_refresh(eng, route.server_id, used_tok) {
+                        match disp_singleflight_oauth_refresh(eng, route.server_id, connection, used_tok) {
                             .Ok(new_tok) => {
                                 if (try hc.set_bearer(.Some(new_tok))) is .Err(be) {
                                     disp_mark_needs_auth(eng, route.server_id, connection, "Invalid refreshed OAuth token: ${be.inner.message}", .None)
@@ -1331,13 +1369,16 @@ pub fn GatewayEngine.dispatch_get_prompt_ctrl(
                             }
                         }
                     } else if disp_is_session_expired(ce) {
-                        if disp_reinit_http_client(eng, route.server_id, move hc) is .Ok(reinit_hc) {
+                        if disp_reinit_http_client(eng, route.server_id, connection, move hc) is .Ok(reinit_hc) {
                             hc = move reinit_hc
                             p_res = try { hc.get_prompt(route.upstream_name, arguments)? }
                         } else {
-                            disp_release_http_slot(eng, route.server_id, connection)
-                            let msg = "upstream HTTP session expired and could not reinitialize"
                             let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
+                            if !disp_release_http_slot(eng, route.server_id, connection) {
+                                let changed = eng.report_replaced(transport, "prompts/get", public_name, lat_us, req_bytes, client_name)
+                                fail up_make_error(changed)
+                            }
+                            let msg = "upstream HTTP session expired and could not reinitialize"
                             record_gateway_call(eng, transport, route.server_id, "prompts/get", public_name, .Error, lat_us, req_bytes, msg.len(), public_name, msg, .Some(msg.clone()), .None, client_name)
                             if dbg_on { eng.record_debug("dispatch", "dispatch.prompts_get", public_name, "error", dbg_sp.finish(), msg) }
                             fail up_make_error(msg)
