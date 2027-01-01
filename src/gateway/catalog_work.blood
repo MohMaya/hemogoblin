@@ -124,5 +124,16 @@ pub fn work_connectors() -> Vec<CatalogConnector> {
             setup_hint: .Some("Agents can send real email. For sending only, use a key limited to one domain.")
             docs_url: "https://github.com/resend/resend-mcp"
         },
+        CatalogConnector {
+            slug: "superlogical"
+            name: "Superlogical"
+            category: "docs"
+            description: "Search Rex documentation, release notes and Discord discussions."
+            transport_kind: "http"
+            default_url: .Some("https://www.superlogical.com/rex/community-mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Sign in with a Discord account that belongs to the Rex server. This read-only connection cannot control terminals.")
+            docs_url: "https://www.superlogical.com/rex/docs/community/community-mcp"
+        },
     ]
 }
