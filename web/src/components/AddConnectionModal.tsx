@@ -871,7 +871,7 @@ export function AddConnectionModal() {
                       {(selectedCatalog.endpoints?.length ?? 0) > 0 && (
                         <div>
                           <label htmlFor="catalog-endpoint" className="mb-1 block type-meta font-medium text-ink-secondary">
-                            {selectedCatalog.slug === 'paypal' ? 'Environment' : 'Region'}
+                            {selectedCatalog.slug === 'launchdarkly' ? 'Tools' : selectedCatalog.slug === 'paypal' ? 'Environment' : 'Region'}
                           </label>
                           <select
                             id="catalog-endpoint"
