@@ -497,7 +497,12 @@ pub fn compute_step_up_scopes(
     existing_scope: Option<str>,
     www_authenticate: Option<str>,
     configured_scopes: [str],
+    client_id: Option<str> = .None,
 ) -> Vec<str> {
+    // A read-only Workspace grant must stay read-only after a rejected write.
+    if client_id is .Some(id) && id.ends_with(".apps.googleusercontent.com") && configured_scopes.len() > 0u64 {
+        return oauth_split_scopes(oauth_join_spaces(configured_scopes))
+    }
     let base: Option<str> = if configured_scopes.len() > 0u64 {
         .Some(oauth_join_spaces(configured_scopes))
     } else {

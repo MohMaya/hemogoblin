@@ -1154,7 +1154,7 @@ priv fn cmd_auth(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, s
         .Some(r) => r.scope.clone()
         .None => .None
     }
-    let effective_scopes = compute_step_up_scopes(prev_scope, www_opt.clone(), oauth_scopes.view_of())
+    let effective_scopes = compute_step_up_scopes(prev_scope, www_opt.clone(), oauth_scopes.view_of(), oauth_client_id)
 
     let stop_flag = std.sync.Shared.new_atomic(false)
     defer std.sync.Shared.release_atomic(move stop_flag)

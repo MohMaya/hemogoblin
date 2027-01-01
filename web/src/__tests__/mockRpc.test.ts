@@ -151,7 +151,7 @@ describe('Mock RPC round-trips across all control-plane workflows', () => {
     expect(exa).toMatchObject({ auth_hint: 'api_key', auth_header: 'x-api-key', credential_required: false });
     expect(filesystem).toMatchObject({ transport_kind: 'stdio', needs_folder_picker: true });
     const slugs = connectors.map((connector) => connector.slug);
-    for (const excluded of ['slack', 'figma', 'google-drive']) expect(slugs).not.toContain(excluded);
+    for (const excluded of ['slack', 'figma']) expect(slugs).not.toContain(excluded);
     expect(connectors.find((connector) => connector.slug === 'memory'))
       .toMatchObject({ needs_folder_picker: true, folder_env: 'MEMORY_FILE_PATH' });
     expect(connectors.find((connector) => connector.slug === 'git'))
@@ -247,6 +247,27 @@ describe('Mock RPC round-trips across all control-plane workflows', () => {
       const { groups } = await rpc.call('list_connections', {});
       expect(groups.flatMap((group) => group.accounts).find((account) => account.id === id)).toMatchObject({
         transport: { env: [{ key: connector.auth_env_hint, value: '••••••••', is_secret: true, masked: true }] },
+      });
+    }
+  });
+
+  test('Workspace services keep independent credentials, names and sign-in state', async () => {
+    const rpc = createRpcClient(createMockRawTransport());
+    const { connectors } = await rpc.call('list_catalog', {});
+    const workspace = connectors.find(({ slug }) => slug === 'google-workspace');
+    if (!workspace) throw new Error('Missing Google Workspace');
+    const google = { clientId: '123-test.apps.googleusercontent.com', secretEnv: 'GOOGLE_SECRET', project: '' };
+    for (const { url, label } of workspace.endpoints.slice(0, 2)) {
+      const request = buildCatalogSetup(workspace, '', '', 'Work', url, { google });
+      if (!request) throw new Error('Missing Workspace setup');
+      const { server_id: id } = await rpc.call('add_server', request);
+      const { groups } = await rpc.call('list_connections', {});
+      const group = groups.find((group) => group.accounts.some((account) => account.id === id));
+      expect(group?.accounts).toHaveLength(1);
+      expect(request.name).toBe(label);
+      expect(group?.accounts[0]).toMatchObject({
+        auth_kind: 'oauth',
+        transport: { url, oauth_client_id: google.clientId, oauth_client_secret_env: google.secretEnv },
       });
     }
   });
