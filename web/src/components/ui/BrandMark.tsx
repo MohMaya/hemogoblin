@@ -60,6 +60,7 @@ import {
 } from 'simple-icons';
 import mobbinMark from './brands/mobbin.svg';
 import paperMark from './brands/paper.png';
+import superlogicalMark from './brands/superlogical.svg';
 import type { ClientSlug } from '../../types/protocol';
 import { connectorLogos } from './connectorLogos';
 
@@ -200,6 +201,7 @@ const connectorBrands = new Map([
 ]);
 
 const providerMarks = new Map<string, string>([
+  ['superlogical', superlogicalMark],
   ['paper', paperMark],
   ['mobbin', mobbinMark],
 ]);
