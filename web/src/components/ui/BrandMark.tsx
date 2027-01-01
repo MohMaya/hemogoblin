@@ -8,7 +8,6 @@ import {
   GraduationCap,
   ListChecks,
   Mail,
-  NotebookText,
   Phone,
   Search,
   Users,
@@ -70,6 +69,7 @@ import {
   siZedindustries,
 } from 'simple-icons';
 import type { ClientSlug } from '../../types/protocol';
+import { connectorLogos } from './connectorLogos';
 
 // Official 24x24 SVG paths sourced from simple-icons@11.15.0 for brands removed in v16.
 const OPENAI_PATH =
@@ -215,7 +215,6 @@ const connectorSymbols = new Map([
   ['exa', Search],
   ['firecrawl', Flame],
   ['fireflies', AudioLines],
-  ['granola', NotebookText],
   ['klaviyo', Mail],
   ['microsoft-learn', GraduationCap],
   ['monday', ListChecks],
@@ -232,6 +231,21 @@ export function IntegrationIcon(props: {
   const s = props.slug.toLowerCase();
   const cls = 'shrink-0 text-ink-secondary';
 
+  const logo = connectorLogos.get(s);
+  if (logo) {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox={logo.viewBox}
+        fill="currentColor"
+        aria-hidden="true"
+        className="shrink-0 text-ink"
+      >
+        {logo.paths}
+      </svg>
+    );
+  }
   const brand = connectorBrands.get(s);
   if (brand) {
     const color = brand.hex === '000000' || brand.hex === 'FFFFFF' ? undefined : `#${brand.hex}`;
