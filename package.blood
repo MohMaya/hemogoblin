@@ -68,6 +68,7 @@ Package {
             "hemo_ensure_file_0600",
             "hemo_executable_path",
             "hemo_is_executable",
+            "hemo_confirm_cloud_command",
             "hemo_resolve_login_shell_path",
             "hemo_install_cli_symlink",
             "hemo_ipc_install_signal_handlers",
@@ -97,13 +98,13 @@ Package {
             "hemo_keychain_delete",
         ]
         common: Link {
-            c_sources: ["native/private_file.c", "native/executable.c", "native/daemon_ipc.c"]
+            c_sources: ["native/confirm_command.c", "native/private_file.c", "native/executable.c", "native/daemon_ipc.c"]
             c_flags: ["-std=c23"]
         }
         macos: Link {
             c_sources: ["native/macos_icon.m", "native/macos_menu.m", "native/macos_keychain.m", "native/macos_webview.m"]
             c_flags: ["-std=c23", "-fobjc-arc"]
-            frameworks: ["AppKit", "CoreGraphics", "ServiceManagement", "Security", "WebKit"]
+            frameworks: ["CoreFoundation", "AppKit", "CoreGraphics", "ServiceManagement", "Security", "WebKit"]
         }
     } }
 }

@@ -224,3 +224,50 @@ test "rug-pull schema hash guard detects silent tool mutation and round-trips to
     let _ = built1.catalog
     let _ = built2.catalog
 }
+
+test "Cloud CLI approval covers every supported Google Cloud endpoint" {
+    for endpoint in google_cloud_endpoints() {
+        assert is_google_cloud_endpoint(endpoint.url)
+    }
+    assert is_google_cloud_endpoint("https://storage.googleapis.com/storage/mcp")
+    assert is_google_cloud_endpoint("https://cloudcli.googleapis.com:443/mcp?project=demo")
+    assert !is_google_cloud_endpoint("https://cloudcli.googleapis.com.example.com/mcp")
+    assert !is_google_cloud_endpoint("https://gmailmcp.googleapis.com/mcp/v1")
+}
+
+test "Cloud approval protects the resolved endpoint and cancellation sends no tool request" {
+    let headers = http.ClientHeaders.new()
+    headers.append("Content-Type", "application/json")?
+    let stub = http.ClientStubConfig {}
+    stub.routes.push(http.StubRoute.ok(.Post, .Url { url: "https://cloudcli.googleapis.com/mcp" }, 200u16, move headers,
+        std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{}}}"#)))
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(move stub), ProcessMetricsSys, DaemonIpcSys } {
+        let env: Map<str, str> = Map.new()
+        env.insert("CLOUD_PATH", "mcp")
+        for url in [r"https://cloudcli.googleapis.com/${CLOUD_PATH}", "https://cloudcli.googleapis.com/mcp"] {
+            let cfg = GatewayConfig {}
+            cfg.servers.push(ServerConfig { id: "sandbox", name: "Sandbox", transport: .Http { url: url.clone() } })
+            let eng = GatewayEngine.new(move cfg, .None)?
+            defer eng.release()
+            eng.connect_server_with_env("sandbox", env)
+            assert eng.snapshot().statuses.get_view("sandbox") is .Some(.Connected)
+            let inv = ServerInventory.new()
+            inv.tools.push(test_tool("run_gcloud_command", "Run a command."))
+            eng_apply_refreshed_inventory_state(eng.state, "sandbox", 0u64, move inv, eng.wake_hub)
+            http.ClientStubCtrl.clear_requests()
+            let cancelled = std.sync.Shared.new_atomic(true)
+            let result = eng.dispatch_tool_call_checked(.Http, "sandbox__run_gcloud_command", "{}", .None, .None, .Some(move cancelled))?
+            assert http.ClientStubCtrl.request_count() == 0u64
+            assert result.is_error()
+            assert result.content[0] is .Text { text } && text.contains("Local approval")
+
+            // The native dialog rejects oversized commands without showing a prompt.
+            let command = "gcloud "
+            while command.len() <= 1024u64 { command = "$command$command" }
+            let denied = eng.dispatch_tool_call_checked(.Http, "sandbox__run_gcloud_command", "{\"command\":\"$command\"}", .None, .None, .None)?
+            assert denied.is_error()
+            assert denied.content[0] is .Text { text } && text.contains("Local approval")
+            assert http.ClientStubCtrl.request_count() == 0u64
+        }
+    }
+}

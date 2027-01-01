@@ -663,6 +663,7 @@ pub shareable extern service ProcessMetricsSys {
     fn set_app_icon() = "hemo_macos_set_app_icon"
     @target(os: "macos")
     fn open_url(url: [u8]) -> i32 = "hemo_macos_open_url"
+    fn confirm_cloud_command(text: [u8]) -> i32 = "hemo_confirm_cloud_command"
     fn is_executable(path: [u8]) -> i32 = "hemo_is_executable"
     fn executable_path(mut out: [u8]) -> u64 = "hemo_executable_path"
     fn write_private_file_0600(path: [u8], data: [u8]) -> i32 = "hemo_write_private_file_0600"

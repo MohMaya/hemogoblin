@@ -245,7 +245,15 @@ priv fn catalog_endpoint_matches(c: CatalogConnector, key: str) -> bool {
 pub fn catalog_match_url(url: str) -> Option<CatalogConnector> {
     let key = normalize_endpoint_key(url)
     for c in official_connector_catalog() {
-        if catalog_endpoint_matches(c, key) { return .Some(c.clone()) }
+        if catalog_endpoint_matches(c, key) {
+            let matched = c.clone()
+            if matched.slug == "parallel" && key == "https://mcp.parallel.ai/mcp?login" {
+                matched.auth_hint = "oauth"
+                matched.auth_header = .None
+                matched.credential_label = .None
+            }
+            return .Some(matched)
+        }
     }
     .None
 }
@@ -270,6 +278,10 @@ pub fn catalog_icon_for_server(srv: ServerConfig) -> str {
         }
         .Stdio { command, args, .. } => {
             let joined = std.text.ascii_lower_str("$command ${std.text.join(args, " ")}")
+            if args.contains("mcp-proxy-for-aws-cli@latest") { return "aws-local" }
+            if args.contains("firebase-tools@latest") && args.contains("mcp") { return "firebase" }
+            if args.contains("@drawio/mcp") { return "drawio-local" }
+            if args.contains("resend-mcp") { return "resend-local" }
             if joined.contains("chrome-devtools-mcp") { return "chrome-devtools" }
             if joined.contains("mcp-server-git") { return "git" }
             if joined.contains("mcp-server-time") { return "time" }

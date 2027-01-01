@@ -4,6 +4,7 @@ struct DiscoveryFailure {
     message: str
     challenge: Option<str> = .None
     code: Option<u16> = .None
+    sign_in_required: bool = false
     version_mismatch: bool = false
     transient: bool = false
 }
@@ -449,7 +450,7 @@ pub fn GatewayEngine.connect_server_with_env(
                 }
             }
         }
-        .Http { url, headers, bearer_env, .. } => {
+        .Http { url, headers, bearer_env, oauth_client_id, .. } => {
             let stored_opt: Option<StoredOAuthRecord> = Option.None
             let store_path = ""
             std.sync.Shared.with_mutex(eng.state) { mut st =>
@@ -480,7 +481,15 @@ pub fn GatewayEngine.connect_server_with_env(
                 }
             }
 
-            let connect_res = attempt_http_connect(url, headers, bearer_env, startup_ms, call_ms, max_bytes, parent_env, oauth_tok)
+            // Google permits anonymous initialization and tool listing. Do not
+            // announce a usable connection after restart without an OAuth grant.
+            let needs_google_login = oauth_client_id is .Some(id) && id.ends_with(".apps.googleusercontent.com")
+                && oauth_tok.is_none() && bearer_env.is_none() && find_auth_header_name(headers).is_none()
+            let connect_res: Result<(mcp.http.Client, UpstreamDiscovery), DiscoveryFailure> = if needs_google_login {
+                .Err(DiscoveryFailure { message: "Sign in to Google to use these tools.", sign_in_required: true })
+            } else {
+                attempt_http_connect(url, headers, bearer_env, startup_ms, call_ms, max_bytes, parent_env, oauth_tok)
+            }
 
             // On 401 with a stored refresh_token, try one silent refresh + retry.
             let final_res: Result<(mcp.http.Client, UpstreamDiscovery), DiscoveryFailure> = match move connect_res {
@@ -530,6 +539,7 @@ pub fn GatewayEngine.connect_server_with_env(
                                     let tool_cnt = disc.inventory.tools.len()
                                     eng_store_initial_http_client(mut st, server_id, move hc)
                                     st.http_resolved_configs.insert(server_id.clone(), ResolvedHttpClientTemplate {
+                                        confirm_cloud_command: is_google_cloud_endpoint(resolved_url)
                                         endpoint_url: resolved_url
                                         headers: resolved_headers
                                         static_bearer: resolved_static_bearer
@@ -565,7 +575,7 @@ pub fn GatewayEngine.connect_server_with_env(
                     let code_opt = failure.code
                     let www_opt = failure.challenge
                     let emsg = redact_and_bound(failure.message)
-                    let is_auth = code_opt == .Some(401u16) || code_opt == .Some(403u16)
+                    let is_auth = failure.sign_in_required || code_opt == .Some(401u16) || code_opt == .Some(403u16)
                     let denied = code_opt == .Some(403u16)
                     let info = compute_static_auth_info(srv, parent_env, stored_opt, now_unix_secs())
                     let applied = std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
@@ -579,7 +589,9 @@ pub fn GatewayEngine.connect_server_with_env(
                                 } else if is_auth {
                                     let code = code_opt ?? 401u16
                                     let static_auth = info.kind == .HeaderKey || info.kind == .BearerEnv
-                                    let reason = if denied {
+                                    let reason = if failure.sign_in_required {
+                                        emsg.clone()
+                                    } else if denied {
                                         if mcp.oauth.classify_auth_response(code, www_opt.clone()).is_some() {
                                             "Additional permission required. Review access."
                                         } else {

@@ -41,6 +41,7 @@ import type {
   ToolItem,
 } from '../types/protocol';
 import { Button } from '../components/ui/Button';
+import { SelectField } from '../components/ui/SelectField';
 import { DialogShell } from '../components/ui/DialogShell';
 import { JsonView } from '../components/ui/JsonView';
 import { KbdShortcut } from '../components/ui/Kbd';
@@ -479,18 +480,19 @@ export function ToolsView() {
           <h1 className="type-section text-ink">Tools</h1>
           <div className="flex items-center gap-1.5">
             <Layers size={13} className="text-ink-muted" aria-hidden="true" />
-            <select
+            <SelectField
+              inline
+              size="sm"
               aria-label="Active profile"
               value={activeProfile}
               onChange={(ev) => setActiveProfile(ev.target.value)}
-              className="h-[30px] rounded-[7px] border border-line bg-[var(--input-bg)] px-2.5 type-meta text-ink transition-colors hover:border-line-strong focus:border-accent/70 focus:ring-[3px] focus:ring-accent/15 focus:outline-none"
             >
               {profiles.map((p) => (
                 <option key={p.name} value={p.name}>
                   {p.display_name}
                 </option>
               ))}
-            </select>
+            </SelectField>
             <AppTooltip label="Create a client profile" side="bottom">
               <Button variant="ghost" size="xs" onClick={() => setNewProfileOpen(true)}>
                 <Plus size={12} aria-hidden="true" />

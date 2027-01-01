@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { LayoutGroup, motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
-import { buildCatalogSetup, catalogAuthSummary, catalogCredentialLabel, searchCatalog } from '../lib/catalogSetup';
+import { buildCatalogSetup, isAwsProfile, catalogAuthSummary, catalogCredentialLabel, catalogConnectionName, catalogEndpointLabel, catalogUsesOAuth, searchCatalog, signInPreviewHint, googleServiceEndpoint } from '../lib/catalogSetup';
 import {
   CATALOG_FILTER_GROUPS,
   catalogCategoryToGroup,
@@ -39,7 +39,10 @@ import type {
   ServerTransportInput,
   TestServerConnectionResult,
 } from '../types/protocol';
+import { emptyGoogleSetup, gmailEndpoint, needsGoogleClient } from '../lib/googleSetup';
+import { GoogleOAuthFields } from './GoogleOAuthFields';
 import { Button } from './ui/Button';
+import { SelectField } from './ui/SelectField';
 import { ClientIcon, IntegrationIcon } from './ui/BrandMark';
 import { DialogShell } from './ui/DialogShell';
 import { KbdShortcut } from './ui/Kbd';
@@ -80,13 +83,21 @@ export function AddConnectionModal() {
   const [catalogPath, setCatalogPath] = useState('');
   const [catalogEndpoint, setCatalogEndpoint] = useState('');
   const [catalogApiKey, setCatalogApiKey] = useState('');
+  const [google, setGoogle] = useState(emptyGoogleSetup);
+  const [useToken, setUseToken] = useState(false);
+  const [awsProfile, setAwsProfile] = useState('default');
+  const catalogOAuth = selectedCatalog && catalogUsesOAuth(selectedCatalog, catalogEndpoint) && !useToken;
   const [catalogBusy, setCatalogBusy] = useState(false);
   const catalogRequestRef = useRef(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const catalogChoosesFile = Boolean(selectedCatalog?.file_arg_placeholder);
   const catalogSetup = selectedCatalog
-    ? buildCatalogSetup(selectedCatalog, catalogPath, catalogApiKey, catalogAccountLabel, catalogEndpoint)
+    ? buildCatalogSetup(selectedCatalog, catalogPath, catalogApiKey, catalogAccountLabel, catalogEndpoint, { useToken, google, awsProfile })
     : null;
+
+  const previewArgs = catalogSetup?.transport.kind === 'stdio'
+    ? catalogSetup.transport.args
+    : selectedCatalog?.default_args;
 
   // Import tab state
   const [importingSlug, setImportingSlug] = useState<string | null>(null);
@@ -431,9 +442,12 @@ export function AddConnectionModal() {
   const activateCatalogConnector = (connector: CatalogConnector) => {
     if (catalogRequestRef.current) return;
     setSelectedCatalog(connector);
+    setUseToken(false);
+    setAwsProfile('default');
+    setGoogle(emptyGoogleSetup);
     setCatalogAccountLabel('');
     setCatalogPath('');
-    setCatalogEndpoint('');
+    setCatalogEndpoint(googleServiceEndpoint(connector, catSearch));
     setCatalogApiKey('');
     setCatalogError(null);
   };
@@ -634,7 +648,7 @@ export function AddConnectionModal() {
               <span className="inline-flex items-center gap-1.5">
                 <KbdShortcut shortcut="↵" variant="compact" />
                 <span>
-                  {selectedCatalog.auth_hint === 'oauth' ? 'Add & sign in' : `Add ${selectedCatalog.name}`}
+                  {catalogOAuth ? 'Add & sign in' : `Add ${selectedCatalog.name}`}
                 </span>
               </span>
             )}
@@ -796,19 +810,19 @@ export function AddConnectionModal() {
                       <div id="catalog-setup-guidance" className="space-y-1 type-meta text-ink-secondary">
                         {!selectedCatalog.official && <p>Third-party server.</p>}
                         {selectedCatalog.setup_hint && <p>{selectedCatalog.setup_hint}</p>}
-                        {selectedCatalog.transport_kind === 'stdio' && (
+                        {selectedCatalog.transport_kind === 'stdio' && previewArgs && (selectedCatalog.slug !== 'aws-local' || catalogSetup) && (
                           <p>
                             Adding this connector can run{' '}
                             <code className="break-words font-mono">
-                              {[selectedCatalog.default_command, ...selectedCatalog.default_args].join(' ')}
+                              {[selectedCatalog.default_command, ...previewArgs].join(' ')}
                             </code>{' '}
                             on your computer.
                           </p>
                         )}
-                        {selectedCatalog.auth_hint === 'oauth' && !selectedCatalog.sign_in_verified && (
-                          <p>Sign-in is in preview. {selectedCatalog.name} may decline Hemogoblin’s registration.</p>
+                        {catalogOAuth && !selectedCatalog.sign_in_verified && (
+                          <p>Sign-in is in preview. {signInPreviewHint(selectedCatalog)}</p>
                         )}
-                        {selectedCatalog.auth_hint === 'oauth' && (
+                        {catalogOAuth && (
                           <p>
                             {rpc.transportKind === 'native'
                               ? 'Finish sign-in in your browser. To try again, choose Sign in on the Overview tab.'
@@ -855,7 +869,7 @@ export function AddConnectionModal() {
                             Tools will appear as{' '}
                             <span className="font-mono text-ink-secondary">
                               {deriveAccountToolPrefix(
-                                selectedCatalog.name,
+                                catalogConnectionName(selectedCatalog, catalogEndpoint),
                                 catalogAccountLabel,
                                 selectedCatalog.slug,
                               )}
@@ -865,21 +879,48 @@ export function AddConnectionModal() {
                         )}
                       </div>
 
+                      {selectedCatalog.slug === 'aws-local' && (
+                        <div>
+                          <label htmlFor="aws-profile" className="mb-1 block type-meta font-medium text-ink-secondary">
+                            AWS CLI profile (required)
+                          </label>
+                          <TextField
+                            id="aws-profile"
+                            size="md"
+                            mono
+                            required
+                            autoComplete="off"
+                            value={awsProfile}
+                            onChange={(event) => setAwsProfile(event.target.value)}
+                            aria-invalid={!isAwsProfile(awsProfile.trim())}
+                            aria-describedby="aws-profile-help"
+                          />
+                          <p id="aws-profile-help" className="mt-1 type-caption text-ink-muted">
+                            {isAwsProfile(awsProfile.trim())
+                              ? 'Run aws configure list-profiles to find a profile. Hemogoblin ignores the shell’s AWS_PROFILE.'
+                              : 'Enter one profile name, for example team-readonly.'}
+                          </p>
+                        </div>
+                      )}
+
                       {(selectedCatalog.endpoints?.length ?? 0) > 0 && (
                         <div>
                           <label htmlFor="catalog-endpoint" className="mb-1 block type-meta font-medium text-ink-secondary">
-                            {selectedCatalog.slug === 'paypal' ? 'Environment' : 'Region'}
+                            {catalogEndpointLabel(selectedCatalog.slug)}
                           </label>
-                          <select
+                          <SelectField
                             id="catalog-endpoint"
                             value={catalogEndpoint || selectedCatalog.endpoints[0]?.url}
-                            onChange={(event) => setCatalogEndpoint(event.target.value)}
-                            className="h-8 w-full rounded-[7px] border border-line bg-elevated px-2 type-meta text-ink"
+                            onChange={(event) => {
+                              setCatalogEndpoint(event.target.value);
+                              if (selectedCatalog.slug === 'parallel') setCatalogApiKey('');
+                              if (google.createDrafts) setGoogle({ ...google, createDrafts: false });
+                            }}
                           >
                             {selectedCatalog.endpoints.map((endpoint) => (
                               <option key={endpoint.url} value={endpoint.url}>{endpoint.label}</option>
                             ))}
-                          </select>
+                          </SelectField>
                         </div>
                       )}
 
@@ -920,14 +961,52 @@ export function AddConnectionModal() {
                         </div>
                       )}
 
-                      {selectedCatalog.auth_hint === 'api_key' && (
+                      {(catalogEndpoint || selectedCatalog.default_url) === gmailEndpoint && (
+                        <div>
+                          <label htmlFor="gmail-access" className="mb-1 block type-meta font-medium text-ink-secondary">
+                            Gmail access
+                          </label>
+                          <SelectField
+                            id="gmail-access"
+                            value={google.createDrafts ? 'drafts' : 'read'}
+                            onChange={(event) => setGoogle({ ...google, createDrafts: event.target.value === 'drafts' })}
+                          >
+                            <option value="read">Read only</option>
+                            <option value="drafts">Read and create drafts</option>
+                          </SelectField>
+                        </div>
+                      )}
+                      {needsGoogleClient(selectedCatalog.slug) && (
+                        <GoogleOAuthFields setup={google} onChange={setGoogle} quotaProject={selectedCatalog.slug === 'gcp'} />
+                      )}
+
+                      {selectedCatalog.auth_hint === 'oauth' && selectedCatalog.auth_header && (
+                        <div>
+                          <label htmlFor="catalog-auth" className="mb-1 block type-meta font-medium text-ink-secondary">
+                            Authentication
+                          </label>
+                          <SelectField
+                            id="catalog-auth"
+                            value={useToken ? 'token' : 'oauth'}
+                            onChange={(event) => {
+                              setUseToken(event.target.value === 'token');
+                              setCatalogApiKey('');
+                            }}
+                          >
+                            <option value="oauth">Sign in with {selectedCatalog.name}</option>
+                            <option value="token">{catalogCredentialLabel(selectedCatalog)}</option>
+                          </SelectField>
+                        </div>
+                      )}
+
+                      {!catalogOAuth && (selectedCatalog.auth_hint === 'api_key' || useToken) && (
                         <div>
                           <label
                             htmlFor="catalog-apikey-input"
                             className="mb-1 block type-meta font-medium text-ink-secondary"
                           >
                             {catalogCredentialLabel(selectedCatalog)}
-                            {selectedCatalog.credential_required ? ' (required)' : ' (optional)'}
+                            {selectedCatalog.credential_required || useToken ? ' (required)' : ' (optional)'}
                           </label>
                           <TextField
                             ref={catalogApiKeyRef}
@@ -965,7 +1044,7 @@ export function AddConnectionModal() {
                           <span>
                             {catalogBusy
                               ? 'Adding…'
-                              : selectedCatalog.auth_hint === 'oauth'
+                              : catalogOAuth
                                 ? 'Add & sign in'
                                 : `Add ${selectedCatalog.name}`}
                           </span>

@@ -23,7 +23,8 @@ import type {
   ToolItem,
 } from '../types/protocol';
 import catalog from './catalog.json';
-import { catalogForUrl } from './catalogSetup';
+import { needsGoogleClient } from './googleSetup';
+import { catalogForUrl, catalogUsesOAuth } from './catalogSetup';
 import { decodeListCatalogResult } from './decoders';
 import {
   formatLatencyUs,
@@ -132,6 +133,19 @@ function toSecretEntries(inputs: readonly SecretEntryInput[] | undefined, existi
     });
 }
 
+function httpInput(input: Record<string, unknown>): ServerTransportInput {
+  return {
+    kind: 'http',
+    url: String(input.url ?? ''),
+    headers: readSecretInputs(input.headers),
+    bearer_env: typeof input.bearer_env === 'string' ? input.bearer_env : null,
+    oauth_client_id: typeof input.oauth_client_id === 'string' ? input.oauth_client_id : null,
+    oauth_client_secret_env: typeof input.oauth_client_secret_env === 'string' ? input.oauth_client_secret_env : null,
+    oauth_scopes: Array.isArray(input.oauth_scopes)
+      ? input.oauth_scopes.filter((scope): scope is string => typeof scope === 'string') : [],
+  };
+}
+
 function transportFromInput(input: ServerTransportInput, prev?: ServerTransport): ServerTransport {
   if (input.kind === 'http') {
     const prevHeaders = prev && prev.kind === 'http' ? prev.headers : [];
@@ -143,8 +157,8 @@ function transportFromInput(input: ServerTransportInput, prev?: ServerTransport)
       oauth_client_id: input.oauth_client_id ?? null,
       oauth_client_secret_env: input.oauth_client_secret_env ?? null,
       oauth_scopes: input.oauth_scopes ? [...input.oauth_scopes] : [],
-      oauth_client_metadata_url: null,
-      oauth_redirect_port: null,
+      oauth_client_metadata_url: prev?.kind === 'http' ? prev.oauth_client_metadata_url : null,
+      oauth_redirect_port: prev?.kind === 'http' ? prev.oauth_redirect_port : null,
     };
   }
   const prevEnv = prev && prev.kind === 'stdio' ? prev.env : [];
@@ -2188,14 +2202,14 @@ export function createMockRpcTransport(): MockRpcHandle {
           return err('validation_error', 'Enter a valid http:// or https:// URL.', 'url');
         }
         const catalogMatch = catalogForUrl(OFFICIAL_CATALOG, url);
-        const requiresOauth = !catalogMatch || catalogMatch.auth_hint === 'oauth';
+        const requiresOauth = !catalogMatch || catalogUsesOAuth(catalogMatch, url);
         const derivedId = catalogMatch ? catalogMatch.slug : slugifyIdentifier(hostLabel);
         return ok({
           url,
           reachable: true,
           http_status: requiresOauth ? 401 : 200,
           requires_oauth: requiresOauth,
-          auth_hint: catalogMatch ? catalogMatch.auth_hint : requiresOauth ? 'oauth' : 'none',
+          auth_hint: requiresOauth ? 'oauth' : catalogMatch?.auth_hint ?? 'none',
           www_authenticate: requiresOauth ? 'Bearer realm="mcp"' : null,
           derived_name: catalogMatch ? catalogMatch.name : titleCaseWord(hostLabel),
           derived_id: derivedId,
@@ -2231,7 +2245,7 @@ export function createMockRpcTransport(): MockRpcHandle {
         }
         const url = isHttp && 'url' in tr && typeof tr.url === 'string' ? tr.url : '';
         const connector = catalogForUrl(OFFICIAL_CATALOG, url);
-        const requiresOauth = isHttp && (!connector || connector.auth_hint === 'oauth');
+        const requiresOauth = isHttp && (!connector || catalogUsesOAuth(connector, url));
         return ok({
           ok: true,
           status: requiresOauth ? 'needs_auth' : 'connected',
@@ -2267,12 +2281,7 @@ export function createMockRpcTransport(): MockRpcHandle {
         const trObj: Record<string, unknown> = Object.fromEntries(Object.entries(rawTransport));
         const input: ServerTransportInput =
           trObj.kind === 'http'
-            ? {
-                kind: 'http',
-                url: String(trObj.url ?? ''),
-                headers: readSecretInputs(trObj.headers),
-                bearer_env: typeof trObj.bearer_env === 'string' ? trObj.bearer_env : null,
-              }
+            ? httpInput(trObj)
             : {
                 kind: 'stdio',
                 command: String(trObj.command ?? ''),
@@ -2284,10 +2293,16 @@ export function createMockRpcTransport(): MockRpcHandle {
               };
         const undoLabel = `Add ${name}`;
         pushUndo(undoLabel);
-        const transport = transportFromInput(input);
+        const parsed = transportFromInput(input);
+        const transport = parsed.kind === 'http' ? {
+          ...parsed,
+          oauth_client_metadata_url: typeof paramsObj.oauth_client_metadata_url === 'string'
+            ? paramsObj.oauth_client_metadata_url : null,
+          oauth_redirect_port: typeof paramsObj.oauth_redirect_port === 'number' ? paramsObj.oauth_redirect_port : null,
+        } : parsed;
         const isHttp = transport.kind === 'http';
         const connector = isHttp ? catalogForUrl(OFFICIAL_CATALOG, transport.url) : undefined;
-        const startOauth = isHttp && Boolean(paramsObj.start_oauth) && (!connector || connector.auth_hint === 'oauth');
+        const startOauth = isHttp && Boolean(paramsObj.start_oauth) && (!connector || catalogUsesOAuth(connector, transport.url));
         let authKind: ConnectionAccount['auth_kind'] = 'none';
         let authStatus: ConnectionAccount['auth_status'] = 'not_required';
         if (startOauth) {
@@ -2303,7 +2318,8 @@ export function createMockRpcTransport(): MockRpcHandle {
         servers.push({
           id,
           name,
-          groupKey: connector?.slug ?? slugifyIdentifier(name),
+          groupKey: connector && needsGoogleClient(connector.slug)
+            ? slugifyIdentifier(name) : connector?.slug ?? slugifyIdentifier(name),
           iconSlug: connector?.icon_slug ?? slugifyIdentifier(name),
           accountLabel: typeof paramsObj.account === 'string' && paramsObj.account.trim() ? paramsObj.account.trim() : null,
           customPrefix: typeof paramsObj.prefix === 'string' ? paramsObj.prefix : null,
@@ -2391,14 +2407,7 @@ export function createMockRpcTransport(): MockRpcHandle {
         if (typeof paramsObj.transport === 'object' && paramsObj.transport !== null) {
           const tObj: Record<string, unknown> = Object.fromEntries(Object.entries(paramsObj.transport));
           if (tObj.kind === 'http') {
-            srv.transport = transportFromInput(
-              {
-                kind: 'http',
-                url: String(tObj.url ?? ''),
-                headers: readSecretInputs(tObj.headers),
-              },
-              srv.transport,
-            );
+            srv.transport = transportFromInput(httpInput(tObj), srv.transport);
           } else if (tObj.kind === 'stdio') {
             srv.transport = transportFromInput(
               {

@@ -1,5 +1,29 @@
 namespace hemogoblin
 
+/// The catalog and the command approval policy must cover the same endpoints.
+pub fn google_cloud_endpoints() -> Vec<CatalogEndpoint> {
+    [
+        CatalogEndpoint { label: "Cloud CLI (gcloud and bq)", url: "https://cloudcli.googleapis.com/mcp" },
+        CatalogEndpoint { label: "BigQuery", url: "https://bigquery.googleapis.com/mcp" },
+        CatalogEndpoint { label: "Cloud Monitoring", url: "https://monitoring.googleapis.com/mcp" },
+        CatalogEndpoint { label: "Cloud Run", url: "https://run.googleapis.com/mcp" },
+        CatalogEndpoint { label: "Cloud Storage", url: "https://storage.googleapis.com/storage/mcp" },
+        CatalogEndpoint { label: "Firestore", url: "https://firestore.googleapis.com/mcp" },
+    ]
+}
+
+pub fn is_google_cloud_endpoint(url: str) -> bool {
+    // Query parameters, an explicit default port and account names do not
+    // change which service is executing the call.
+    let parsed = std.url.parse(url.trim()) ?? return false
+    if parsed.scheme != "https" || !parsed.host.ends_with(".googleapis.com") { return false }
+    let key = normalize_endpoint_key("https://${parsed.host}${parsed.path}")
+    for service in google_cloud_endpoints() {
+        if key == service.url { return true }
+    }
+    false
+}
+
 pub fn developer_connectors() -> Vec<CatalogConnector> {
     [
         CatalogConnector {
@@ -88,6 +112,72 @@ pub fn developer_connectors() -> Vec<CatalogConnector> {
             auth_hint: "none"
             setup_hint: .Some("Requires Node.js LTS, npm, npx and Azure CLI on PATH, plus network access to npm and Azure. Run az login with this computer account and choose a subscription you can read.")
             docs_url: "https://learn.microsoft.com/en-us/azure/developer/azure-mcp-server/get-started"
+        },
+        CatalogConnector {
+            slug: "expo"
+            name: "Expo"
+            category: "developer"
+            description: "Look up Expo SDK guidance, run builds and check workflows."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.expo.dev/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Sign in with an Expo account. Some tools need a paid plan. For simulator tools, run a development server with expo-mcp on SDK 54 or later.")
+            docs_url: "https://docs.expo.dev/mcp/"
+        },
+        CatalogConnector {
+            slug: "launchdarkly"
+            name: "LaunchDarkly"
+            category: "developer"
+            description: "Inspect feature flags, experiments and observability data."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.launchdarkly.com/mcp?writes=none")
+            endpoints: [
+                CatalogEndpoint { label: "Hide write tools", url: "https://mcp.launchdarkly.com/mcp?writes=none" },
+                CatalogEndpoint { label: "Include write tools", url: "https://mcp.launchdarkly.com/mcp" },
+            ]
+            auth_hint: "oauth"
+            auth_header: .Some("Authorization")
+            credential_label: .Some("LaunchDarkly access token")
+            setup_hint: .Some("Unavailable for EU and Federal instances. Hiding write tools leaves account permissions unchanged. Limit your role or token. Sign in again every 90 days with OAuth.")
+            docs_url: "https://launchdarkly.com/docs/home/getting-started/mcp-hosted"
+        },
+        CatalogConnector {
+            slug: "gcp"
+            name: "Google Cloud (GCP)"
+            category: "cloud"
+            description: "Run gcloud and bq commands or connect to a specific Cloud service."
+            transport_kind: "http"
+            default_url: .Some("https://cloudcli.googleapis.com/mcp")
+            endpoints: google_cloud_endpoints()
+            auth_hint: "oauth"
+            setup_hint: .Some("Enable the selected API and grant MCP Tool User plus only the IAM roles you need. Cloud CLI requires the Cloud CLI Execution API. Tools can change or delete resources. Each call requires local approval.")
+            docs_url: "https://docs.cloud.google.com/sdk/use-gcloud-mcp"
+        },
+        CatalogConnector {
+            slug: "aws"
+            name: "AWS"
+            category: "cloud"
+            description: "Run commands in an AWS account with AWS Sign-in."
+            transport_kind: "http"
+            default_url: .Some("https://aws-mcp.us-east-1.api.aws/mcp?oauth=initialize")
+            endpoints: [
+                CatalogEndpoint { label: "Require sign-in at startup", url: "https://aws-mcp.us-east-1.api.aws/mcp?oauth=initialize" },
+                CatalogEndpoint { label: "Standard endpoint", url: "https://aws-mcp.us-east-1.api.aws/mcp" },
+            ]
+            auth_hint: "oauth"
+            setup_hint: .Some("Use a limited IAM role with signin:AuthorizeOAuth2Access and signin:CreateOAuth2Token. Agents can change resources. If AWS declines registration, use AWS (local proxy).")
+            docs_url: "https://docs.aws.amazon.com/agent-toolkit/latest/userguide/oauth-authentication.html"
+        },
+        CatalogConnector {
+            slug: "vercel"
+            name: "Vercel"
+            category: "cloud"
+            description: "Inspect deployments, logs and analytics and manage projects."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.vercel.com")
+            auth_hint: "oauth"
+            setup_hint: .Some("Choose the team and projects to share with Hemogoblin when you sign in. Review deployment permissions before granting access.")
+            docs_url: "https://vercel.com/docs/agent-resources/vercel-mcp"
         },
     ]
 }

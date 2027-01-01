@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import catalog from '../lib/catalog.json';
-import { buildCatalogSetup, catalogAuthSummary, catalogHeaders, searchCatalog } from '../lib/catalogSetup';
+import client from '../../../docs/oauth-client.json';
+import { buildCatalogSetup, catalogAuthSummary, catalogHeaders, searchCatalog, googleServiceEndpoint } from '../lib/catalogSetup';
 import { decodeListCatalogResult } from '../lib/decoders';
 
 const { connectors } = decodeListCatalogResult(catalog);
@@ -11,6 +12,12 @@ function connector(slug: string) {
   return item;
 }
 
+const google = {
+  clientId: '123-test.apps.googleusercontent.com',
+  secretEnv: 'GOOGLE_DESKTOP_SECRET',
+  project: 'demo-test',
+};
+
 const remote = connector('context7');
 const context7Url = 'https://mcp.context7.com/mcp';
 
@@ -18,15 +25,15 @@ describe('catalog setup', () => {
   test('every advertised choice produces a complete request with the correct sign-in flow', () => {
     for (const c of connectors) {
       const path = '/tmp/Database folder/sample.db';
-      const request = buildCatalogSetup(c, path, 'example', '');
+      const request = buildCatalogSetup(c, path, 'example', '', '', { google });
       if (!request) throw new Error(`Cannot configure ${c.name}`);
       expect(request.start_oauth).toBe(c.auth_hint === 'oauth');
-      expect(buildCatalogSetup(c, path, '', '') === null).toBe(c.credential_required);
+      expect(buildCatalogSetup(c, path, '', '', '', { google }) === null).toBe(c.credential_required);
       if (request.transport.kind === 'http') {
         expect(request.transport.url).toBe(c.default_url ?? '');
-        expect(request.transport.headers !== undefined).toBe(c.auth_hint === 'api_key');
+        expect(request.transport.headers?.some(({ key }) => key === c.auth_header) ?? false).toBe(c.auth_hint === 'api_key');
         for (const { url } of c.endpoints) {
-          expect(buildCatalogSetup(c, path, 'example', '', url)?.transport).toMatchObject({ url });
+          expect(buildCatalogSetup(c, path, 'example', '', url, { google })?.transport).toMatchObject({ url });
         }
       } else {
         expect(request.transport.args).not.toContain('<file>');
@@ -69,6 +76,142 @@ describe('catalog setup', () => {
       transport: { url: 'https://mcp.eu.intercom.com/mcp' },
     });
     expect(buildCatalogSetup(regional, '', '', '', 'https://unknown.example.com')).toBeNull();
+  });
+
+  test('keeps OAuth, bearer and local credentials separate for Resend', () => {
+    const resend = connector('resend');
+    expect(buildCatalogSetup(resend, '', 'stale', '')).toMatchObject({
+      start_oauth: true, transport: { headers: undefined },
+    });
+    expect(buildCatalogSetup(resend, '', ' ', '', '', { useToken: true })).toBeNull();
+    expect(buildCatalogSetup(resend, '', 'key', '', '', { useToken: true })).toMatchObject({
+      start_oauth: false, transport: { headers: [{ key: 'Authorization', value: 'Bearer key' }] },
+    });
+    expect(buildCatalogSetup(connector('resend-local'), '', 'key', '')?.transport).toMatchObject({
+      command: 'npx', args: ['-y', 'resend-mcp'], env: [{ key: 'RESEND_API_KEY', value: 'key' }],
+    });
+  });
+
+  test('uses the published native identity and its exact callback for metadata clients', () => {
+    expect(client.redirect_uris).toEqual(['http://127.0.0.1:43123/callback']);
+    expect(client.token_endpoint_auth_method).toBe('none');
+    for (const slug of ['vercel', 'tldraw', 'excalidraw-plus']) {
+      expect(buildCatalogSetup(connector(slug), '', '', '')).toMatchObject({
+        start_oauth: true,
+        oauth_client_metadata_url: 'https://cdn.jsdelivr.net/gh/MohMaya/hemogoblin@main/docs/oauth-client.json',
+        oauth_redirect_port: 43123,
+      });
+    }
+    expect(buildCatalogSetup(connector('vercel'), '', '', '')?.transport)
+      .toEqual({ kind: 'http', url: 'https://mcp.vercel.com' });
+    const key = buildCatalogSetup(connector('excalidraw-plus'), '', 'test', '', '', { useToken: true });
+    expect(key?.oauth_client_metadata_url).toBeUndefined();
+    expect(key?.oauth_redirect_port).toBeUndefined();
+    expect(buildCatalogSetup(connector('linear'), '', '', '')?.oauth_client_metadata_url).toBeUndefined();
+  });
+
+  test('GCP requires a desktop OAuth client and sends its quota project separately', () => {
+    const cloud = connector('gcp');
+    expect(buildCatalogSetup(cloud, '', '', 'Work', googleServiceEndpoint(cloud, 'BigQuery'), { google }))
+      .toMatchObject({
+        name: 'BigQuery', prefix: 'bigquery_work',
+        transport: { url: 'https://bigquery.googleapis.com/mcp', oauth_scopes: ['https://www.googleapis.com/auth/bigquery'] },
+      });
+    expect(buildCatalogSetup(cloud, '', '', '')).toBeNull();
+    for (const bad of [{ secretEnv: 'a-secret-value' }, { project: 'bad project' }, { clientId: 'invalid' }]) {
+      expect(buildCatalogSetup(cloud, '', '', '', '', { google: { ...google, ...bad } })).toBeNull();
+    }
+    expect(buildCatalogSetup(cloud, '', 'stale', '', '', { google })).toMatchObject({
+      start_oauth: true,
+      transport: {
+        url: 'https://cloudcli.googleapis.com/mcp',
+        headers: [{ key: 'x-goog-user-project', value: google.project }],
+        oauth_client_id: google.clientId,
+        oauth_client_secret_env: google.secretEnv,
+        oauth_scopes: ['https://www.googleapis.com/auth/cloud-platform'],
+      },
+    });
+  });
+
+  test('distinguishes AWS account access, the signed proxy and public knowledge', () => {
+    expect(searchCatalog(connectors, 'AWS')[0]?.slug).toBe('aws');
+    expect(buildCatalogSetup(connector('aws'), '', '', '')).toMatchObject({
+      start_oauth: true,
+      transport: { url: 'https://aws-mcp.us-east-1.api.aws/mcp?oauth=initialize' },
+    });
+    const proxy = connector('aws-local');
+    const args = ['mcp-proxy-for-aws-cli@latest', 'https://aws-mcp.us-east-1.api.aws/mcp', '--read-only', '--profile'];
+    expect(buildCatalogSetup(proxy, '', '', 'Work')?.transport).toMatchObject({
+      command: 'uvx', args: [...args, 'default'],
+    });
+    expect(buildCatalogSetup(proxy, '', '', 'Personal', '', { awsProfile: 'team-readonly' })?.transport)
+      .toMatchObject({ command: 'uvx', args: [...args, 'team-readonly'], env: undefined });
+    for (const awsProfile of ['', '  ', '--skip-auth', 'one two', '${AWS_PROFILE}']) {
+      expect(buildCatalogSetup(proxy, '', '', '', '', { awsProfile })).toBeNull();
+    }
+    expect(buildCatalogSetup(connector('aws-knowledge'), '', '', '')?.start_oauth).toBe(false);
+  });
+
+  test('keeps anonymous Parallel, API key and sign-in requests separate', () => {
+    const parallel = connector('parallel');
+    expect(buildCatalogSetup(parallel, '', '', '')).toMatchObject({
+      start_oauth: false, transport: { url: 'https://mcp.parallel.ai/mcp', headers: undefined },
+    });
+    expect(buildCatalogSetup(parallel, '', 'key', '')?.transport).toMatchObject({
+      headers: [{ key: 'Authorization', value: 'Bearer key' }],
+    });
+    expect(buildCatalogSetup(parallel, '', 'stale', '', 'https://mcp.parallel.ai/mcp?login')).toMatchObject({
+      start_oauth: true, transport: { url: 'https://mcp.parallel.ai/mcp?login', headers: undefined },
+    });
+  });
+
+  test('Knock uses the EU endpoint for both sign-in and service tokens', () => {
+    const knock = connector('knock');
+    const eu = 'https://mcp.eu.knock.app/mcp';
+    expect(buildCatalogSetup(knock, '', 'stale', '', eu)).toMatchObject({
+      start_oauth: true, transport: { url: eu, headers: undefined },
+    });
+    expect(buildCatalogSetup(knock, '', 'token', '', eu, { useToken: true })).toMatchObject({
+      start_oauth: false, transport: { url: eu, headers: [{ key: 'Authorization', value: 'Bearer token' }] },
+    });
+    expect(buildCatalogSetup(knock, '', '', '', eu, { useToken: true })).toBeNull();
+    expect(buildCatalogSetup(knock, '', '', '')?.transport).toMatchObject({ url: 'https://mcp.knock.app/mcp' });
+  });
+
+  test('Workspace grants access only to the service selected in search or setup', () => {
+    const workspace = connector('google-workspace');
+    const services = [
+      ['Gmail', 'gmailmcp', 'gmail.readonly'],
+      ['Google Drive', 'drivemcp', 'drive.readonly'],
+      ['Google Docs', 'docsmcp', 'documents.readonly'],
+      ['Google Sheets', 'sheetsmcp', 'spreadsheets.readonly'],
+      ['Google Slides', 'slidesmcp', 'presentations.readonly'],
+      ['Google Calendar', 'calendarmcp', 'calendar.calendarlist.readonly', 'calendar.events.readonly'],
+      ['Google Chat', 'chatmcp', 'chat.spaces.readonly', 'chat.memberships.readonly', 'chat.messages.readonly'],
+      ['Google Tasks', 'tasksmcp', 'tasks.readonly'],
+      ['Google People', 'people', 'contacts.readonly', 'userinfo.profile'],
+    ];
+    expect(workspace.endpoints).toHaveLength(services.length);
+    expect(buildCatalogSetup(workspace, '', '', '')).toBeNull();
+    for (const [name, host, ...scopes] of services) {
+      const url = `https://${host}.googleapis.com/mcp/v1`;
+      if (!name) throw new Error('Missing service name');
+      expect(searchCatalog(connectors, name)).toContain(workspace);
+      expect(googleServiceEndpoint(workspace, name.replace('Google ', ''))).toBe(url);
+      const setup = buildCatalogSetup(workspace, '', 'ignored', 'Work', url, { google: { ...google, project: '' } });
+      expect(setup).toMatchObject({
+        name, start_oauth: true, prefix: name.toLowerCase().replace(' ', '_') + '_work',
+        transport: { url, oauth_scopes: scopes.map((scope) => `https://www.googleapis.com/auth/${scope}`) },
+      });
+      expect(setup?.transport).not.toHaveProperty('headers');
+    }
+    const drafts = { google: { ...google, createDrafts: true } };
+    expect(buildCatalogSetup(workspace, '', '', '', '', drafts)?.transport).toMatchObject({
+      oauth_scopes: ['https://www.googleapis.com/auth/gmail.readonly', 'https://www.googleapis.com/auth/gmail.drafts.create'],
+    });
+    expect(buildCatalogSetup(workspace, '', '', '', googleServiceEndpoint(workspace, 'Drive'), drafts)?.transport)
+      .toMatchObject({ oauth_scopes: ['https://www.googleapis.com/auth/drive.readonly'] });
+    expect(buildCatalogSetup(workspace, '', '', '', 'https://example.com', drafts)).toBeNull();
   });
 
   test('requires a GitHub token, adds Bearer, and preserves the account label', () => {

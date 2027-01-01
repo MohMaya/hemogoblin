@@ -20,6 +20,47 @@ pub fn GatewayEngine.load_oauth_tokens(eng: GatewayEngine) needs { std.sys.Env, 
     }
 }
 
+/// Retire all changed logins before the first reconnect can block on network I/O.
+priv fn apply_oauth_reload(
+    eng: GatewayEngine,
+    store_path: str,
+    move records: Map<str, StoredOAuthRecord>,
+    env_snap: Map<str, str>,
+) -> Vec<str> needs { std.sys.Clock } {
+    let now_s = now_unix_secs()
+    std.sync.Shared.with_mutex(eng.auth_gens) { mut gm =>
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            let ids: Vec<str> = []
+            let changed: Vec<str> = []
+            for s in st.config.servers {
+                let rec_opt: Option<StoredOAuthRecord> = match records.get_view(s.id) {
+                    .Some(r) => .Some(r.clone_val())
+                    .None => .None
+                }
+                st.auth.insert(s.id.clone(), compute_static_auth_info(s, env_snap, rec_opt, now_s))
+                if s.enabled && s.transport is .Http { .. } {
+                    ids.push(s.id.clone())
+                    let same = match (st.oauth_records.get_view(s.id), rec_opt) {
+                        (.Some(old), .Some(next)) => same_oauth_login(old, next)
+                        (.None, .None) => true
+                        _ => false
+                    }
+                    if !same { changed.push(s.id.clone()) }
+                }
+            }
+            for id in changed {
+                let next = match gm.get_view(id) { .Some(v) => v + 1u64, .None => 1u64 }
+                gm.insert(id.clone(), next)
+                begin_connection(mut st, id)
+            }
+            st.oauth_store_path = store_path.clone()
+            st.oauth_records = move records
+            st.revision += 1
+            ids
+        }
+    }
+}
+
 /// Joins all background OAuth login worker threads during shutdown.
 pub fn GatewayEngine.shutdown_oauth_all(eng: GatewayEngine) {
     let drained: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
@@ -194,7 +235,7 @@ priv fn run_oauth_worker(
         .Some(r) => r.scope.clone()
         .None => .None
     }
-    let effective_scopes = compute_step_up_scopes(prev_scope, www_opt.clone(), oauth_scopes.view_of())
+    let effective_scopes = compute_step_up_scopes(prev_scope, www_opt.clone(), oauth_scopes.view_of(), oauth_client_id)
 
     let state_ref = eng.state.share()
     let stop_ref = eng.stop_flag.share()
@@ -267,6 +308,9 @@ priv fn run_oauth_worker(
                             if !server_matches_http_url(st, server_id, rec.endpoint_url) {
                                 false
                             } else {
+                                // Retire the approved connection before the new login becomes visible.
+                                gm.insert(server_id.clone(), cur_gen + 1u64)
+                                begin_connection(mut st, server_id)
                                 st.oauth_store_path = resolved_store.clone()
                                 st.oauth_records.insert(server_id.clone(), rec.clone_val())
                                 st.auth.insert(server_id.clone(), ServerAuthInfo {
@@ -278,8 +322,6 @@ priv fn run_oauth_worker(
                                     has_refresh_token: rec.refresh_token.is_some()
                                     issuer: .Some(rec.issuer.clone())
                                 })
-                                st.revision = st.revision + 1
-                    st.ui_state_revision += 1
                                 true
                             }
                         }

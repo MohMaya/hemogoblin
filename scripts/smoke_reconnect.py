@@ -44,6 +44,9 @@ class Connector(BaseHTTPRequestHandler):
             if account == "first":
                 self.server.started.set()
                 self.server.release.wait(12)
+                if self.server.expire and len(self.server.calls) == 1:
+                    self.send_error(404, "Session expired")
+                    return
             content = {"type": "text", "text": account}
             if method == "tools/call":
                 reply["result"] = {"content": [content]}
@@ -155,12 +158,15 @@ def run(binary, root, server, transport, method, params, replace=True):
             assert server.reconnected.wait(6), "The config watcher stalled during the pending call"
             server.release.set()
             original = receive(3, expect_error=replace and method != "tools/call")
+            # An expired session may retry once on the same connection, never on its replacement.
+            initial_calls = ["first", "first"] if server.expire and not replace else ["first"]
+            assert server.calls == initial_calls, (method, server.calls)
             request(4, "tools/list", {})
             tools = {t["name"] for t in receive(4)["tools"]}
             assert {name for name in tools if name.startswith("docs__")} == {"docs__current", f"docs__{active}"}
             request(5, "tools/call", call)
             assert receive(5)["content"][0]["text"] == active, "Old response replaced the new connector"
-            assert server.calls == ["first", active], "A tool call was replayed"
+            assert server.calls == initial_calls + [active], "A tool call was replayed"
             if replace:
                 if method == "tools/call":
                     assert original.get("isError")
@@ -172,7 +178,8 @@ def run(binary, root, server, transport, method, params, replace=True):
             ops = {op["op"]: op for op in profile["ops"]}
             assert ops.get("dispatch.replaced", {}).get("errors", 0) == int(replace)
             assert ops["http.request"]["errors"] == int(replace)
-            print(transport, method, "replacement passed" if replace else "unrelated edit passed", flush=True)
+            scenario = "replacement" if replace else "unrelated edit"
+            print(transport, method, "404" if server.expire else "200", scenario, "passed", flush=True)
         finally:
             server.release.set()
             conn.close()
@@ -195,7 +202,8 @@ if __name__ == "__main__":
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            for transport in ("http", "stdio"):
+            for transport, expire in [("http", True), ("http", False), ("stdio", False)]:
+                server.expire = expire
                 for method, params, replace in [
                     ("tools/call", {"name": "docs__current", "arguments": {}}, True),
                     ("tools/call", {"name": "docs__current", "arguments": {}}, False),

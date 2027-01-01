@@ -1,3 +1,5 @@
+import clientMetadata from '../../../docs/oauth-client.json';
+import { emptyGoogleSetup, googleConfig, needsGoogleClient, type GoogleSetup } from './googleSetup';
 import { deriveAccountToolPrefix, formatAuthHint } from './format';
 import type { CatalogConnector, RpcMethodMap, SecretEntryInput } from '../types/protocol';
 
@@ -7,16 +9,49 @@ export function searchCatalog(connectors: readonly CatalogConnector[], search: s
   // Enter should open GitHub even when it is configured and DeepWiki mentions GitHub.
   const exact = connectors.find((c) => c.slug === query || c.name.toLowerCase() === query);
   const matches = connectors.filter((c) =>
-    [c.slug, c.name, c.description, c.category].some((field) => field.toLowerCase().includes(query)),
+    [c.slug, c.name, c.description, c.category, ...c.endpoints.map(({ label }) => label)].some((field) => field.toLowerCase().includes(query)),
   );
   return exact ? [exact, ...matches.filter((c) => c !== exact)] : matches;
+}
+
+const endpointLabels = new Map([
+  ['paypal', 'Environment'],
+  ['launchdarkly', 'Tools'],
+  ['aws', 'Connection'],
+  ['parallel', 'Access'],
+  ['google-workspace', 'Service'],
+  ['gcp', 'Service'],
+]);
+
+export function catalogEndpointLabel(slug: string) {
+  return endpointLabels.get(slug) ?? 'Region';
+}
+
+export function googleServiceEndpoint(connector: CatalogConnector, search: string) {
+  const query = search.trim().toLowerCase();
+  if (!needsGoogleClient(connector.slug) || !query) return '';
+  return connector.endpoints.find(({ label }) =>
+    label.toLowerCase().replace(/^google /, '').startsWith(query.replace(/^google /, '')),
+  )?.url ?? '';
+}
+
+export function catalogConnectionName(connector: CatalogConnector, url: string) {
+  if (!needsGoogleClient(connector.slug)) return connector.name;
+  if (connector.slug === 'gcp' && (!url || url === connector.default_url)) return connector.name;
+  return connector.endpoints.find((option) => option.url === (url || connector.default_url))?.label ?? connector.name;
 }
 
 export function catalogCredentialLabel(connector: CatalogConnector): string {
   return connector.credential_label ?? connector.auth_env_hint ?? 'API key';
 }
 
+export function catalogUsesOAuth(connector: CatalogConnector, url: string): boolean {
+  return connector.auth_hint === 'oauth' ||
+    (connector.slug === 'parallel' && url === connector.endpoints[1]?.url);
+}
+
 export function catalogAuthSummary(connector: CatalogConnector): string {
+  if (connector.slug === 'parallel') return 'Anonymous · API key · OAuth preview';
   const local = connector.transport_kind === 'stdio';
   if (connector.auth_hint === 'api_key') {
     const label = catalogCredentialLabel(connector);
@@ -59,22 +94,47 @@ export function catalogHeaders(
   });
 }
 
+// These services accept a published native client identity. Keep the listener
+// and the client ID tied to the same document the provider fetches.
+const metadataClients = new Set(['tldraw', 'excalidraw-plus', 'vercel']);
+const redirectPort = Number(new URL(clientMetadata.redirect_uris[0] ?? '').port);
+
+export function signInPreviewHint(connector: CatalogConnector) {
+  if (needsGoogleClient(connector.slug)) return 'Use a Google OAuth client you control.';
+  if (metadataClients.has(connector.slug)) return 'Finish other sign-ins first. This connection needs a dedicated local callback port.';
+  return `${connector.name} may decline Hemogoblin’s registration.`;
+}
+
+export interface CatalogSetupOptions {
+  readonly useToken?: boolean;
+  readonly awsProfile?: string;
+  readonly google?: GoogleSetup;
+}
+
+export function isAwsProfile(value: string) {
+  return /^[a-zA-Z0-9_@.][a-zA-Z0-9_@.+=-]*$/.test(value);
+}
+
 export function buildCatalogSetup(
   connector: CatalogConnector,
   path: string,
   credentialInput: string,
   accountInput: string,
   selectedUrl = '',
+  options: CatalogSetupOptions = {},
 ): RpcMethodMap['add_server']['params'] | null {
-  const credential = connector.auth_hint === 'api_key' ? credentialInput.trim() : '';
-  if (connector.credential_required && !credential) return null;
+  const useToken = connector.auth_hint === 'oauth' && !!connector.auth_header && options.useToken;
+  const startOAuth = catalogUsesOAuth(connector, selectedUrl) && !useToken;
+  const credential = !startOAuth && (connector.auth_hint === 'api_key' || useToken) ? credentialInput.trim() : '';
+  if ((connector.credential_required || useToken) && !credential) return null;
 
   const account = accountInput.trim();
+  const name = catalogConnectionName(connector, selectedUrl);
   const params = {
-    name: connector.name,
+    name,
     account: account || null,
-    prefix: account ? deriveAccountToolPrefix(connector.name, account, connector.slug) : null,
-    start_oauth: connector.auth_hint === 'oauth',
+    prefix: account ? deriveAccountToolPrefix(name, account, connector.slug) : null,
+    start_oauth: startOAuth,
   };
 
   if (connector.transport_kind === 'http') {
@@ -86,8 +146,16 @@ export function buildCatalogSetup(
       : connector.default_url ?? connector.verified_url;
     const header = connector.auth_header;
     if (!url || (credential && !header)) return null;
+    if (needsGoogleClient(connector.slug)) {
+      const google = googleConfig(connector.slug, url, options.google ?? emptyGoogleSetup);
+      if (!google) return null;
+      return { ...params, transport: { kind: 'http', url, ...google } };
+    }
     return {
       ...params,
+      ...(params.start_oauth && metadataClients.has(connector.slug)
+        ? { oauth_client_metadata_url: clientMetadata.client_id, oauth_redirect_port: redirectPort }
+        : {}),
       transport: {
         kind: 'http',
         url,
@@ -109,6 +177,13 @@ export function buildCatalogSetup(
   const env = [];
   if (credential && envKey) env.push({ key: envKey, value: credential });
   let args = connector.default_args;
+  if (connector.slug === 'aws-local') {
+    const flag = args.indexOf('--profile');
+    const profile = (options.awsProfile ?? args[flag + 1] ?? '').trim();
+    // The proxy accepts multiple profiles. Pass exactly one literal argument.
+    if (flag < 0 || !args[flag + 1] || !isAwsProfile(profile)) return null;
+    args = args.map((arg, index) => index === flag + 1 ? profile : arg);
+  }
   if (filePlaceholder) {
     if (!args.includes(filePlaceholder)) return null;
     args = args.map((arg) => arg === filePlaceholder ? path : arg);

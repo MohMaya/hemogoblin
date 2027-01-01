@@ -805,3 +805,19 @@ test "rug-pull schema_changed blocks tool execution until approve_tool_schema an
         assert ok_txt.starts_with("docs-ok:search:")
     }
 }
+
+test "AWS proxy keeps one explicit profile when the parent selects other accounts" {
+    provide { ProcessMetricsSys } {
+        let parent: Map<str, str> = Map.new()
+        parent.insert("AWS_PROFILE", "shared")
+        parent.insert("AWS_DEFAULT_PROFILE", "admin")
+        parent.insert("AWS_MCP_PROXY_PROFILES", "admin shared")
+        let args: Vec<str> = ["mcp-proxy-for-aws-cli@latest", "https://aws-mcp.us-east-1.api.aws/mcp", "--read-only", "--profile", "team-readonly"]
+        let cmd = build_stdio_command_with_env("/bin/echo", args.view_of(), .None, Map.new(), parent)?
+        assert cmd.args == args
+        let assert .Some(entries) = cmd.env
+        for entry in entries {
+            assert !entry.starts_with("AWS_")
+        }
+    }
+}

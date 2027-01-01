@@ -89,5 +89,136 @@ pub fn work_connectors() -> Vec<CatalogConnector> {
             setup_hint: .Some("Review the requested access to bookings, team settings and personal contacts when you sign in.")
             docs_url: "https://cal.com/docs/mcp-server"
         },
+        CatalogConnector {
+            slug: "mobbin"
+            name: "Mobbin"
+            category: "design"
+            description: "Find real app screens and organize design references in collections."
+            transport_kind: "http"
+            default_url: .Some("https://api.mobbin.com/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Sign in with a Mobbin Pro, Team or Enterprise account.")
+            docs_url: "https://docs.mobbin.com/mcp/introduction"
+        },
+        CatalogConnector {
+            slug: "paper"
+            name: "Paper"
+            category: "design"
+            description: "Read and edit Paper designs without opening the desktop app."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.paper.design")
+            auth_hint: "oauth"
+            setup_hint: .Some("Use your Paper account. The remote server is in early access and pricing may change.")
+            docs_url: "https://paper.design/docs/mcp"
+        },
+        CatalogConnector {
+            slug: "resend"
+            name: "Resend"
+            category: "communication"
+            description: "Inspect delivery logs, manage domains and send email."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.resend.com/mcp")
+            auth_hint: "oauth"
+            auth_header: .Some("Authorization")
+            credential_label: .Some("Resend API key")
+            setup_hint: .Some("Agents can send real email. For sending only, use a key limited to one domain.")
+            docs_url: "https://github.com/resend/resend-mcp"
+        },
+        CatalogConnector {
+            slug: "superlogical"
+            name: "Superlogical"
+            category: "docs"
+            description: "Search Rex documentation, release notes and Discord discussions."
+            transport_kind: "http"
+            default_url: .Some("https://www.superlogical.com/rex/community-mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Sign in with a Discord account that belongs to the Rex server. This read-only connection cannot control terminals.")
+            docs_url: "https://www.superlogical.com/rex/docs/community/community-mcp"
+        },
+        CatalogConnector {
+            slug: "drawio"
+            name: "draw.io"
+            category: "design"
+            description: "Turn XML, Mermaid or CSV into a diagram link."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.draw.io/mcp")
+            auth_hint: "none"
+            setup_hint: .Some("Diagram data goes to the hosted server. Open the returned link in draw.io when inline previews are unavailable.")
+            docs_url: "https://github.com/jgraph/drawio-mcp"
+        },
+        CatalogConnector {
+            slug: "tldraw"
+            name: "tldraw"
+            category: "design"
+            description: "Find boards, edit drawings and discuss comments on tldraw.com."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.tldraw.com/mcp")
+            auth_hint: "oauth"
+            setup_hint: .Some("Sign in with an account that can open the file. Keep the board open in your browser while your agent edits the canvas.")
+            docs_url: "https://mcp.tldraw.com/"
+        },
+        CatalogConnector {
+            slug: "excalidraw"
+            name: "Excalidraw"
+            category: "design"
+            description: "Create diagram checkpoints with the public Excalidraw MCP App."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.excalidraw.com/mcp")
+            auth_hint: "none"
+            setup_hint: .Some("Rendering needs an MCP Apps viewer. Through Hemogoblin, a successful call may only return a checkpoint. Use Excalidraw+ for workspace drawings.")
+            docs_url: "https://github.com/excalidraw/excalidraw-mcp"
+        },
+        CatalogConnector {
+            slug: "excalidraw-plus"
+            name: "Excalidraw+"
+            category: "design"
+            description: "Find, edit and share scenes in your Excalidraw+ workspace."
+            transport_kind: "http"
+            default_url: .Some("https://api.excalidraw.com/api/v1/mcp")
+            auth_hint: "oauth"
+            auth_header: .Some("Authorization")
+            credential_label: .Some("Excalidraw+ API key")
+            setup_hint: .Some("Requires an Excalidraw+ workspace. Grant only the drawing permissions your agent needs.")
+            docs_url: "https://plus.excalidraw.com/docs/mcp"
+        },
+        CatalogConnector {
+            slug: "knock"
+            name: "Knock"
+            category: "communication"
+            description: "Inspect notification deliveries and manage workflows."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.knock.app/mcp")
+            endpoints: [
+                CatalogEndpoint { label: "Global (via US)", url: "https://mcp.knock.app/mcp" },
+                CatalogEndpoint { label: "EU only", url: "https://mcp.eu.knock.app/mcp" },
+            ]
+            auth_hint: "oauth"
+            auth_header: .Some("Authorization")
+            credential_label: .Some("Knock service token")
+            setup_hint: .Some("Choose EU only to keep traffic in the EU. At sign-in, select your account and choose Read only to prevent edits. Service tokens can allow changes.")
+            docs_url: "https://docs.knock.app/ai/mcp-server"
+        },
+        CatalogConnector {
+            slug: "google-workspace"
+            name: "Google Workspace"
+            category: "communication"
+            description: "Connect Gmail, Drive, Docs, Sheets, Slides, Calendar, Chat, Tasks or People."
+            transport_kind: "http"
+            default_url: .Some("https://gmailmcp.googleapis.com/mcp/v1")
+            endpoints: [
+                CatalogEndpoint { label: "Gmail", url: "https://gmailmcp.googleapis.com/mcp/v1" },
+                CatalogEndpoint { label: "Google Drive", url: "https://drivemcp.googleapis.com/mcp/v1" },
+                CatalogEndpoint { label: "Google Docs", url: "https://docsmcp.googleapis.com/mcp/v1" },
+                CatalogEndpoint { label: "Google Sheets", url: "https://sheetsmcp.googleapis.com/mcp/v1" },
+                CatalogEndpoint { label: "Google Slides", url: "https://slidesmcp.googleapis.com/mcp/v1" },
+                CatalogEndpoint { label: "Google Calendar", url: "https://calendarmcp.googleapis.com/mcp/v1" },
+                CatalogEndpoint { label: "Google Chat", url: "https://chatmcp.googleapis.com/mcp/v1" },
+                CatalogEndpoint { label: "Google Tasks", url: "https://tasksmcp.googleapis.com/mcp/v1" },
+                CatalogEndpoint { label: "Google People", url: "https://people.googleapis.com/mcp/v1" },
+            ]
+            auth_hint: "oauth"
+            setup_hint: .Some("Add one service at a time. Enable its MCP API and select “Use this client for an AI-powered agent” in Google Cloud. Personal mode is for your own account. Access starts read-only. Tools that need Google approval forms are unavailable.")
+            docs_url: "https://developers.google.com/workspace/guides/configure-mcp-servers"
+        },
     ]
 }
