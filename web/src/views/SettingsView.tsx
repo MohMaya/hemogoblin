@@ -19,6 +19,7 @@ import {
 import { useAppStore } from '../lib/store';
 import type { ThemeMode } from '../types/protocol';
 import { Button } from '../components/ui/Button';
+import { SelectField } from '../components/ui/SelectField';
 import { ToggleSwitch } from '../components/ui/Switch';
 import { TextField } from '../components/ui/TextField';
 
@@ -365,18 +366,18 @@ export function SettingsView() {
                     path.
                   </div>
                 </div>
-                <select
+                <SelectField
+                  inline
                   id="settings-default-profile"
                   value={settings?.default_profile ?? 'default'}
                   onChange={(ev) => void patchSettings({ default_profile: ev.target.value })}
-                  className="h-8 rounded-[7px] border border-line bg-[var(--input-bg)] px-2.5 type-meta text-ink transition-colors hover:border-line-strong focus:border-accent/70 focus:ring-[3px] focus:ring-accent/15 focus:outline-none"
                 >
                   {profiles.map((p) => (
                     <option key={p.name} value={p.name}>
                       {p.display_name}
                     </option>
                   ))}
-                </select>
+                </SelectField>
               </div>
 
               <div className="grid grid-cols-1 gap-4 px-4 py-3.5 sm:grid-cols-3">

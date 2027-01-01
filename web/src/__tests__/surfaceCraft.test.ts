@@ -19,6 +19,20 @@ function collectTsxFiles(relDir: string): string[] {
 }
 
 describe('surface craft: clipped rounded cards and dotted canvas', () => {
+  test('single-choice menus share an inset chevron without blocking native interaction', () => {
+    const fields = [...collectTsxFiles('views'), ...collectTsxFiles('components')].filter((rel) =>
+      /<select\b/.test(readFileSync(resolve(WEB_SRC, rel), 'utf8')),
+    );
+    expect(fields).toEqual(['components/ui/SelectField.tsx']);
+    const field = readFileSync(resolve(WEB_SRC, 'components/ui/SelectField.tsx'), 'utf8');
+    expect(field).toContain('appearance-none');
+    expect(field).toContain('pr-10');
+    expect(field).toContain('<ChevronDown');
+    expect(field).toContain('pointer-events-none');
+    expect(field).toContain('right-2.5');
+    expect(field).toContain('aria-hidden="true"');
+  });
+
   test('every rounded divide-y container clips child row fills', () => {
     const files = [...collectTsxFiles('views'), ...collectTsxFiles('components')];
     const offending: string[] = [];
