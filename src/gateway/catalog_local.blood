@@ -166,5 +166,17 @@ pub fn local_connectors() -> Vec<CatalogConnector> {
             setup_hint: .Some("Requires Node.js and npm. This server can open your browser and read or change local diagram files.")
             docs_url: "https://github.com/jgraph/drawio-mcp/tree/main/mcp-tool-server"
         },
+        CatalogConnector {
+            slug: "firebase"
+            name: "Firebase"
+            category: "cloud"
+            description: "Inspect Firebase projects, manage data and deploy apps."
+            transport_kind: "stdio"
+            default_command: .Some("npx")
+            default_args: ["-y", "firebase-tools@latest", "mcp"]
+            auth_hint: "none"
+            setup_hint: .Some("Requires Node.js and npm. Run firebase login first. Labels do not switch your local Firebase CLI account. Check the project and require approval in your AI app before changes.")
+            docs_url: "https://firebase.google.com/docs/ai-assistance/mcp-server"
+        },
     ]
 }

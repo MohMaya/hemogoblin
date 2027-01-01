@@ -1989,6 +1989,37 @@
       "folder_arg_placeholder": null,
       "docs_url": "https://github.com/jgraph/drawio-mcp/tree/main/mcp-tool-server",
       "already_configured": false
+    },
+    {
+      "slug": "firebase",
+      "name": "Firebase",
+      "category": "cloud",
+      "description": "Inspect Firebase projects, manage data and deploy apps.",
+      "icon_slug": "firebase",
+      "official": true,
+      "verified_url": null,
+      "transport_kind": "stdio",
+      "default_url": null,
+      "default_command": "npx",
+      "default_args": [
+        "-y",
+        "firebase-tools@latest",
+        "mcp"
+      ],
+      "auth_hint": "none",
+      "auth_env_hint": null,
+      "sign_in_verified": false,
+      "auth_header": null,
+      "credential_label": null,
+      "credential_required": false,
+      "setup_hint": "Requires Node.js and npm. Run firebase login first. Labels do not switch your local Firebase CLI account. Check the project and require approval in your AI app before changes.",
+      "endpoints": [],
+      "file_arg_placeholder": null,
+      "folder_env": null,
+      "needs_folder_picker": false,
+      "folder_arg_placeholder": null,
+      "docs_url": "https://firebase.google.com/docs/ai-assistance/mcp-server",
+      "already_configured": false
     }
   ]
 }
