@@ -76,6 +76,7 @@ import {
 import mobbinMark from './brands/mobbin.svg';
 import paperMark from './brands/paper.png';
 import superlogicalMark from './brands/superlogical.svg';
+import launchdarklyMark from './brands/launchdarkly.png';
 import type { ClientSlug } from '../../types/protocol';
 
 // Official 24x24 SVG paths sourced from simple-icons@11.15.0 for brands removed in v16.
@@ -221,6 +222,7 @@ const connectorBrands = new Map([
 ]);
 
 const providerMarks = new Map<string, string>([
+  ['launchdarkly', launchdarklyMark],
   ['superlogical', superlogicalMark],
   ['paper', paperMark],
   ['mobbin', mobbinMark],

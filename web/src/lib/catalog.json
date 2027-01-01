@@ -1342,6 +1342,42 @@
       "already_configured": false
     },
     {
+      "slug": "launchdarkly",
+      "name": "LaunchDarkly",
+      "category": "developer",
+      "description": "Inspect feature flags, experiments and observability data.",
+      "icon_slug": "launchdarkly",
+      "official": true,
+      "verified_url": "https://mcp.launchdarkly.com/mcp?writes=none",
+      "transport_kind": "http",
+      "default_url": "https://mcp.launchdarkly.com/mcp?writes=none",
+      "default_command": null,
+      "default_args": [],
+      "auth_hint": "oauth",
+      "auth_env_hint": null,
+      "sign_in_verified": false,
+      "auth_header": "Authorization",
+      "credential_label": "LaunchDarkly access token",
+      "credential_required": false,
+      "setup_hint": "Unavailable for EU and Federal instances. Hiding write tools leaves account permissions unchanged. Limit your role or token. Sign in again every 90 days with OAuth.",
+      "endpoints": [
+        {
+          "label": "Hide write tools",
+          "url": "https://mcp.launchdarkly.com/mcp?writes=none"
+        },
+        {
+          "label": "Include write tools",
+          "url": "https://mcp.launchdarkly.com/mcp"
+        }
+      ],
+      "file_arg_placeholder": null,
+      "folder_env": null,
+      "needs_folder_picker": false,
+      "folder_arg_placeholder": null,
+      "docs_url": "https://launchdarkly.com/docs/home/getting-started/mcp-hosted",
+      "already_configured": false
+    },
+    {
       "slug": "deepwiki",
       "name": "DeepWiki",
       "category": "developer",
