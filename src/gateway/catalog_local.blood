@@ -154,5 +154,17 @@ pub fn local_connectors() -> Vec<CatalogConnector> {
             setup_hint: .Some("Requires Node.js 22 or later and npm. Agents can send real email with this key.")
             docs_url: "https://github.com/resend/resend-mcp"
         },
+        CatalogConnector {
+            slug: "drawio-local"
+            name: "draw.io (local)"
+            category: "local"
+            description: "Open diagrams in draw.io and edit local diagram files."
+            transport_kind: "stdio"
+            default_command: .Some("npx")
+            default_args: ["-y", "@drawio/mcp"]
+            auth_hint: "none"
+            setup_hint: .Some("Requires Node.js and npm. This server can open your browser and read or change local diagram files.")
+            docs_url: "https://github.com/jgraph/drawio-mcp/tree/main/mcp-tool-server"
+        },
     ]
 }
