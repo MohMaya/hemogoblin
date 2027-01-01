@@ -876,6 +876,42 @@
       "already_configured": false
     },
     {
+      "slug": "knock",
+      "name": "Knock",
+      "category": "communication",
+      "description": "Inspect notification deliveries and manage workflows.",
+      "icon_slug": "knock",
+      "official": true,
+      "verified_url": "https://mcp.knock.app/mcp",
+      "transport_kind": "http",
+      "default_url": "https://mcp.knock.app/mcp",
+      "default_command": null,
+      "default_args": [],
+      "auth_hint": "oauth",
+      "auth_env_hint": null,
+      "sign_in_verified": false,
+      "auth_header": "Authorization",
+      "credential_label": "Knock service token",
+      "credential_required": false,
+      "setup_hint": "Choose EU only to keep traffic in the EU. At sign-in, select your account and choose Read only to prevent edits. Service tokens can allow changes.",
+      "endpoints": [
+        {
+          "label": "Global (via US)",
+          "url": "https://mcp.knock.app/mcp"
+        },
+        {
+          "label": "EU only",
+          "url": "https://mcp.eu.knock.app/mcp"
+        }
+      ],
+      "file_arg_placeholder": null,
+      "folder_env": null,
+      "needs_folder_picker": false,
+      "folder_arg_placeholder": null,
+      "docs_url": "https://docs.knock.app/ai/mcp-server",
+      "already_configured": false
+    },
+    {
       "slug": "apollo",
       "name": "Apollo",
       "category": "communication",

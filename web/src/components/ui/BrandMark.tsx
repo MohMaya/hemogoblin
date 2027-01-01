@@ -67,6 +67,7 @@ import paperMark from './brands/paper.png';
 import superlogicalMark from './brands/superlogical.svg';
 import launchdarklyMark from './brands/launchdarkly.png';
 import parallelMark from './brands/parallel.svg';
+import knockMark from './brands/knock.svg';
 import type { ClientSlug } from '../../types/protocol';
 import { connectorLogos } from './connectorLogos';
 
@@ -215,6 +216,7 @@ const connectorBrands = new Map([
 ]);
 
 const providerMarks = new Map<string, string>([
+  ['knock', knockMark],
   ['parallel', parallelMark],
   ['launchdarkly', launchdarklyMark],
   ['superlogical', superlogicalMark],
