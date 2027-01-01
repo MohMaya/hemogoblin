@@ -6,7 +6,6 @@ import {
   ContactRound,
   Flame,
   GraduationCap,
-  ListChecks,
   Mail,
   Phone,
   Search,
@@ -217,7 +216,6 @@ const connectorSymbols = new Map([
   ['fireflies', AudioLines],
   ['klaviyo', Mail],
   ['microsoft-learn', GraduationCap],
-  ['monday', ListChecks],
   ['tavily', Search],
   ['time', Clock],
 ]);
