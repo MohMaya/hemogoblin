@@ -200,7 +200,6 @@ const connectorBrands = new Map([
 const connectorSymbols = new Map([
   ['apify', Workflow],
   ['aws-knowledge', BookOpen],
-  ['deepwiki', BookOpen],
   ['exa', Search],
   ['firecrawl', Flame],
   ['microsoft-learn', GraduationCap],
