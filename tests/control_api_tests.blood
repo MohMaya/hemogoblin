@@ -88,6 +88,25 @@ test "catalog fixture matches the gateway response for an empty configuration" {
     }
 }
 
+test "local catalog servers keep their icons under custom names and ids" {
+    let checked_azure = false
+    for connector in official_connector_catalog() {
+        let .Some(command) = connector.default_command else { continue }
+        let server = ServerConfig {
+            id: "linear_work"
+            name: "Work"
+            transport: .Stdio {
+                command: command.clone()
+                args: connector.default_args.clone()
+            }
+        }
+        assert catalog_is_configured(connector, GatewayConfig { servers: [server.clone()] })
+        assert catalog_icon_for_server(server) == connector.slug
+        if connector.slug == "azure" { checked_azure = true }
+    }
+    assert checked_azure
+}
+
 test "list_catalog offers usable transports, credentials and configured state" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
         let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-cat")?

@@ -88,6 +88,17 @@ interface UndoEntry {
 
 const OFFICIAL_CATALOG = decodeListCatalogResult(catalog).connectors;
 
+function catalogForTransport(transport: ServerTransport) {
+  if (transport.kind === 'http') return catalogForUrl(OFFICIAL_CATALOG, transport.url);
+  return OFFICIAL_CATALOG.find((connector) => {
+    if (transport.command !== connector.default_command) return false;
+    const pkg = connector.default_args.find(
+      (arg) => !arg.startsWith('-') && !arg.includes('=') && arg !== 'npx',
+    );
+    return !!pkg && transport.args.includes(pkg);
+  });
+}
+
 function readSecretInputs(value: unknown): SecretEntryInput[] | undefined {
   if (!Array.isArray(value)) return undefined;
   return value
@@ -1754,7 +1765,7 @@ export function createMockRpcTransport(): MockRpcHandle {
         groupMap.set(srv.groupKey, {
           group_key: srv.groupKey,
           display_name: srv.name,
-          icon_slug: srv.iconSlug,
+          icon_slug: catalogForTransport(srv.transport)?.icon_slug ?? srv.iconSlug,
           endpoint_key: srv.transport.kind === 'http' ? srv.transport.url : null,
           transport_kind: srv.transport.kind,
           connected_count: srv.status === 'connected' ? 1 : 0,
@@ -2818,16 +2829,11 @@ export function createMockRpcTransport(): MockRpcHandle {
       }
 
       case 'list_catalog': {
+        const configured = new Set(servers.map(({ transport }) => catalogForTransport(transport)));
         return ok({
           connectors: OFFICIAL_CATALOG.map((connector) => ({
             ...connector,
-            already_configured: servers.some(({ transport }) => {
-              if (transport.kind === 'http') return catalogForUrl(OFFICIAL_CATALOG, transport.url) === connector;
-              const pkg = connector.default_args.find(
-                (arg) => !arg.startsWith('-') && !arg.includes('=') && arg !== 'npx',
-              );
-              return transport.command === connector.default_command && !!pkg && transport.args.includes(pkg);
-            }),
+            already_configured: configured.has(connector),
           })),
         });
       }

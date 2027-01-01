@@ -258,6 +258,16 @@ pub fn catalog_match_url(url: str) -> Option<CatalogConnector> {
     .None
 }
 
+// Identify the installed package independently of the server name and chosen file paths.
+priv fn catalog_package_matches(c: CatalogConnector, command: str, args: Vec<str>) -> bool {
+    if (c.default_command ?? "") != command { return false }
+    for arg in c.default_args {
+        if arg.starts_with("-") || arg.contains("=") || arg == "npx" { continue }
+        return args.contains(arg)
+    }
+    false
+}
+
 /// Resolves a crisp icon slug for any configured `ServerConfig`.
 pub fn catalog_icon_for_server(srv: ServerConfig) -> str {
     match srv.transport {
@@ -285,9 +295,15 @@ pub fn catalog_icon_for_server(srv: ServerConfig) -> str {
             if joined.contains("gdrive") || joined.contains("google-drive") { return "google-drive" }
         }
     }
+    let catalog = official_connector_catalog()
+    if srv.transport is .Stdio { command, args, .. } {
+        for c in catalog {
+            if catalog_package_matches(c, command, args) { return c.slug.clone() }
+        }
+    }
     let low_id = std.text.ascii_lower_str(srv.id)
     let low_name = std.text.ascii_lower_str(srv.name)
-    for c in official_connector_catalog() {
+    for c in catalog {
         if low_id == c.slug || low_id.starts_with("${c.slug}_") || low_id.starts_with("${c.slug}-")
             || low_name == std.text.ascii_lower_str(c.name)
         {
@@ -308,13 +324,7 @@ pub fn catalog_is_configured(c: CatalogConnector, cfg: GatewayConfig) -> bool {
                 if c.transport_kind == "http" && catalog_endpoint_matches(c, normalize_endpoint_key(url)) { return true }
             }
             .Stdio { command, args, .. } => {
-                if (c.default_command ?? "") != command { continue }
-                // Identify the package, independent of the user's label and chosen path.
-                for arg in c.default_args {
-                    if arg.starts_with("-") || arg.contains("=") || arg == "npx" { continue }
-                    if args.contains(arg) { return true }
-                    break
-                }
+                if catalog_package_matches(c, command, args) { return true }
             }
         }
     }
