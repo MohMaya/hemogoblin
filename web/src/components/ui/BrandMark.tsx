@@ -71,6 +71,7 @@ import {
   siZedindustries,
 } from 'simple-icons';
 import mobbinMark from './brands/mobbin.svg';
+import paperMark from './brands/paper.png';
 import type { ClientSlug } from '../../types/protocol';
 
 // Official 24x24 SVG paths sourced from simple-icons@11.15.0 for brands removed in v16.
@@ -208,6 +209,7 @@ const connectorBrands = new Map([
 ]);
 
 const providerMarks = new Map<string, string>([
+  ['paper', paperMark],
   ['mobbin', mobbinMark],
 ]);
 

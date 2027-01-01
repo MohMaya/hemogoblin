@@ -100,5 +100,16 @@ pub fn work_connectors() -> Vec<CatalogConnector> {
             setup_hint: .Some("Sign in with a Mobbin Pro, Team or Enterprise account.")
             docs_url: "https://docs.mobbin.com/mcp/introduction"
         },
+        CatalogConnector {
+            slug: "paper"
+            name: "Paper"
+            category: "design"
+            description: "Read and edit Paper designs without opening the desktop app."
+            transport_kind: "http"
+            default_url: .Some("https://mcp.paper.design")
+            auth_hint: "oauth"
+            setup_hint: .Some("Use your Paper account. The remote server is in early access and pricing may change.")
+            docs_url: "https://paper.design/docs/mcp"
+        },
     ]
 }
