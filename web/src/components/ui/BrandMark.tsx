@@ -1,7 +1,6 @@
 import {
   BookOpen,
   Clock,
-  Workflow,
   Activity,
   Brain,
   FolderOpen,
@@ -195,7 +194,6 @@ const connectorBrands = new Map([
 ]);
 
 const connectorSymbols = new Map([
-  ['apify', Workflow],
   ['aws-knowledge', BookOpen],
   ['time', Clock],
 ]);
