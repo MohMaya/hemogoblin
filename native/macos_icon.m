@@ -13,7 +13,7 @@ static CGColorRef linetap_srgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     return color;
 }
 
-// Renders the horned blood-droplet emblem from docs/assets/cover.svg (and docs/assets/logo.svg)
+// Renders the Linetap geometric mark from docs/assets/logo.svg (and docs/assets/cover.svg)
 // at `px x px` using Apple macOS App Icon HIG tile proportions.
 static CGImageRef linetap_render_icon_cgimage(size_t px) {
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);

@@ -1,6 +1,4 @@
 cask "linetap" do
-  arch arm: "arm64"
-
   version "0.2.0"
   sha256 :no_check # Replace with SHA-256 from Linetap.dmg.sha256 published with the v0.2.0 GitHub Release
 

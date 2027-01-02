@@ -30,7 +30,7 @@ body:
     attributes:
       label: Environment
       description: OS, architecture, Linetap version, Blood version, and C compiler (primary target is macOS 15+ arm64).
-      placeholder: macOS 15 arm64 (Apple Silicon) · linetap 0.1.0 · blood v0.0.28 · Apple clang
+      placeholder: macOS 15 arm64 (Apple Silicon) · linetap 0.2.0 · blood v0.0.28 · Apple clang
     validations:
       required: true
   - type: textarea

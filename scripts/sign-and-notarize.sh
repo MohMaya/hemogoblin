@@ -6,6 +6,7 @@ set -euo pipefail
 #   DEVELOPER_ID_APPLICATION  (e.g. "Developer ID Application: MohMaya Inc. (TEAMID)")
 #   NOTARY_KEYCHAIN_PROFILE   (keychain profile stored via `xcrun notarytool store-credentials`)
 # Optional:
+#   NOTARY_KEYCHAIN           (explicit keychain path containing NOTARY_KEYCHAIN_PROFILE)
 #   SKIP_BUILD=1              (reuse existing target/Linetap.app without rebuilding)
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,7 +14,13 @@ cd "$REPO_ROOT"
 
 DEVELOPER_ID="${DEVELOPER_ID_APPLICATION:-}"
 NOTARY_PROFILE="${NOTARY_KEYCHAIN_PROFILE:-}"
+NOTARY_KEYCHAIN="${NOTARY_KEYCHAIN:-}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
+
+NOTARY_ARGS=(--keychain-profile "$NOTARY_PROFILE")
+if [[ -n "$NOTARY_KEYCHAIN" ]]; then
+  NOTARY_ARGS+=(--keychain "$NOTARY_KEYCHAIN")
+fi
 
 usage() {
   cat <<'EOF'
@@ -87,7 +94,7 @@ uv run --script scripts/archive-macos.py submission
 SUBMISSION_ZIP="target/submission/Linetap-submission.zip"
 echo "==> Submitting ${SUBMISSION_ZIP} to Apple Notary Service..."
 xcrun notarytool submit "$SUBMISSION_ZIP" \
-  --keychain-profile "$NOTARY_PROFILE" \
+  "${NOTARY_ARGS[@]}" \
   --wait
 
 echo "==> Stapling notarization ticket to ${APP_DIR}..."
@@ -109,7 +116,7 @@ codesign --verify --strict "$DMG_PATH"
 
 echo "==> Submitting ${DMG_PATH} to Apple Notary Service..."
 xcrun notarytool submit "$DMG_PATH" \
-  --keychain-profile "$NOTARY_PROFILE" \
+  "${NOTARY_ARGS[@]}" \
   --wait
 
 echo "==> Stapling notarization ticket to ${DMG_PATH}..."
