@@ -88,9 +88,23 @@ interface UndoEntry {
 
 const OFFICIAL_CATALOG = decodeListCatalogResult(catalog).connectors;
 
+function isPaperLocalCommand(command: string, args: readonly string[]): boolean {
+  if (!args.includes('mcp')) return false;
+  const cmd = command.trim().toLowerCase();
+  return (
+    cmd === 'paper' ||
+    cmd.endsWith('/.paper/bin/paper') ||
+    cmd.endsWith('\\.paper\\bin\\paper') ||
+    cmd.endsWith('\\.paper\\bin\\paper.exe')
+  );
+}
+
 function catalogForTransport(transport: ServerTransport) {
   if (transport.kind === 'http') return catalogForUrl(OFFICIAL_CATALOG, transport.url);
   return OFFICIAL_CATALOG.find((connector) => {
+    if (connector.slug === 'paper-local') {
+      return isPaperLocalCommand(transport.command, transport.args);
+    }
     if (transport.command !== connector.default_command) return false;
     const pkg = connector.default_args.find(
       (arg) => !arg.startsWith('-') && !arg.includes('=') && arg !== 'npx',

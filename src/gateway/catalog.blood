@@ -258,8 +258,20 @@ pub fn catalog_match_url(url: str) -> Option<CatalogConnector> {
     .None
 }
 
+priv fn is_paper_local_stdio(command: str, args: Vec<str>) -> bool {
+    if !args.contains("mcp") { return false }
+    let cmd = std.text.ascii_lower_str(command.trim())
+    cmd == "paper"
+        || cmd.ends_with("/.paper/bin/paper")
+        || cmd.ends_with("\\.paper\\bin\\paper")
+        || cmd.ends_with("\\.paper\\bin\\paper.exe")
+}
+
 // Identify the installed package independently of the server name and chosen file paths.
 priv fn catalog_package_matches(c: CatalogConnector, command: str, args: Vec<str>) -> bool {
+    if c.slug == "paper-local" {
+        return is_paper_local_stdio(command, args)
+    }
     if (c.default_command ?? "") != command { return false }
     for arg in c.default_args {
         if arg.starts_with("-") || arg.contains("=") || arg == "npx" { continue }
@@ -280,6 +292,7 @@ pub fn catalog_icon_for_server(srv: ServerConfig) -> str {
             let joined = std.text.ascii_lower_str("$command ${std.text.join(args, " ")}")
             if args.contains("mcp-proxy-for-aws-cli@latest") { return "aws-local" }
             if args.contains("firebase-tools@latest") && args.contains("mcp") { return "firebase" }
+            if is_paper_local_stdio(command, args) { return "paper-local" }
             if args.contains("@drawio/mcp") { return "drawio-local" }
             if args.contains("resend-mcp") { return "resend-local" }
             if joined.contains("chrome-devtools-mcp") { return "chrome-devtools" }

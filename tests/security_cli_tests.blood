@@ -306,6 +306,34 @@ test "DaemonIpcSys single-instance lock, long-path socket hashing, AF_UNIX 0600 
     }
 }
 
+test "cli_stdio_command_available expands tilde and env vars and rejects missing or non-executable files" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-doc-cmd-")?
+        defer dir.close_quiet()
+        let fake_home = dir.join("home")?
+        let paper_bin = dir.join("home/.paper/bin")?
+        std.sys.Fs.make_dir_all(paper_bin)?
+        let paper_exe = dir.join("home/.paper/bin/paper")?
+        std.sys.write_text(paper_exe, "#!/bin/sh\nexit 0\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args.push("+x")
+        chmod.args.push(paper_exe.clone())
+        let _ = std.sys.Process.run_status(chmod)?
+        let non_exec = dir.join("home/.paper/bin/notexec")?
+        std.sys.write_text(non_exec, "#!/bin/sh\nexit 0\n")?
+
+        let parent: Map<str, str> = Map.new()
+        parent.insert("HOME", fake_home)
+        parent.insert("PAPER_CLI", paper_exe)
+        parent.insert("PATH", "/usr/bin:/bin")
+
+        assert cli_stdio_command_available("~/.paper/bin/paper", .None, Map.new(), parent, .None)
+        assert cli_stdio_command_available(r#"${PAPER_CLI}"#, .None, Map.new(), parent, .None)
+        assert !cli_stdio_command_available("~/.paper/bin/missing", .None, Map.new(), parent, .None)
+        assert !cli_stdio_command_available("~/.paper/bin/notexec", .None, Map.new(), parent, .None)
+    }
+}
+
 // ============================================================================
 // 4. CLI Argument Parser & Version Consistency Tests
 // ============================================================================
