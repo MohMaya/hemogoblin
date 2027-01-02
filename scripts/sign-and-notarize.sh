@@ -18,8 +18,10 @@ NOTARY_KEYCHAIN="${NOTARY_KEYCHAIN:-}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 
 NOTARY_ARGS=(--keychain-profile "$NOTARY_PROFILE")
+CODESIGN_ARGS=()
 if [[ -n "$NOTARY_KEYCHAIN" ]]; then
   NOTARY_ARGS+=(--keychain "$NOTARY_KEYCHAIN")
+  CODESIGN_ARGS+=(--keychain "$NOTARY_KEYCHAIN")
 fi
 
 usage() {
@@ -29,6 +31,10 @@ Usage: scripts/sign-and-notarize.sh [--skip-build]
 Environment variables (required):
   DEVELOPER_ID_APPLICATION   Developer ID Application signing identity
   NOTARY_KEYCHAIN_PROFILE    Keychain profile configured for `xcrun notarytool`
+
+Environment variables (optional):
+  NOTARY_KEYCHAIN            Explicit keychain path for `codesign` and `xcrun notarytool`
+  SKIP_BUILD=1               Reuse existing target/Linetap.app without rebuilding
 
 Workflow:
   1. Build target/Linetap.app (unless --skip-build / SKIP_BUILD=1)
@@ -83,6 +89,7 @@ codesign \
   --deep \
   --options runtime \
   --timestamp \
+  ${CODESIGN_ARGS[@]+"${CODESIGN_ARGS[@]}"} \
   --sign "$DEVELOPER_ID" \
   "$APP_DIR"
 
@@ -110,6 +117,7 @@ echo "==> Signing ${DMG_PATH}..."
 codesign \
   --force \
   --timestamp \
+  ${CODESIGN_ARGS[@]+"${CODESIGN_ARGS[@]}"} \
   --sign "$DEVELOPER_ID" \
   "$DMG_PATH"
 codesign --verify --strict "$DMG_PATH"

@@ -132,7 +132,7 @@ jobs:
             security unlock-keychain -p "$KC_PASS" "$KC_PATH"
             security import "$CERT_PATH" -P "$DEV_ID_PASS" -A -t cert -f pkcs12 -k "$KC_PATH"
             security list-keychains -d user -s "$KC_PATH" login.keychain-db
-            security set-key-partition-list -S apple-tool:,apple: -k "$KC_PASS" "$KC_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KC_PASS" "$KC_PATH"
             xcrun notarytool store-credentials "linetap-notary" \
               --apple-id "$APPLE_ID" \
               --team-id "$APPLE_TEAM_ID" \
@@ -188,7 +188,7 @@ jobs:
           EOF
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85af677262 # v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: Linetap ${{ steps.meta.outputs.tag }}
