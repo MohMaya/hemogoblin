@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **One-click Grok Build setup:** Added Grok Build (`grok-build`) as a tenth client, with discovery, comment-preserving migration, disconnect, and restore for `$GROK_HOME/config.toml` (default `~/.grok/config.toml`) and `<repo>/.grok/config.toml`. Grok Build connections receive tool names it accepts (`fs_read_file` for `fs__read_file`) through `?client=grok-build` or `linetap stdio --client grok-build`.
+- **One-click Grok Build setup:** Added Grok Build (`grok-build`) as a tenth client, with discovery, comment-preserving migration, disconnect, and restore for `$GROK_HOME/config.toml` (default `~/.grok/config.toml`) and `<repo>/.grok/config.toml`. Grok Build connections receive tool names it accepts (`fs_read_file` for `fs__read_file`) through `?client=grok-build` or `linetap stdio --client grok-build`. Migration preserves disabled servers and tools and leaves servers protected by Grok Build permission rules in place. `linetap clients` now prints warnings, including in `--json` output.
 
 ## [0.2.0] - 2027-01-02
 

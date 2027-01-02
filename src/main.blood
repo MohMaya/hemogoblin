@@ -1802,6 +1802,8 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
                 buf.push_u64(d.servers.len())
                 buf.push_str(",\"supports_http\":")
                 buf.push_str(if d.client.supports_http() { "true" } else { "false" })
+                buf.push_str(",\"warnings\":")
+                ctrl_push_str_array(mut buf, ctrl_filter_client_warnings(d.warnings.view_of()).view_of())
                 buf.push_byte('}')
             }
             buf.push_str("]}\n")
@@ -1822,6 +1824,9 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
                 "Empty"
             }
             out.push("  - ${d.client.label()} [${d.client.slug()}]: $st_label  (${d.primary_path})\n")
+            for w in ctrl_filter_client_warnings(d.warnings.view_of()) {
+                out.push("      warning: $w\n")
+            }
         }
         let _ = try std.sys.Stdio.write_out(out)
         return 0u8
@@ -1928,7 +1933,8 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
                 return 1u8
             }
         }
-        if !parsed.json {
+        // Only the dry run prints JSON; every other path reports warnings on stderr.
+        if !parsed.json || parsed.write {
             for w in plan.warnings { std.sys.Stdio.eprintln("warning: $w") }
         }
         if !parsed.write {
@@ -1940,7 +1946,9 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
                 std.json.push_str(mut buf, plan.target_path)
                 buf.push_str(",\"changed\":")
                 buf.push_str(if plan.changed { "true" } else { "false" })
-                buf.push_str(",\"written\":false,\"diff\":")
+                buf.push_str(",\"written\":false,\"warnings\":")
+                ctrl_push_str_array(mut buf, plan.warnings.view_of())
+                buf.push_str(",\"diff\":")
                 std.json.push_str(mut buf, plan.diff)
                 buf.push_str("}\n")
                 let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")

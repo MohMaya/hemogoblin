@@ -170,7 +170,11 @@ Grok Build drops tools whose names contain `__`, so keep the `?client=grok-build
 
 Migration honors `enabled = false`, `disabled_mcp_servers`, and `disabled_mcp_tools` (including user-level settings that apply to project servers), and carries over OAuth settings. Linetap leaves other names in `disabled_mcp_servers`, because Grok Build also applies that list to same-named servers from Claude, Cursor, and plugin configs.
 
-Grok Build matches permission rules against `<server>__<tool>`, so a server covered by a `deny` or `ask` MCP rule in Grok, Claude, or Cursor settings stays in `config.toml`. The same goes for a server that an administrator's `managed_config.toml` or `requirements.toml` configures, for every server while an MCP allow or deny list is in effect, and for a server whose ID Linetap already uses without the same restrictions. Hooks and rules passed on the command line are not inspected.
+Grok Build matches permission rules against `<server>__<tool>`, so a server covered by a `deny` or `ask` rule (an MCP rule, or a rule with no tool name) in Grok, Claude, or Cursor settings stays in `config.toml`. The same goes for a server with a remembered "never allow" answer, for a server that an administrator's `managed_config.toml` or `requirements.toml` configures, for every server while an MCP allow or deny list is in effect, and for a server whose ID Linetap already uses without the same restrictions.
+
+For the user config, Linetap checks project rules in the current directory and in every project Grok Build has a record of: trusted folders, active sessions, and session history under `$GROK_HOME`. It reads the rules from each of those folders up to the repository root, plus the main checkout of a linked git worktree.
+
+Linetap cannot see every restriction. It does not inspect hooks, rules passed on the command line, device-management (MDM) policy, `GROK_CONFIG` overlays, settings sent by Grok's servers, or project rules in folders Grok Build has no record of, such as a project you have not opened yet or a subdirectory below the one it recorded. Before migrating a server that depends on one of these, add a matching `deny` or `ask` rule to `~/.grok/config.toml` to keep that server in place.
 
 Servers that rely on Grok-only features (`bearer_token_file`, `headers_helper`, setup templates, custom OAuth redirect hosts, or `${VAR:-default}` expansion) stay in `config.toml`.
 

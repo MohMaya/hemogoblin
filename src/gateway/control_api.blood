@@ -1905,7 +1905,7 @@ priv fn rpc_import_client_servers(
     let enable = ctrl_param_bool(params, "enable") ?? false
     let snap = eng.snapshot_for_http()
     let port = if snap.bound_port > 0u16 { snap.bound_port } else { snap.config.gateway.port }
-    let disc = probe_client(client, runtime.home_dir, ws_dir, snap.client_host(), port, snap.client_path(), runtime.codex_home, runtime.grok_home)
+    let disc = probe_client(client, runtime.home_dir, ws_dir, snap.client_host(), port, snap.client_path(), runtime.codex_home, runtime.grok_home, true)
 
     let prev_cfg = snap.config.clone_val()
     let candidate = prev_cfg.clone_val()

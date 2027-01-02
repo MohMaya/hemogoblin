@@ -2008,6 +2008,7 @@ priv fn probe_client(
     gateway_endpoint: str,
     codex_home: Option<str> = .None,
     grok_home: Option<str> = .None,
+    scan_grok_state: bool = false,
 ) -> ClientDiscovery needs { std.sys.Fs } {
     let candidates = client_candidate_paths(client, home_dir, workspace_dir, codex_home, grok_home)
     let disc = ClientDiscovery {
@@ -2089,15 +2090,19 @@ priv fn probe_client(
             extra_managed.view_of(),
         )
         if client == .GrokBuild && (!parsed.servers.is_empty() || !parsed.linetap_ids.is_empty()) {
-            let pol = load_grok_policy(cand.path, read_res, home_dir, workspace_dir, grok_home)
+            let pol = load_grok_policy(cand.path, read_res, home_dir, workspace_dir, grok_home, scan_grok_state && !parsed.servers.is_empty())
             apply_grok_policy(mut parsed, pol)
             for hid in parsed.linetap_ids {
                 if parsed.disabled_linetap_ids.contains(hid) || pol.disabled_servers.contains(hid) {
                     parsed.warnings.push("Grok Build has '$hid' turned off. Run 'grok mcp enable $hid' to use it.")
                 }
             }
+            for (gid, reason) in parsed.guarded_servers.entries() {
+                parsed.warnings.push("'$gid' stays in Grok Build because $reason.")
+            }
+            if pol.scan_note is .Some(note) { parsed.warnings.push(note) }
         }
-        let has_mcp_content = !parsed.servers.is_empty() || !parsed.linetap_ids.is_empty() || !parsed.client_managed_ids.is_empty()
+        let has_mcp_content = !parsed.servers.is_empty() || !parsed.linetap_ids.is_empty() || !parsed.client_managed_ids.is_empty() || !parsed.guarded_servers.is_empty()
         if has_mcp_content && !picked_primary_with_mcp {
             disc.primary_path = cand.path.clone()
             disc.primary_scope = cand.scope

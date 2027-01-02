@@ -1632,8 +1632,10 @@ pub fn preview_client_sync(
             extra_managed_ids.view_of(),
         )
         if opts.client == .GrokBuild && opts.mode != .Disconnect {
-            let pol = load_grok_policy(target_path, original_text, home_dir, opts.workspace_dir, opts.grok_home)
+            let scan_state = opts.mode == .ConnectAndMigrate && !parsed.servers.is_empty()
+            let pol = load_grok_policy(target_path, original_text, home_dir, opts.workspace_dir, opts.grok_home, scan_state)
             apply_grok_policy(mut parsed, pol)
+            if pol.scan_note is .Some(note) { warnings.push(note) }
             if pol.linetap_disabled_elsewhere {
                 warnings.push("Grok Build turns 'linetap' off in another config file. Run 'grok mcp enable linetap' after connecting.")
             }
@@ -1667,6 +1669,12 @@ pub fn preview_client_sync(
                 }
             }
 
+            if opts.mode == .ConnectOnly {
+                // The connect dialog opens in this mode when no server can be migrated.
+                for (gid, reason) in parsed.guarded_servers.entries() {
+                    warnings.push("'$gid' stays in '$target_path' because $reason.")
+                }
+            }
             if opts.mode == .ConnectAndMigrate {
                 let ws_root = resolve_workspace_root_from_target(target_path, opts.workspace_dir)
                 for srv in parsed.servers {

@@ -242,6 +242,86 @@ rules = [{ action = "ask", tool = "mcp", pattern = "ops__*" }]
     }
 }
 
+test "Grok Build migration reads rules from projects it knows when started outside them" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("linetap_grok_known")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let g = "$home/.grok"
+        let cfg = ""
+        for id in ["trusted", "sess", "long", "live", "daemon", "never", "never2", "wt", "free"] {
+            cfg.push("[mcp_servers.$id]\nurl = \"https://$id.example/mcp\"\n")
+        }
+        std.sys.Fs.make_dir_all(g)?
+        std.sys.write_text("$g/config.toml", cfg)?
+        for id in ["trusted", "sess", "long", "live", "daemon", "wt"] {
+            std.sys.Fs.make_dir_all("${dir.path()}/$id/.grok")?
+            std.sys.write_text("${dir.path()}/$id/.grok/config.toml", "[permission]\ndeny = [\"MCPTool(${id}__*)\"]\n")?
+        }
+        let base = dir.path().clone()
+        std.sys.write_text("$g/trusted_folders.toml", "[folders.\"$base/trusted\"]\ntrusted = true\n[folders.\"$base/gone\"]\ntrusted = true\n[folders.\"$base/broken\"]\ntrusted = true\n")?
+        std.sys.Fs.make_dir_all("$base/broken/.claude")?
+        std.sys.write_text("$base/broken/.claude/settings.json", "{ not json")?
+
+        let group = "$g/sessions/${base.replace("/", "%2F")}%2Fsess"
+        std.sys.Fs.make_dir_all(group)?
+        std.sys.write_text("$group/permission.toml", "disallowed_mcp_tools = [\"never__drop\"]\n")?
+        std.sys.write_text("$group/permission_tui.toml", "disallowed_mcp_tools = [\"never2__drop\"]\nallowed_mcp_tools = [\"free__get\"]\n")?
+        std.sys.Fs.make_dir_all("$g/sessions/slug-0123abcd")?
+        std.sys.write_text("$g/sessions/slug-0123abcd/.cwd", "$base/long")?
+        std.sys.write_text("$g/active_sessions.json", "[{\"cwd\":\"$base/live\"}]")?
+        std.sys.Fs.make_dir_all("$g/agent-host/sessions/s1")?
+        std.sys.write_text("$g/agent-host/sessions/s1/meta.json", "{\"workspacePaths\":[\"$base/daemon\",\"$base/linked\"]}")?
+
+        // A linked worktree inherits its main checkout's rules.
+        std.sys.Fs.make_dir_all("$base/wt/.git/worktrees/linked")?
+        std.sys.write_text("$base/wt/.git/worktrees/linked/commondir", "../..\n")?
+        std.sys.Fs.make_dir_all("$base/linked")?
+        std.sys.write_text("$base/linked/.git", "gitdir: $base/wt/.git/worktrees/linked\n")?
+
+        let opts = ClientSyncOptions { client: .GrokBuild, workspace_dir: .Some("/") }
+        let plan = preview_client_sync(opts, home)?
+        assert plan.migrated_server_ids == ["free"]
+        assert plan.skipped_server_ids.len() == 8
+        assert std.text.join(plan.warnings, "\n").contains("never allow never__drop")
+
+        // Importing without migrating applies the same checks.
+        let disc = probe_client(.GrokBuild, home, .Some("/"), "127.0.0.1", 7420u16, "/mcp", .None, .None, true)
+        assert disc.servers.len() == 1
+        assert disc.servers[0].id == "free"
+    }
+}
+
+test "Grok Build migration honors rules with no tool name and explains kept servers" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("linetap_grok_any")?
+        defer dir.close_quiet()
+        let home = dir.path().clone()
+        std.sys.Fs.make_dir_all("$home/.grok")?
+        let cfg = r#"[permission]
+deny = ["c__x", "**/d__x", "Read", "rm -rf *", "**/.env", "/srv/[ab]*"]
+rules = [{ action = "deny", pattern = "n__x" }, { action = "ask", tool = "any", pattern = "[o]__x" }]
+"#
+        for id in ["c", "d", "n", "o"] {
+            cfg.push("\n[mcp_servers.$id]\nurl = \"https://$id.example/mcp\"\n")
+        }
+        std.sys.write_text("$home/.grok/config.toml", cfg)?
+
+        let plan = preview_client_sync(ClientSyncOptions { client: .GrokBuild }, home)?
+        assert plan.migrated_server_ids.is_empty()
+        assert plan.skipped_server_ids.len() == 4
+
+        let disc = probe_client(.GrokBuild, home, .None, "127.0.0.1", 7420u16, "/mcp")
+        assert disc.warnings.len() == 4
+        assert std.text.join(disc.warnings, "\n").contains("'c__x'")
+        let only = preview_client_sync(ClientSyncOptions { client: .GrokBuild, mode: .ConnectOnly }, home)?
+        assert only.warnings.len() == 4
+
+        std.sys.write_text("$home/.grok/config.toml", "$cfg\n[mcp_servers.free]\nurl = \"https://free.example/mcp\"\n")?
+        assert preview_client_sync(ClientSyncOptions { client: .GrokBuild }, home)?.migrated_server_ids == ["free"]
+    }
+}
+
 test "Grok Build tool aliases satisfy admission rules without collisions" {
     assert grok_safe_tool_name("github__list_issues") == "github_list_issues"
     assert grok_safe_tool_name("__ns::do.thing_") == "ns_do_thing"
