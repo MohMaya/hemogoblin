@@ -8,9 +8,9 @@ import { createMockRpcTransport } from './mockRpc';
 import type { PushEvent, RpcMethod, RpcMethodMap } from '../types/protocol';
 import { RpcClientError } from '../types/protocol';
 
-const TOKEN_STORAGE_KEY = 'hemo.control.token';
+const TOKEN_STORAGE_KEY = 'linetap.control.token';
 
-interface NativeHemoBridge {
+interface NativeLinetapBridge {
   readonly postMessage: (payload: string) => Promise<unknown>;
 }
 
@@ -18,15 +18,15 @@ declare global {
   interface Window {
     webkit?: {
       messageHandlers?: {
-        hemo?: {
+        linetap?: {
           postMessage?: (payload: string) => Promise<unknown>;
         };
-        hemoWindow?: {
+        linetapWindow?: {
           postMessage?: (payload: string) => Promise<unknown>;
         };
       };
     };
-    __hemoEmit?: (rawEvent: unknown) => void;
+    __linetapEmit?: (rawEvent: unknown) => void;
   }
 }
 
@@ -36,9 +36,9 @@ export interface RawRpcTransport {
   subscribeRaw(listener: (rawEvent: unknown) => void): () => void;
 }
 
-function getNativeBridge(): NativeHemoBridge | null {
+function getNativeBridge(): NativeLinetapBridge | null {
   if (typeof window === 'undefined') return null;
-  const handler = window.webkit?.messageHandlers?.hemo;
+  const handler = window.webkit?.messageHandlers?.linetap;
   if (!handler || typeof handler.postMessage !== 'function') return null;
   const postFn = handler.postMessage.bind(handler);
   return { postMessage: postFn };
@@ -63,10 +63,10 @@ export function extractAndStoreControlToken(): string | null {
   }
 }
 
-function createNativeRawTransport(bridge: NativeHemoBridge): RawRpcTransport {
+function createNativeRawTransport(bridge: NativeLinetapBridge): RawRpcTransport {
   const listeners = new Set<(rawEvent: unknown) => void>();
   if (typeof window !== 'undefined') {
-    window.__hemoEmit = (rawEvent: unknown) => {
+    window.__linetapEmit = (rawEvent: unknown) => {
       for (const listener of listeners) {
         listener(rawEvent);
       }
@@ -245,7 +245,7 @@ export function createAuthRequiredRawTransport(): RawRpcTransport {
         error: {
           code: 'auth_required',
           message:
-            'Control-plane access token is missing. Open the tokenized URL printed by `hemogoblin --web` (with `?token=...`) to authenticate this session.',
+            'Control-plane access token is missing. Open the tokenized URL printed by `linetap --web` (with `?token=...`) to authenticate this session.',
           field: null,
         },
       };
@@ -259,7 +259,7 @@ export function createAuthRequiredRawTransport(): RawRpcTransport {
 }
 
 export interface DefaultTransportEnv {
-  readonly nativeBridge: NativeHemoBridge | null;
+  readonly nativeBridge: NativeLinetapBridge | null;
   readonly token: string | null;
   readonly protocol: string | null;
   readonly isViteDev: boolean;

@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 // ============================================================================
 // 1. Localhost HTTP Security Middleware & Bind Guard Tests
@@ -90,7 +90,7 @@ test "map_mcp_http_error_response returns 400 and 413 instead of 500" {
 
 test "load_or_create_gateway_token persists 0600 random token and reloads identically" {
     provide { std.sys.Host, ProcessMetricsSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-tok")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-tok")?
         defer dir.close_quiet()
         let path = "${dir.path()}/gateway-token"
         let .Some(t1) = load_or_create_gateway_token(path, true) else { assert false; return }
@@ -107,21 +107,21 @@ test "load_or_create_gateway_token persists 0600 random token and reloads identi
 // ============================================================================
 
 test "classify_watch_batch uses exact path matching and ignores internal runtime files" {
-    // Must NOT false-match sibling suffix "foo-hemogoblin.toml"!
+    // Must NOT false-match sibling suffix "foo-linetap.toml"!
     let (hit_false, rel_false) = classify_watch_batch(
-        ["/tmp/dir/foo-hemogoblin.toml"],
-        "/tmp/dir/hemogoblin.toml",
+        ["/tmp/dir/foo-linetap.toml"],
+        "/tmp/dir/linetap.toml",
         .None
     )
     assert !hit_false
     assert rel_false == 1u64
 
     // Exact match succeeds (including relative target with path-separator boundary).
-    let (hit_abs, _) = classify_watch_batch(["/tmp/dir/hemogoblin.toml"], "/tmp/dir/hemogoblin.toml", .None)
+    let (hit_abs, _) = classify_watch_batch(["/tmp/dir/linetap.toml"], "/tmp/dir/linetap.toml", .None)
     assert hit_abs
-    let (hit_rel, _) = classify_watch_batch(["/tmp/dir/hemogoblin.toml"], "hemogoblin.toml", .None)
+    let (hit_rel, _) = classify_watch_batch(["/tmp/dir/linetap.toml"], "linetap.toml", .None)
     assert hit_rel
-    let (hit_rel_bad, _) = classify_watch_batch(["/tmp/dir/my-hemogoblin.toml"], "hemogoblin.toml", .None)
+    let (hit_rel_bad, _) = classify_watch_batch(["/tmp/dir/my-linetap.toml"], "linetap.toml", .None)
     assert !hit_rel_bad
 
     // Internal files must be ignored completely (0 relevant events).
@@ -132,12 +132,12 @@ test "classify_watch_batch uses exact path matching and ignores internal runtime
             "/tmp/dir/gateway-token",
             "/tmp/dir/daemon.sock",
             "/tmp/dir/daemon.lock",
-            "/tmp/dir/hemogoblin.toml.bak",
-            "/tmp/dir/hemogoblin.toml.lock",
-            "/tmp/dir/hemogoblin.toml.tmp.abcdef",
+            "/tmp/dir/linetap.toml.bak",
+            "/tmp/dir/linetap.toml.lock",
+            "/tmp/dir/linetap.toml.tmp.abcdef",
             "/tmp/dir/trace.jsonl",
         ],
-        "/tmp/dir/hemogoblin.toml",
+        "/tmp/dir/linetap.toml",
         .Some("/tmp/dir/trace.jsonl")
     )
     assert !hit_int
@@ -146,9 +146,9 @@ test "classify_watch_batch uses exact path matching and ignores internal runtime
 
 test "is_noop_config_self_write suppresses identical saves and allows real external edits" {
     provide { std.sys.Host, std.sys.Threads.Live, ProcessMetricsSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-selfw")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-selfw")?
         defer dir.close_quiet()
-        let path = "${dir.path()}/hemogoblin.toml"
+        let path = "${dir.path()}/linetap.toml"
         let cfg = GatewayConfig.default()
         cfg.gateway.port = 7425u16
         save_config_private(path, cfg)?
@@ -180,7 +180,7 @@ test "is_noop_config_self_write suppresses identical saves and allows real exter
 
 test "DaemonIpcSys single-instance lock, long-path socket hashing, AF_UNIX 0600 IPC, PATH, symlink, and Keychain gate" {
     provide { std.sys.Host, std.sys.Threads.Live, ProcessMetricsSys, DaemonIpcSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-ipc")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-ipc")?
         defer dir.close_quiet()
 
         // 1. Single-instance flock + PID tracking.
@@ -197,11 +197,11 @@ test "DaemonIpcSys single-instance lock, long-path socket hashing, AF_UNIX 0600 
         assert DaemonIpcSys.read_lock_pid(lb) == 0i32
 
         // 2. Socket path scoping & macOS 104-byte sun_path limit fallback.
-        let short_sock = daemon_socket_path_for("${dir.path()}/hemogoblin.toml")
+        let short_sock = daemon_socket_path_for("${dir.path()}/linetap.toml")
         assert short_sock.len() <= 100u64
         let long_dir = "${dir.path()}/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         std.sys.Fs.make_dir_all(long_dir)?
-        let long_sock = daemon_socket_path_for("$long_dir/hemogoblin.toml")
+        let long_sock = daemon_socket_path_for("$long_dir/linetap.toml")
         assert long_sock.len() <= 100u64
         assert long_sock.ends_with(".sock")
         assert long_sock != short_sock
@@ -256,7 +256,7 @@ test "DaemonIpcSys single-instance lock, long-path socket hashing, AF_UNIX 0600 
         DaemonIpcSys.unlink_socket(sb)
         assert !(std.sys.Fs.exists(short_sock) ?? true)
 
-        // 3b. Non-hemogoblin parent directory permissions must NOT be tightened to 0700.
+        // 3b. Non-linetap parent directory permissions must NOT be tightened to 0700.
         let pid = ProcessMetricsSys.getpid()
         let shared_dir = "/tmp/wksp-$pid"
         let _ = try std.sys.Fs.remove_tree(shared_dir)
@@ -286,10 +286,10 @@ test "DaemonIpcSys single-instance lock, long-path socket hashing, AF_UNIX 0600 
         assert merged_path.contains("/opt/homebrew/bin")
 
         // 6. Atomic CLI symlink installation + regular file protection.
-        let fake_exe = "${dir.path()}/Hemogoblin.app/Contents/MacOS/hemogoblin"
-        std.sys.Fs.make_dir_all("${dir.path()}/Hemogoblin.app/Contents/MacOS")?
+        let fake_exe = "${dir.path()}/Linetap.app/Contents/MacOS/linetap"
+        std.sys.Fs.make_dir_all("${dir.path()}/Linetap.app/Contents/MacOS")?
         std.sys.write_text(fake_exe, "#!/bin/sh\n")?
-        let link_dst = "${dir.path()}/bin/hemogoblin"
+        let link_dst = "${dir.path()}/bin/linetap"
         let inst = install_cli_symlink(fake_exe, .Some(link_dst.clone()), false)
         assert inst == .Ok(link_dst.clone())
         assert std.sys.Fs.read_link(link_dst)? == fake_exe
@@ -301,14 +301,14 @@ test "DaemonIpcSys single-instance lock, long-path socket hashing, AF_UNIX 0600 
 
         // 7. Keychain gate safely disables Keychain on dev/test/ad-hoc binary (zero prompts!).
         assert !keychain_is_available()
-        assert !keychain_store_secret("dev.hemogoblin.test", "acct", "secret")
-        assert keychain_load_secret("dev.hemogoblin.test", "acct").is_none()
+        assert !keychain_store_secret("dev.linetap.test", "acct", "secret")
+        assert keychain_load_secret("dev.linetap.test", "acct").is_none()
     }
 }
 
 test "cli_stdio_command_available expands tilde and env vars and rejects missing or non-executable files" {
     provide { std.sys.Host, ProcessMetricsSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-doc-cmd-")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-doc-cmd-")?
         defer dir.close_quiet()
         let fake_home = dir.join("home")?
         let paper_bin = dir.join("home/.paper/bin")?
@@ -415,9 +415,9 @@ test "Live HTTP gateway blocks DNS rebinding & CSRF on /api/*, enforces bearer a
         http.DnsLookup,
         ProcessMetricsSys,
     } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-live-sec")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-live-sec")?
         defer dir.close_quiet()
-        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        let cfg_path = "${dir.path()}/linetap.toml"
         let cfg = GatewayConfig.default()
         cfg.gateway.host = "127.0.0.1"
         cfg.gateway.debug = true

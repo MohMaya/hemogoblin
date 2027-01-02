@@ -245,13 +245,13 @@ def check_command_paths(binary, root):
     chosen = home / "selected tools"
     local.mkdir(parents=True)
     chosen.mkdir()
-    name = "hemo-test-connector"
+    name = "linetap-test-connector"
     config = home / "commands.toml"
     minimal = "/usr/bin:/bin:/usr/sbin:/sbin"
     for directory, count in [(local, 1), (chosen, 2)]:
         # A launcher and a second command test both initial lookup and child PATH.
-        for program, command in [(name, ["hemo-test-helper"]),
-                                 ("hemo-test-helper", [sys.executable, str(Path(__file__).resolve()),
+        for program, command in [(name, ["linetap-test-helper"]),
+                                 ("linetap-test-helper", [sys.executable, str(Path(__file__).resolve()),
                                                        "--upstream", "demo", str(count)])]:
             tool = directory / program
             tool.write_text("#!/bin/sh\nexec " + shlex.join(command) + "\n")
@@ -276,7 +276,7 @@ def check_command_paths(binary, root):
     check(name, 2, "${HOME}/selected tools:" + minimal)
     check(name, 2, path=str(chosen) + ":" + minimal)
     check(name, 0, minimal, str(chosen) + ":" + minimal)
-    check("not-installed-hemogoblin", 0)
+    check("not-installed-linetap", 0)
     print("Local commands, explicit PATH and missing-command recovery passed", flush=True)
 
 
@@ -302,7 +302,7 @@ deny_tools = ["lookup_1"]
     env = {"HOME": str(root), "PATH": os.environ["PATH"]}
     reported = subprocess.check_output([binary, "--version"], cwd=root, env=env, text=True, timeout=6)
     name, version = reported.split()
-    assert name == "hemogoblin"
+    assert name == "linetap"
     inspect = [binary, "inspect", "--config", config]
     offline = subprocess.run(inspect, cwd=root, env=env, capture_output=True, text=True, timeout=6)
     assert offline.returncode == 0 and not list(root.glob("*.started")), "offline inspection started a server"
@@ -322,7 +322,7 @@ deny_tools = ["lookup_1"]
     assert f"Tools: {2 * (count - 1)} active, 2 filtered" in live.stdout, live.stdout
     assert live.stdout.count("Connected") == 2, live.stdout
     problem = root / "offline.toml"
-    problem.write_text('[servers.unavailable]\ntransport = "stdio"\ncommand = "hemo-nonexistent-fixture"\n')
+    problem.write_text('[servers.unavailable]\ntransport = "stdio"\ncommand = "linetap-nonexistent-fixture"\n')
     failed = subprocess.run([binary, "inspect", "--config", problem, "--connect"],
                             cwd=root, env=env, capture_output=True, text=True, timeout=6)
     assert failed.returncode != 0 and "unavailable" in failed.stdout and "Error" in failed.stdout, failed.stdout
@@ -454,6 +454,6 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--upstream"]:
         upstream(sys.argv[2], int(sys.argv[3]))
     else:
-        with tempfile.TemporaryDirectory(prefix="hemo-smoke-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="linetap-smoke-") as tmp:
             smoke(Path(sys.argv[1]).resolve(), int(sys.argv[2]) if len(sys.argv) > 2 else 32,
                   int(sys.argv[3]) if len(sys.argv) > 3 else 64, Path(tmp))

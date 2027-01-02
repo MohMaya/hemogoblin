@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 test "TrafficRing enforces capacity and returns newest first" {
     let ring = TrafficRing.new(3u64)
@@ -168,7 +168,7 @@ test "ServerMetrics computes p50 and p95 latency" {
 }
 
 test "parse_proc_status_rss_kb extracts VmRSS KiB" {
-    let sample = "Name:\themo\nPid:\t1234\nVmSize:\t  45120 kB\nVmRSS:\t   4608 kB\nThreads:\t2\n"
+    let sample = "Name:\tlinetap\nPid:\t1234\nVmSize:\t  45120 kB\nVmRSS:\t   4608 kB\nThreads:\t2\n"
     assert parse_proc_status_rss_kb(sample) == .Some(4608u64)
     assert parse_proc_status_rss_kb("Name:\tother\n") == .None
 }

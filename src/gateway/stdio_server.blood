@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 // A blocking stdin pump cannot be joined after a broken stdout pipe when a
 // client keeps its input open. Bound only the shutdown wait, never a tool call.
@@ -29,7 +29,7 @@ pub fn serve_watched_stdio(eng: GatewayEngine, path: str, profile: Option<str> =
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     let inbox = mcp.stdio.Inbox.new() catch {
         e => {
-            std.sys.Stdio.eprintln("hemogoblin stdio: ${e.message}")
+            std.sys.Stdio.eprintln("linetap stdio: ${e.message}")
             return 1u8
         }
     }
@@ -48,7 +48,7 @@ pub fn serve_watched_stdio(eng: GatewayEngine, path: str, profile: Option<str> =
             std.sync.Sink.release(move sink)
             std.sync.Shared.release_atomic(move stop)
             inbox.release()
-            std.sys.Stdio.eprintln("hemogoblin stdio: could not start input reader")
+            std.sys.Stdio.eprintln("linetap stdio: could not start input reader")
             return 1u8
         }
     }
@@ -73,7 +73,7 @@ pub fn serve_watched_stdio(eng: GatewayEngine, path: str, profile: Option<str> =
             wake.release()
             worker.release()
             inbox.release()
-            std.sys.Stdio.eprintln("hemogoblin stdio: could not start config watcher")
+            std.sys.Stdio.eprintln("linetap stdio: could not start config watcher")
             1u8
         }
     }
@@ -88,7 +88,7 @@ pub fn serve_gateway_stdio(
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, ProcessMetricsSys } {
     defer { if move inbox is .Some(queue) { queue.release() } }
     let init_res = std.sync.Shared.with_mutex(eng.state) { mut st =>
-        let sess_cfg = mcp.Session.Config.new("hemogoblin", VERSION.clone())
+        let sess_cfg = mcp.Session.Config.new("linetap", VERSION.clone())
         sess_cfg.max_message_bytes = st.config.gateway.max_message_bytes
         sess_cfg.tool_changes = .Notify
         sess_cfg.resource_changes = .Notify
@@ -107,7 +107,7 @@ pub fn serve_gateway_stdio(
     let (session, synced_rev) = match move init_res {
         .Ok(pair) => pair
         .Err(e) => {
-            std.sys.Stdio.eprintln("hemogoblin stdio: failed to init session: $e")
+            std.sys.Stdio.eprintln("linetap stdio: failed to init session: $e")
             return 1u8
         }
     }
@@ -152,7 +152,7 @@ pub fn serve_gateway_stdio(
             .Ok(.Event { event }) => move event
             .Ok(.Stopped { .. }) | .Ok(.Cancelled) => break
             .Err(e) => {
-                std.sys.Stdio.eprintln("hemogoblin stdio: $e")
+                std.sys.Stdio.eprintln("linetap stdio: $e")
                 return 1u8
             }
         }

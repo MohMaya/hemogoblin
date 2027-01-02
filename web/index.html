@@ -3,11 +3,11 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Hemogoblin</title>
+    <title>Linetap</title>
     <script>
       (function () {
         try {
-          var pref = localStorage.getItem('hemo.theme') || 'system';
+          var pref = localStorage.getItem('linetap.theme') || 'system';
           var resolved =
             pref === 'dark' || pref === 'light'
               ? pref
@@ -21,9 +21,9 @@
             window.webkit !== null &&
             typeof window.webkit.messageHandlers === 'object' &&
             window.webkit.messageHandlers !== null &&
-            typeof window.webkit.messageHandlers.hemo === 'object';
+            typeof window.webkit.messageHandlers.linetap === 'object';
           if (hasNative) {
-            document.documentElement.classList.add('hemo-native');
+            document.documentElement.classList.add('linetap-native');
           }
         } catch (_) {}
       })();

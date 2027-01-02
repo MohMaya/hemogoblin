@@ -64,26 +64,26 @@ export function Sidebar() {
   return (
     <aside
       aria-label="Primary navigation"
-      className="hemo-sidebar flex h-full w-[228px] shrink-0 flex-col border-r border-line-subtle select-none"
+      className="linetap-sidebar flex h-full w-[228px] shrink-0 flex-col border-r border-line-subtle select-none"
     >
       {/* Dedicated macOS traffic-light clearance band (draggable empty space) */}
       <div
-        data-hemo-drag="true"
-        className="hemo-drag-region hemo-sidebar-traffic-spacer shrink-0"
+        data-linetap-drag="true"
+        className="linetap-drag-region linetap-sidebar-traffic-spacer shrink-0"
       />
 
       {/* Identity + compact quick-actions row matching Linear's macOS sidebar rhythm */}
       <div
-        data-hemo-drag="true"
-        className="hemo-drag-region mb-2 flex h-[34px] shrink-0 items-center justify-between gap-2 px-3"
+        data-linetap-drag="true"
+        className="linetap-drag-region mb-2 flex h-[34px] shrink-0 items-center justify-between gap-2 px-3"
       >
         <div className="flex min-w-0 items-center gap-2">
           <BrandMark size={18} className="shrink-0" />
           <span className="type-body truncate font-semibold tracking-[-0.02em] text-ink">
-            Hemogoblin
+            Linetap
           </span>
         </div>
-        <div className="hemo-no-drag flex shrink-0 items-center gap-1">
+        <div className="linetap-no-drag flex shrink-0 items-center gap-1">
           <AppTooltip label="Command palette" shortcut="⌘K" side="bottom">
             <button
               type="button"

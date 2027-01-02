@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 test "JSONC patcher preserves comments, trailing commas, key order, and unrelated keys in OpenCode" {
     let original = r#"{
@@ -22,7 +22,7 @@ test "JSONC patcher preserves comments, trailing commas, key order, and unrelate
         client: .OpenCode
         mode: .ConnectAndMigrate
         profile: .Some("work")
-        bearer_token: .Some("hemo-secret-tok")
+        bearer_token: .Some("linetap-secret-tok")
         migrate_server_ids: .Some(["github"])
     }
     let patched = patch_client_config_text(.OpenCode, original, "opencode.jsonc", ["github"], opts)?
@@ -34,16 +34,16 @@ test "JSONC patcher preserves comments, trailing commas, key order, and unrelate
     assert patched.contains("// Keep comment inside mcp")
     assert !patched.contains("\"github\"")
     assert patched.contains("\"keep_me\"")
-    assert patched.contains("\"hemogoblin\"")
+    assert patched.contains("\"linetap\"")
     assert patched.contains("http://127.0.0.1:7420/mcp/work")
-    assert patched.contains("Bearer hemo-secret-tok")
+    assert patched.contains("Bearer linetap-secret-tok")
 
-    // Must parse cleanly as JSONC and contain keep_me + hemogoblin!
+    // Must parse cleanly as JSONC and contain keep_me + linetap!
     let clean = strip_jsonc(patched)
     assert (try std.json.Doc.parse(clean)).is_ok()
     let parsed = parse_client_config(.OpenCode, patched, "opencode.jsonc")
     assert parsed.servers.len() == 1 && parsed.servers[0].id == "keep_me"
-    assert parsed.hemogoblin_ids == ["hemogoblin"]
+    assert parsed.linetap_ids == ["linetap"]
 }
 
 test "Claude Desktop patcher preserves preferences and globalShortcut and stays strict JSON" {
@@ -64,8 +64,8 @@ test "Claude Desktop patcher preserves preferences and globalShortcut and stays 
     let opts = ClientSyncOptions {
         client: .ClaudeDesktop
         mode: .ConnectAndMigrate
-        launcher_path: "/Users/alice/.local/bin/hemogoblin"
-        config_path: .Some("/Users/alice/.config/hemogoblin/hemogoblin.toml")
+        launcher_path: "/Users/alice/.local/bin/linetap"
+        config_path: .Some("/Users/alice/.config/linetap/linetap.toml")
         profile: .Some("desktop")
     }
     let patched = patch_client_config_text(.ClaudeDesktop, original, "claude_desktop_config.json", ["github"], opts)?
@@ -75,14 +75,14 @@ test "Claude Desktop patcher preserves preferences and globalShortcut and stays 
     assert patched.contains("\"globalShortcut\": \"CommandOrControl+Shift+Space\"")
     assert patched.contains("\"quickEntryShortcut\": \"double-tap-option\"")
     assert !patched.contains("\"github\"")
-    assert patched.contains("\"/Users/alice/.local/bin/hemogoblin\"")
+    assert patched.contains("\"/Users/alice/.local/bin/linetap\"")
     assert patched.contains("\"--profile\"")
     assert patched.contains("\"desktop\"")
     assert patched.contains("\"--config\"")
 
     let parsed = parse_client_config(.ClaudeDesktop, patched, "claude_desktop_config.json")
     assert parsed.servers.is_empty()
-    assert parsed.hemogoblin_ids == ["hemogoblin"]
+    assert parsed.linetap_ids == ["linetap"]
 }
 
 test "VS Code settings.json patcher inserts mcp.servers cleanly with inline comments intact" {
@@ -105,11 +105,11 @@ test "VS Code settings.json patcher inserts mcp.servers cleanly with inline comm
     assert patched.contains("\"editor.fontSize\": 14, // keep me!")
     assert patched.contains("\"mcp\": {")
     assert patched.contains("\"servers\": {")
-    assert patched.contains("\"hemogoblin\": {")
+    assert patched.contains("\"linetap\": {")
     assert patched.contains("Bearer vsc-tok")
     assert (try std.json.Doc.parse(strip_jsonc(patched))).is_ok()
 
-    // Re-parsing settings.json recognizes Hemogoblin!
+    // Re-parsing settings.json recognizes Linetap!
     assert client_connection_status(.VsCode, patched, "User/settings.json") == .Connected
 }
 
@@ -140,7 +140,7 @@ test "Zed settings.json patcher preserves comments and editor keys under context
     assert patched.contains("\"buffer_font_size\": 13,")
     assert !patched.contains("docs-mcp")
     assert patched.contains("\"context_servers\": {")
-    assert patched.contains("\"hemogoblin\": {")
+    assert patched.contains("\"linetap\": {")
     assert patched.contains("Bearer zed-tok")
     assert client_connection_status(.Zed, patched, "settings.json") == .Connected
 }
@@ -164,7 +164,7 @@ test "Codex TOML patcher preserves comments, unrelated tables, subtable cleanup,
     // Old server AND its `.env` subtable cleanly removed!
     assert !patched.contains("mcp_servers.github")
     assert !patched.contains("GITHUB_TOKEN")
-    // Hemogoblin HTTP + bearer header added!
+    // Linetap HTTP + bearer header added!
     assert patched.contains("http://127.0.0.1:7420/mcp/codex")
     assert patched.contains("Bearer codex-tok")
     assert (try toml.parse(patched)).is_ok()
@@ -179,20 +179,20 @@ test "Codex TOML patcher preserves comments, unrelated tables, subtable cleanup,
         client: .Codex
         mode: .ConnectOnly
         use_stdio: true
-        launcher_path: "/usr/local/bin/hemogoblin"
+        launcher_path: "/usr/local/bin/linetap"
         profile: .Some("codex")
     }
     let switched = patch_client_config_text(.Codex, patched, "config.toml", [], stdio_opts)?
     assert switched.contains("model = \"o3\" # preferred model")
-    assert switched.contains("command = \"/usr/local/bin/hemogoblin\"")
+    assert switched.contains("command = \"/usr/local/bin/linetap\"")
     assert !switched.contains("http://127.0.0.1:7420")
     assert !switched.contains("Bearer codex-tok")
     assert client_connection_status(.Codex, switched, "config.toml") == .Connected
 
-    // Disconnect removes [mcp_servers.hemogoblin] cleanly!
+    // Disconnect removes [mcp_servers.linetap] cleanly!
     let disc_opts = ClientSyncOptions { client: .Codex, mode: .Disconnect }
     let disconnected = patch_client_config_text(.Codex, switched, "config.toml", [], disc_opts)?
-    assert !disconnected.contains("hemogoblin")
+    assert !disconnected.contains("linetap")
     assert disconnected.contains("model = \"o3\" # preferred model")
     assert disconnected.contains("mode = \"workspace-write\" # keep sandbox comment")
     assert client_connection_status(.Codex, disconnected, "config.toml") == .Empty
@@ -200,7 +200,7 @@ test "Codex TOML patcher preserves comments, unrelated tables, subtable cleanup,
 
 test "Codex migration preserves all Codex-managed servers, enabled states, and subtables across repeated syncs and mode changes" {
     provide { std.sys.Host, ProcessMetricsSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo_codex_mixed_")?
+        let dir = std.r#test.TempDir.with_prefix("linetap_codex_mixed_")?
         defer dir.close_quiet()
         let home = "${dir.path()}/home"
         let backup_dir = "${dir.path()}/backups"
@@ -256,7 +256,7 @@ url = "https://mcp.linear.app/mcp"
 [mcp_servers.mcpproxy]
 url = "http://127.0.0.1:8080/mcp"
 
-[mcp_servers.my_hemo]
+[mcp_servers.my_linetap]
 url = "http://127.0.0.1:7420/mcp"
 "#
         std.sys.write_text(cfg_path, original)?
@@ -273,8 +273,8 @@ url = "http://127.0.0.1:7420/mcp"
         assert !plan1.patched_text.contains("[mcp_servers.github]")
         assert !plan1.patched_text.contains("[mcp_servers.linear]")
         assert !plan1.patched_text.contains("[mcp_servers.mcpproxy]")
-        assert !plan1.patched_text.contains("[mcp_servers.my_hemo]")
-        assert plan1.patched_text.contains("[mcp_servers.hemogoblin]")
+        assert !plan1.patched_text.contains("[mcp_servers.my_linetap]")
+        assert plan1.patched_text.contains("[mcp_servers.linetap]")
         assert plan1.patched_text.contains("# User header comment")
 
         let applied1 = apply_client_sync(plan1, backup_dir)?
@@ -295,12 +295,12 @@ url = "http://127.0.0.1:7420/mcp"
         assert nr.get_bool("enabled") == .Some(true)
         let assert .Some(be) = ms.get_table("bundled_ext")
         assert be.get_bool("enabled") == .Some(false)
-        let assert .Some(hg) = ms.get_table("hemogoblin")
+        let assert .Some(hg) = ms.get_table("linetap")
         assert hg.get_str("url") == .Some("http://127.0.0.1:7420/mcp")
         assert ms.get_table("github").is_none()
         assert ms.get_table("linear").is_none()
         assert ms.get_table("mcpproxy").is_none()
-        assert ms.get_table("my_hemo").is_none()
+        assert ms.get_table("my_linetap").is_none()
 
         // Repeated ConnectAndMigrate (2nd & 3rd runs) are clean no-ops with zero new backups.
         let patched_once = std.sys.Fs.read_text(cfg_path)?
@@ -323,11 +323,11 @@ url = "http://127.0.0.1:7420/mcp"
             client: .Codex
             mode: .ConnectOnly
             use_stdio: true
-            launcher_path: "/usr/local/bin/hemogoblin"
+            launcher_path: "/usr/local/bin/linetap"
         }, home)?
         let _ = apply_client_sync(stdio_plan, backup_dir)?
         let disc_plan = preview_client_sync(ClientSyncOptions { client: .Codex, mode: .Disconnect }, home)?
-        assert !disc_plan.patched_text.contains("mcp_servers.hemogoblin")
+        assert !disc_plan.patched_text.contains("mcp_servers.linetap")
         let _ = apply_client_sync(disc_plan, backup_dir)?
         let disc_doc = toml.parse(std.sys.Fs.read_text(cfg_path)?)?
         let assert .Some(disc_ms) = disc_doc.get_table("mcp_servers")
@@ -352,13 +352,13 @@ url = "http://127.0.0.1:7420/mcp"
         assert reconn_nr.get_bool("enabled") == .Some(true)
         let assert .Some(reconn_be) = reconn_ms.get_table("bundled_ext")
         assert reconn_be.get_bool("enabled") == .Some(false)
-        assert reconn_ms.get_table("hemogoblin").is_some()
+        assert reconn_ms.get_table("linetap").is_some()
     }
 }
 
 test "Codex surgical recovery restores built-ins losslessly from backups, handles sibling bak and gateway fallback, and prunes stale entries" {
     provide { std.sys.Host, ProcessMetricsSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo_codex_recover_")?
+        let dir = std.r#test.TempDir.with_prefix("linetap_codex_recover_")?
         defer dir.close_quiet()
         let home = "${dir.path()}/home"
         let backup_dir = "${dir.path()}/backups"
@@ -373,14 +373,14 @@ test "Codex surgical recovery restores built-ins losslessly from backups, handle
 [projects."/tmp/new-proj"]
 trust_level = "trusted"
 
-[mcp_servers.hemogoblin]
+[mcp_servers.linetap]
 url = "http://127.0.0.1:7420/mcp"
 "#
         std.sys.write_text(cfg_path, broken_live)?
 
-        // Hemogoblin backup holds codex_app (disabled + nested tools) and node_repl.
-        let hemo_bak = "$backup_dir/codex-20261231T055132-000000000Z.bak"
-        let hemo_bak_text = r#"[mcp_servers.codex_app]
+        // Linetap backup holds codex_app (disabled + nested tools) and node_repl.
+        let linetap_bak = "$backup_dir/codex-20261231T055132-000000000Z.bak"
+        let linetap_bak_text = r#"[mcp_servers.codex_app]
 command = "/Users/alice/.codex/plugins/cache/openai-bundled/codex-app-tools/1.0/scripts/launch_codex_app_tools_mcp"
 enabled = false
 default_tools_approval_mode = "approve"
@@ -396,13 +396,13 @@ env_vars = ["CODEX_APP_RUNTIME_CLI_PATH"]
 [mcp_servers.github]
 command = "gh-mcp"
 "#
-        std.sys.write_text(hemo_bak, hemo_bak_text)?
+        std.sys.write_text(linetap_bak, linetap_bak_text)?
         std.sys.write_text(
             "$backup_dir/codex-20261231T055132-000000000Z.meta",
             "{\"client\":\"codex\",\"target_path\":\"$cfg_path\",\"timestamp\":\"20261231T055132-000000000Z\",\"size_bytes\":100}\n",
         )?
 
-        // Sibling Codex backup holds cua_repl (missing from the Hemogoblin backup above).
+        // Sibling Codex backup holds cua_repl (missing from the Linetap backup above).
         let sib_bak = "$codex_home/config.toml.bak.20261224-100629"
         std.sys.write_text(sib_bak, r#"[mcp_servers.cua_repl]
 command = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
@@ -431,7 +431,7 @@ enabled = true
         assert plan.warnings.is_empty()
         assert plan.patched_text.contains("model = \"gpt-6.3\"")
         assert plan.patched_text.contains("[projects.\"/tmp/new-proj\"]")
-        assert plan.patched_text.contains("[mcp_servers.hemogoblin]")
+        assert plan.patched_text.contains("[mcp_servers.linetap]")
         assert !plan.patched_text.contains("[mcp_servers.github]")
 
         let applied = apply_codex_recovery(plan, backup_dir)?
@@ -455,20 +455,20 @@ enabled = true
         assert nr.get_bool("enabled") == .Some(true)
         let assert .Some(cr) = ms.get_table("cua_repl")
         assert cr.get_bool("enabled") == .Some(true)
-        assert ms.get_table("hemogoblin").is_some()
+        assert ms.get_table("linetap").is_some()
 
         // Second recovery preview is a clean no-op.
         let plan2 = preview_codex_recovery(home, backup_dir, gw_cfg.servers.view_of())?
         assert !plan2.needs_recovery
         assert !plan2.changed
 
-        // Fallback test: no backups exist -> reconstruct missing server from hemogoblin.toml with warning.
-        let dir2 = std.r#test.TempDir.with_prefix("hemo_codex_fallback_")?
+        // Fallback test: no backups exist -> reconstruct missing server from linetap.toml with warning.
+        let dir2 = std.r#test.TempDir.with_prefix("linetap_codex_fallback_")?
         defer dir2.close_quiet()
         let home2 = "${dir2.path()}/home"
         let bdir2 = "${dir2.path()}/backups"
         std.sys.Fs.make_dir_all("$home2/.codex")?
-        std.sys.write_text("$home2/.codex/config.toml", "[mcp_servers.hemogoblin]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
+        std.sys.write_text("$home2/.codex/config.toml", "[mcp_servers.linetap]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
         let fb_servers: Vec<ServerConfig> = [
             ServerConfig {
                 id: "node_repl"
@@ -507,7 +507,7 @@ approval_mode = "prompt"
 
         // Case-insensitive present_ids prevents restoring a duplicate with different casing, and
         // backups with mismatched target_path metadata are ignored.
-        let dir3 = std.r#test.TempDir.with_prefix("hemo_codex_guards_")?
+        let dir3 = std.r#test.TempDir.with_prefix("linetap_codex_guards_")?
         defer dir3.close_quiet()
         let home3 = "${dir3.path()}/home"
         let bdir3 = "${dir3.path()}/backups"
@@ -525,7 +525,7 @@ approval_mode = "prompt"
         assert guarded_plan.restorable_server_ids.is_empty()
 
         // Priority 3 picks up bundled IDs discovered from backup marketplace sources.
-        let dir4 = std.r#test.TempDir.with_prefix("hemo_codex_mkt_merge_")?
+        let dir4 = std.r#test.TempDir.with_prefix("linetap_codex_mkt_merge_")?
         defer dir4.close_quiet()
         let home4 = "${dir4.path()}/home"
         let bdir4 = "${dir4.path()}/backups"
@@ -535,7 +535,7 @@ approval_mode = "prompt"
         std.sys.Fs.make_dir_all(mkt4)?
         std.sys.write_text("$mkt4/.mcp.json", r#"{"mcpServers":{"mkt_voice":{"command":"./voice"}}}"#)?
         let cfg4 = "$home4/.codex/config.toml"
-        std.sys.write_text(cfg4, "[mcp_servers.hemogoblin]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
+        std.sys.write_text(cfg4, "[mcp_servers.linetap]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
         std.sys.write_text(
             "$bdir4/codex-20261231T055132-000000000Z.bak",
             "[marketplaces.openai-bundled-custom]\nsource = \"${dir4.path()}/custom-bundled\"\n\n[mcp_servers.mkt_voice]\ncommand = \"custom\"\nenabled = false\n",
@@ -576,7 +576,7 @@ approval_mode = "prompt"
         assert mc_cfg.profiles[0].servers == ["github"]
 
         // Non-.codex custom CODEX_HOME config discovers bundled plugins from its parent directory.
-        let dir5 = std.r#test.TempDir.with_prefix("hemo_custom_codex_home_")?
+        let dir5 = std.r#test.TempDir.with_prefix("linetap_custom_codex_home_")?
         defer dir5.close_quiet()
         let home5 = "${dir5.path()}/home"
         let custom_codex = "${dir5.path()}/custom-codex"
@@ -614,7 +614,7 @@ approval_mode = "prompt"
         assert !empty_plan.patched_text.contains("default_home_only")
 
         // Scenario 3c: intact global Codex config + workspace .codex/config.toml + stale gateway codex_app.
-        let dir_ws = std.r#test.TempDir.with_prefix("hemo_codex_ws_rec_")?
+        let dir_ws = std.r#test.TempDir.with_prefix("linetap_codex_ws_rec_")?
         defer dir_ws.close_quiet()
         let home_ws = "${dir_ws.path()}/home"
         let bdir_ws = "${dir_ws.path()}/backups"
@@ -649,7 +649,7 @@ approval_mode = "prompt"
         assert global_plan_3c.stale_gateway_server_ids == ["codex_app"]
 
         // Scenario 4: broken global Codex config missing codex_app (with backup) + workspace .codex/config.toml.
-        std.sys.write_text(global_cfg, "[mcp_servers.hemogoblin]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
+        std.sys.write_text(global_cfg, "[mcp_servers.linetap]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
         let g_bak = "$bdir_ws/codex-20261231T070000-000000000Z.bak"
         std.sys.write_text(g_bak, "[mcp_servers.codex_app]\ncommand = \"launch_codex_app_tools_mcp\"\nenabled = false\n")?
         std.sys.write_text(
@@ -701,7 +701,7 @@ approval_mode = "prompt"
         assert p_cfg.profiles[1].servers == ["github"]
         assert p_cfg.apply_profile(.Some("mixed")).servers.len() == 1
         assert p_cfg.apply_profile(.Some("mixed")).servers[0].id == "github"
-        let p_cfg_path = "${dir_ws.path()}/hemogoblin.toml"
+        let p_cfg_path = "${dir_ws.path()}/linetap.toml"
         save_config_private(p_cfg_path, p_cfg)?
         let reloaded_p_cfg = load_config(p_cfg_path)?
         assert reloaded_p_cfg.apply_profile(.Some("restricted")).servers.is_empty()
@@ -710,7 +710,7 @@ approval_mode = "prompt"
 
 test "apply_client_sync still supports symlinked non-Codex client config files" {
     provide { std.sys.Host, ProcessMetricsSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo_cursor_symlink_")?
+        let dir = std.r#test.TempDir.with_prefix("linetap_cursor_symlink_")?
         defer dir.close_quiet()
         let home = "${dir.path()}/home"
         let dotfiles = "${dir.path()}/dotfiles"
@@ -737,18 +737,18 @@ test "Compact single-line JSON, empty objects, and CRLF line endings patch clean
     let opts = ClientSyncOptions { client: .Cursor, mode: .ConnectAndMigrate }
     let p_compact = patch_client_config_text(.Cursor, compact, "mcp.json", ["b"], opts)?
     assert (try std.json.Doc.parse(p_compact)).is_ok()
-    assert p_compact.contains("\"a\"") && !p_compact.contains("\"b\"") && p_compact.contains("\"hemogoblin\"")
+    assert p_compact.contains("\"a\"") && !p_compact.contains("\"b\"") && p_compact.contains("\"linetap\"")
 
     // Disconnect from compact JSON leaves valid strict JSON with no trailing comma!
-    let disc = patch_client_config_text(.Cursor, p_compact, "mcp.json", ["hemogoblin"], ClientSyncOptions { client: .Cursor, mode: .Disconnect })?
+    let disc = patch_client_config_text(.Cursor, p_compact, "mcp.json", ["linetap"], ClientSyncOptions { client: .Cursor, mode: .Disconnect })?
     assert (try std.json.Doc.parse(disc)).is_ok()
-    assert disc.contains("\"a\"") && !disc.contains("\"hemogoblin\"")
+    assert disc.contains("\"a\"") && !disc.contains("\"linetap\"")
 
     // Empty container `{}`
     let empty_obj = "{\n  \"mcpServers\": {}\n}\n"
     let p_empty = patch_client_config_text(.Cursor, empty_obj, "mcp.json", [], opts)?
     assert (try std.json.Doc.parse(p_empty)).is_ok()
-    assert p_empty.contains("\"hemogoblin\"")
+    assert p_empty.contains("\"linetap\"")
 
     // CRLF preservation
     let crlf = "{\r\n  \"theme\": \"dark\",\r\n  \"mcpServers\": {\r\n    \"old\": {\r\n      \"command\": \"old-bin\"\r\n    }\r\n  }\r\n}\r\n"
@@ -761,7 +761,7 @@ test "Compact single-line JSON, empty objects, and CRLF line endings patch clean
 
 test "Workspace vs Global scope guard skips repo-local entries by default and pins absolute paths on request" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("hemo_ws_guard")?
+        let dir = std.r#test.TempDir.with_prefix("linetap_ws_guard")?
         defer dir.close_quiet()
         let home = "${dir.path()}/home"
         let ws = "${dir.path()}/my-cool-repo"
@@ -808,7 +808,7 @@ test "Workspace vs Global scope guard skips repo-local entries by default and pi
         assert skip_plan.patched_text.contains("\"repo_local\"")
         assert skip_plan.patched_text.contains("\"prompt_secret\"")
         assert !skip_plan.patched_text.contains("\"linear\"")
-        assert skip_plan.patched_text.contains("\"hemogoblin\"")
+        assert skip_plan.patched_text.contains("\"linetap\"")
         let warn_text = std.text.join(skip_plan.warnings, "\n")
         assert warn_text.contains("repo_local") && warn_text.contains("my-cool-repo")
         assert warn_text.contains("prompt_secret")
@@ -839,7 +839,7 @@ test "Workspace vs Global scope guard skips repo-local entries by default and pi
 
 test "apply_client_sync creates 0600 backup, is idempotent, detects concurrent edits, and restores byte-for-byte" {
     provide { std.sys.Host, ProcessMetricsSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo_sync_e2e")?
+        let dir = std.r#test.TempDir.with_prefix("linetap_sync_e2e")?
         defer dir.close_quiet()
         let home = "${dir.path()}/home"
         let backup_dir = "${dir.path()}/backups"
@@ -868,7 +868,7 @@ test "apply_client_sync creates 0600 backup, is idempotent, detects concurrent e
         assert plan1.diff.contains("--- a/$oc_path")
         assert plan1.diff.contains("+++ b/$oc_path")
         assert plan1.diff.contains("-\"linear\"") || plan1.diff.contains("-    \"linear\"")
-        assert plan1.diff.contains("+\"hemogoblin\"") || plan1.diff.contains("+    \"hemogoblin\"")
+        assert plan1.diff.contains("+\"linetap\"") || plan1.diff.contains("+    \"linetap\"")
 
         // 2. Apply atomically writes backup (0600) + patched config (0600).
         let applied1 = apply_client_sync(plan1, backup_dir)?
@@ -921,7 +921,7 @@ test "apply_client_sync creates 0600 backup, is idempotent, detects concurrent e
 
 test "End-to-end Connect, Migrate, Stage Disabled, Status, and Restore across all 9 AI clients" {
     provide { std.sys.Host, ProcessMetricsSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo_sync_all9")?
+        let dir = std.r#test.TempDir.with_prefix("linetap_sync_all9")?
         defer dir.close_quiet()
         let home = "${dir.path()}/home"
         let backup_dir = "${dir.path()}/backups"
@@ -956,7 +956,7 @@ test "End-to-end Connect, Migrate, Stage Disabled, Status, and Restore across al
                 scope: .Global
                 mode: .ConnectAndMigrate
                 bearer_token: .Some("tok-all9")
-                launcher_path: "/Applications/Hemogoblin.app/Contents/MacOS/hemogoblin"
+                launcher_path: "/Applications/Linetap.app/Contents/MacOS/linetap"
             }
             let plan = preview_client_sync(opts, home)?
             assert plan.status == .Standalone
@@ -968,7 +968,7 @@ test "End-to-end Connect, Migrate, Stage Disabled, Status, and Restore across al
             assert applied.changed
             let assert .Some(bak) = applied.backup_path
 
-            // Stage migrated servers disabled into Hemogoblin config!
+            // Stage migrated servers disabled into Linetap config!
             let sum = stage_client_servers(mut gw_cfg, applied.migrated_servers.view_of(), .None)
             assert sum.added.len() == 1
 
@@ -994,7 +994,7 @@ test "End-to-end Connect, Migrate, Stage Disabled, Status, and Restore across al
 
 test "NotFound fresh-file creation works for JSONC and Codex TOML and respects 4-space and tab indentation" {
     provide { std.sys.Host, ProcessMetricsSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo_sync_fresh")?
+        let dir = std.r#test.TempDir.with_prefix("linetap_sync_fresh")?
         defer dir.close_quiet()
         let home = "${dir.path()}/home"
         let backup_dir = "${dir.path()}/backups"
@@ -1035,19 +1035,19 @@ test "NotFound fresh-file creation works for JSONC and Codex TOML and respects 4
         let four_sp = "{\n    \"theme\": \"dark\",\n    \"mcpServers\": {\n        \"old\": {\n            \"command\": \"old-bin\"\n        }\n    }\n}\n"
         let p4 = patch_client_config_text(.Cursor, four_sp, "mcp.json", ["old"], ClientSyncOptions { client: .Cursor })?
         assert (try std.json.Doc.parse(p4)).is_ok()
-        assert p4.contains("        \"hemogoblin\": {\n            \"url\":")
+        assert p4.contains("        \"linetap\": {\n            \"url\":")
 
         // 4. Tab-indented JSON preserves tab indentation
         let tabbed = "{\n\t\"theme\": \"dark\",\n\t\"mcpServers\": {\n\t\t\"old\": {\n\t\t\t\"command\": \"old-bin\"\n\t\t}\n\t}\n}\n"
         let pt = patch_client_config_text(.Cursor, tabbed, "mcp.json", ["old"], ClientSyncOptions { client: .Cursor })?
         assert (try std.json.Doc.parse(pt)).is_ok()
-        assert pt.contains("\t\t\"hemogoblin\": {\n\t\t\t\"url\":")
+        assert pt.contains("\t\t\"linetap\": {\n\t\t\t\"url\":")
     }
 }
 
 test "Mixed status deduplicates custom-named gateway entries, handles nested OpenCode mcp.servers, and keeps multi-backup history ordered" {
     provide { std.sys.Host, ProcessMetricsSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo_sync_mixed")?
+        let dir = std.r#test.TempDir.with_prefix("linetap_sync_mixed")?
         defer dir.close_quiet()
         let home = "${dir.path()}/home"
         let backup_dir = "${dir.path()}/backups"
@@ -1056,7 +1056,7 @@ test "Mixed status deduplicates custom-named gateway entries, handles nested Ope
 
         // 1. Mixed Cursor config with custom-named gateway entry + standalone upstream
         let cur_path = "$home/.cursor/mcp.json"
-        let v0 = "{\n  \"mcpServers\": {\n    \"my_hemo\": {\n      \"url\": \"http://127.0.0.1:7420/mcp\"\n    },\n    \"github\": {\n      \"command\": \"gh-mcp\"\n    }\n  }\n}\n"
+        let v0 = "{\n  \"mcpServers\": {\n    \"my_linetap\": {\n      \"url\": \"http://127.0.0.1:7420/mcp\"\n    },\n    \"github\": {\n      \"command\": \"gh-mcp\"\n    }\n  }\n}\n"
         std.sys.write_text(cur_path, v0)?
 
         let opts_v1 = ClientSyncOptions {
@@ -1067,8 +1067,8 @@ test "Mixed status deduplicates custom-named gateway entries, handles nested Ope
         let plan_v1 = preview_client_sync(opts_v1, home)?
         assert plan_v1.status == .Mixed
         assert plan_v1.migrated_server_ids == ["github"]
-        assert !plan_v1.patched_text.contains("\"my_hemo\"")
-        assert plan_v1.patched_text.contains("\"hemogoblin\"")
+        assert !plan_v1.patched_text.contains("\"my_linetap\"")
+        assert plan_v1.patched_text.contains("\"linetap\"")
         let app1 = apply_client_sync(plan_v1, backup_dir)?
         let assert .Some(bak1) = app1.backup_path
         let v1_disk = std.sys.Fs.read_text(cur_path)?
@@ -1110,7 +1110,7 @@ test "Mixed status deduplicates custom-named gateway entries, handles nested Ope
         assert oc_p1.status == .Standalone
         assert oc_p1.migrated_server_ids == ["docs"]
         assert oc_p1.patched_text.contains("\"servers\": {")
-        assert oc_p1.patched_text.contains("\"hemogoblin\": {")
+        assert oc_p1.patched_text.contains("\"linetap\": {")
         let _ = apply_client_sync(oc_p1, backup_dir)?
         let oc_p2 = preview_client_sync(oc_opts, home)?
         assert oc_p2.status == .Connected
@@ -1120,7 +1120,7 @@ test "Mixed status deduplicates custom-named gateway entries, handles nested Ope
 
 test "restore_client_sync rejects out-of-root backups, symlink backups, traversal, and arbitrary targets with zero disk changes" {
     provide { std.sys.Host, ProcessMetricsSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo_sync_restore_sec")?
+        let dir = std.r#test.TempDir.with_prefix("linetap_sync_restore_sec")?
         defer dir.close_quiet()
         let home = "${dir.path()}/home"
         let backup_dir = "${dir.path()}/backups"

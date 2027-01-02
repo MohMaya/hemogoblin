@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 /// Classification of OAuth 2.1 errors so callers distinguish permanent auth failures from transient errors.
 @derive(Copy, Eq, Show)
@@ -146,9 +146,9 @@ pub fn now_unix_secs() -> i64 needs { std.sys.Clock } {
 }
 
 /// Returns the default path to the owner-only OAuth token store JSON file.
-/// Honors `HEMOGOBLIN_TOKEN_FILE` when set (used for isolated tests and custom profiles).
+/// Honors `LINETAP_TOKEN_FILE` when set (used for isolated tests and custom profiles).
 pub fn default_oauth_store_path() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("HEMOGOBLIN_TOKEN_FILE") is .Some(p) && !p.trim().is_empty() {
+    if std.sys.Env.var("LINETAP_TOKEN_FILE") is .Some(p) && !p.trim().is_empty() {
         return p.trim().clone()
     }
     let home = std.sys.Env.var("HOME") ?? ""
@@ -156,9 +156,9 @@ pub fn default_oauth_store_path() -> str needs { std.sys.Env } {
         return "oauth-tokens.json"
     }
     if std.os.target() is .MacOs {
-        "$home/Library/Application Support/Hemogoblin/oauth-tokens.json"
+        "$home/Library/Application Support/Linetap/oauth-tokens.json"
     } else {
-        "$home/.config/hemogoblin/oauth-tokens.json"
+        "$home/.config/linetap/oauth-tokens.json"
     }
 }
 
@@ -2266,7 +2266,7 @@ pub fn register_oauth_client_full(
             }
             let method = oauth_pick_public_or_dcr_auth_method(as_meta)
             let dcr_req = mcp.oauth.DcrRequest {
-                client_name: "Hemogoblin MCP Gateway"
+                client_name: "Linetap MCP Gateway"
                 redirect_uris: [redirect_uri.clone()]
                 application_type: .Native
                 token_endpoint_auth_method: method
@@ -2547,12 +2547,12 @@ priv fn oauth_callback_html(server_name: str, title: str, detail: str, ok: bool)
     let esc_title = html_escape(title)
     let esc_detail = html_escape(detail)
     let tab_title = if ok {
-        "Hemogoblin — Authorization received for $esc_name"
+        "Linetap — Authorization received for $esc_name"
     } else {
-        "Hemogoblin — Could not sign in to $esc_name"
+        "Linetap — Could not sign in to $esc_name"
     }
     let pill_class = if ok { "pill ok" } else { "pill err" }
-    let pill_text = if ok { "Hemogoblin · Fresh handoff" } else { "Hemogoblin · Sign-in tripped" }
+    let pill_text = if ok { "Linetap · Authorization received" } else { "Linetap · Sign-in failed" }
     let mascot_class = if ok { "mascot-tile ok" } else { "mascot-tile err" }
     let badge_class = if ok { "badge ok" } else { "badge err" }
     let badge_svg = if ok {
@@ -2560,20 +2560,15 @@ priv fn oauth_callback_html(server_name: str, title: str, detail: str, ok: bool)
     } else {
         "<svg viewBox=\"0 0 16 16\" width=\"13\" height=\"13\" fill=\"none\" aria-hidden=\"true\"><path d=\"M8 4V8.8M8 11.6V11.8\" stroke=\"#ffffff\" stroke-width=\"2.2\" stroke-linecap=\"round\"/></svg>"
     }
-    let face_svg = if ok {
-        "<g class=\"eyes\"><circle cx=\"27.5\" cy=\"39.5\" r=\"2.1\" fill=\"#fde8e8\"/><circle cx=\"36.5\" cy=\"39.5\" r=\"2.1\" fill=\"#fde8e8\"/></g><path d=\"M28.2 44.6C29.5 46.5 34.5 46.5 35.8 44.6\" stroke=\"#fde8e8\" stroke-width=\"2.0\" stroke-linecap=\"round\" fill=\"none\"/>"
-    } else {
-        "<path d=\"M25.7 37.7L29.3 41.3M29.3 37.7L25.7 41.3M34.7 37.7L38.3 41.3M38.3 37.7L34.7 41.3\" stroke=\"#fde8e8\" stroke-width=\"2.0\" stroke-linecap=\"round\"/><path d=\"M28.6 46.2C30.2 44.8 33.8 44.8 35.4 46.2\" stroke=\"#fde8e8\" stroke-width=\"2.0\" stroke-linecap=\"round\" fill=\"none\"/>"
-    }
     let receipt_row_2 = if ok {
-        "<div class=\"row\"><span class=\"k\">This tab</span><span class=\"v\">Dismissed <span class=\"keys\" aria-label=\"Command W\"><kbd>⌘</kbd><kbd>W</kbd></span></span></div>"
+        "<div class=\"row\"><span class=\"k\">This tab</span><span class=\"v\">Close it <span class=\"keys\" aria-label=\"Command W\"><kbd>⌘</kbd><kbd>W</kbd></span></span></div>"
     } else {
-        "<div class=\"row\"><span class=\"k\">Next step</span><span class=\"v\">Retry in Hemogoblin</span></div>"
+        "<div class=\"row\"><span class=\"k\">Next step</span><span class=\"v\">Retry in Linetap</span></div>"
     }
     let foot_text = if ok {
-        "Tokens stay strictly on this Mac. This tab’s shift is over."
+        "Tokens stay strictly on this Mac. You can close this tab."
     } else {
-        "Nothing changed in your config. Close this tab and try again in Hemogoblin."
+        "Nothing changed in your config. Close this tab and try again in Linetap."
     }
     let pulse_el = if ok {
         "<span class=\"pulse\" aria-hidden=\"true\"></span>"
@@ -2618,13 +2613,15 @@ priv fn oauth_callback_html(server_name: str, title: str, detail: str, ok: bool)
     buf.push_str("</style></head><body><main class=\"card\">")
     buf.push_str("<div class=\"top\"><div class=\"mascot-wrap\">$pulse_el<div class=\"$mascot_class\">")
     buf.push_str("<svg viewBox=\"0 0 64 64\" width=\"54\" height=\"54\" fill=\"none\" aria-hidden=\"true\">")
-    buf.push_str("<path d=\"M23.8 20.6L18.0 16.5L15.5 8.2L12.6 16.4L14.8 23.5L19.0 28.8\" stroke=\"#e5615b\" stroke-width=\"2.6\" stroke-linejoin=\"miter\" stroke-miterlimit=\"6\"/>")
-    buf.push_str("<path d=\"M40.2 20.6L46.0 16.5L48.5 8.2L51.4 16.4L49.2 23.5L45.0 28.8\" stroke=\"#e5615b\" stroke-width=\"2.6\" stroke-linejoin=\"miter\" stroke-miterlimit=\"6\"/>")
-    buf.push_str("<path d=\"M32.0 6.8L47.07 32.30C48.65 34.97 49.5 38.01 49.5 41.2C49.5 50.865 41.665 58.7 32.0 58.7C22.335 58.7 14.5 50.865 14.5 41.2C14.5 38.01 15.35 34.97 16.93 32.30Z\" stroke=\"#e5615b\" stroke-width=\"2.7\" stroke-linejoin=\"miter\" stroke-miterlimit=\"6\"/>")
-    buf.push_str("<path d=\"M32.0 16.4L42.74 35.0C43.82 36.87 44.4 39.0 44.4 41.2C44.4 48.05 38.85 53.6 32.0 53.6C25.15 53.6 19.6 48.05 19.6 41.2C19.6 39.0 20.18 36.87 21.26 35.0Z\" fill=\"#451b1a\"/>")
-    buf.push_str("<path d=\"M32.0 16.4L21.26 35.0C20.18 36.87 19.6 39.0 19.6 41.2C19.6 45.2 21.45 48.75 24.4 51.0C22.7 48.1 21.6 44.8 21.6 41.2C21.6 39.3 22.1 37.5 23.05 35.85L32.0 20.2Z\" fill=\"#e5615b\"/>")
-    buf.push_str("<path d=\"M40.1 38.2C41.5 43.2 38.5 48.4 32.4 49.4C36.6 47.4 39.2 43.1 40.1 38.2Z\" fill=\"#e5615b\"/>")
-    buf.push_str("$face_svg</svg></div><span class=\"$badge_class\" aria-hidden=\"true\">$badge_svg</span></div>")
+    buf.push_str("<path d=\"M20 11L20 53\" stroke=\"#f4f5f7\" stroke-width=\"5\" stroke-linecap=\"round\"/>")
+    buf.push_str("<path d=\"M20 32L31 32Q36 32 36 27L36 20Q36 16 40 16L49 16\" stroke=\"#e5615b\" stroke-width=\"3.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+    buf.push_str("<path d=\"M20 32L49 32\" stroke=\"#e5615b\" stroke-width=\"3.4\" stroke-linecap=\"round\"/>")
+    buf.push_str("<path d=\"M20 32L31 32Q36 32 36 37L36 44Q36 48 40 48L49 48\" stroke=\"#e5615b\" stroke-width=\"3.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+    buf.push_str("<circle cx=\"20\" cy=\"32\" r=\"5.5\" fill=\"#e5615b\"/>")
+    buf.push_str("<circle cx=\"49\" cy=\"16\" r=\"3.5\" fill=\"#e5615b\"/>")
+    buf.push_str("<circle cx=\"49\" cy=\"32\" r=\"3.5\" fill=\"#e5615b\"/>")
+    buf.push_str("<circle cx=\"49\" cy=\"48\" r=\"3.5\" fill=\"#e5615b\"/>")
+    buf.push_str("</svg></div><span class=\"$badge_class\" aria-hidden=\"true\">$badge_svg</span></div>")
     buf.push_str("<div class=\"$pill_class\"><span class=\"dot\" aria-hidden=\"true\"></span>$pill_text</div></div>")
     buf.push_str("<h1>$esc_title</h1><p class=\"desc\">$esc_detail</p>")
     buf.push_str("<div class=\"receipt\"><div class=\"row\"><span class=\"k\">Service</span><span class=\"v\">$esc_name</span></div>$receipt_row_2</div>")
@@ -2679,7 +2676,7 @@ priv layer OAuthCallbackApp(
                     was_ok,
                     false,
                     st.server_name.clone(),
-                    if was_ok { "" } else { "Authorization already completed. Return to Hemogoblin." }
+                    if was_ok { "" } else { "Authorization already completed. Return to Linetap." }
                 )
             }
             let val_res = try {
@@ -2692,9 +2689,9 @@ priv layer OAuthCallbackApp(
                 }
                 .Ok(.Denied { error, .. }) => {
                     let msg = if error.error == "access_denied" {
-                        "Access wasn’t granted. Return to Hemogoblin to try again."
+                        "Access wasn’t granted. Return to Linetap to try again."
                     } else {
-                        "The provider couldn’t complete sign-in. Return to Hemogoblin to try again."
+                        "The provider couldn’t complete sign-in. Return to Linetap to try again."
                     }
                     st.result = .Some(.Err(msg.clone()))
                     (false, true, st.server_name.clone(), msg)
@@ -2711,14 +2708,14 @@ priv layer OAuthCallbackApp(
         let response = if ok {
             http.Response.ok(oauth_callback_html(
                 sname,
-                "The goblin has the keys.",
-                "Authorization received for $sname. Hemogoblin is finishing the handshake in the app — check back there to confirm it’s live.",
+                "Authorization received.",
+                "Authorization received for $sname. Linetap is finishing the handshake in the app — check back there to confirm it’s live.",
                 true
             ))
         } else {
             http.Response.text(400u16, oauth_callback_html(
                 sname,
-                "The goblin came back empty-handed.",
+                "Sign-in did not complete.",
                 err_txt,
                 false
             ))
@@ -2866,7 +2863,7 @@ pub fn run_interactive_oauth_flow(
 {
     let google_client = pre_client_id is .Some(id) && id.ends_with(".apps.googleusercontent.com")
     if google_client && (pre_client_secret ?? "").trim().is_empty() {
-        fail oauth_err("Set the Google client secret environment variable, restart Hemogoblin and sign in again.")
+        fail oauth_err("Set the Google client secret environment variable, restart Linetap and sign in again.")
     }
     let (as_meta, resource_uri, scope) = discover_oauth_metadata(endpoint_url, www_authenticate, extra_scopes)?
     if google_client && (as_meta.issuer != "https://accounts.google.com"

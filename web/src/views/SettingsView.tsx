@@ -123,7 +123,7 @@ export function SettingsView() {
       await refreshAll();
       showToast(res.message, { tone: res.moved ? 'ok' : 'neutral' });
     } catch (err) {
-      reportError(err, 'Could not move Hemogoblin to Applications.');
+      reportError(err, 'Could not move Linetap to Applications.');
     } finally {
       setBusyAction(null);
     }
@@ -153,10 +153,10 @@ export function SettingsView() {
   return (
     <div className="flex h-full flex-col overflow-hidden bg-app">
       <header
-        data-hemo-drag="true"
-        className="hemo-drag-region flex h-[52px] shrink-0 items-center justify-between border-b border-line-subtle px-6"
+        data-linetap-drag="true"
+        className="linetap-drag-region flex h-[52px] shrink-0 items-center justify-between border-b border-line-subtle px-6"
       >
-        <div className="hemo-no-drag flex items-baseline gap-2.5">
+        <div className="linetap-no-drag flex items-baseline gap-2.5">
           <h1 className="type-section text-ink">Settings</h1>
           <span className="type-meta text-ink-muted">
             {savedLabel ? (
@@ -170,13 +170,13 @@ export function SettingsView() {
           </span>
         </div>
         {bootstrap?.version && (
-          <span className="hemo-no-drag type-meta text-ink-muted tabular-nums">
+          <span className="linetap-no-drag type-meta text-ink-muted tabular-nums">
             v{bootstrap.version}
           </span>
         )}
       </header>
 
-      <div className="hemo-dot-canvas flex-1 overflow-y-auto px-6 py-5">
+      <div className="linetap-dot-canvas flex-1 overflow-y-auto px-6 py-5">
         <div className="mx-auto max-w-[680px] space-y-6">
           {/* Appearance */}
           <section aria-label="Appearance" className="space-y-2.5">
@@ -240,14 +240,14 @@ export function SettingsView() {
                   <div className="type-label font-medium text-ink">Open at login</div>
                   <div className="type-meta text-ink-muted">
                     {settings?.open_at_login_supported
-                      ? 'Start Hemogoblin quietly in the menu bar when you sign in.'
-                      : 'Install Hemogoblin in Applications to enable Open at Login.'}
+                      ? 'Start Linetap quietly in the menu bar when you sign in.'
+                      : 'Install Linetap in Applications to enable Open at Login.'}
                   </div>
                 </div>
                 <ToggleSwitch
                   checked={settings?.open_at_login ?? false}
                   disabled={!settings?.open_at_login_supported}
-                  ariaLabel="Open Hemogoblin at login"
+                  ariaLabel="Open Linetap at login"
                   onCheckedChange={(v) => void patchSettings({ open_at_login: v })}
                 />
               </div>
@@ -292,8 +292,8 @@ export function SettingsView() {
                   <div className="type-label font-medium text-ink">CLI command</div>
                   <div className="truncate font-mono type-caption text-ink-muted">
                     {bootstrap?.cli_installed
-                      ? bootstrap.cli_symlink_path ?? '~/.local/bin/hemogoblin'
-                      : 'Install hemogoblin into ~/.local/bin for stdio clients and terminal use'}
+                      ? bootstrap.cli_symlink_path ?? '~/.local/bin/linetap'
+                      : 'Install linetap into ~/.local/bin for stdio clients and terminal use'}
                   </div>
                 </div>
                 <Button
@@ -311,7 +311,7 @@ export function SettingsView() {
                 <div className="min-w-0">
                   <div className="type-label font-medium text-ink">Configuration file</div>
                   <div className="truncate font-mono type-caption text-ink-muted">
-                    {bootstrap?.config_path ?? '~/.config/hemogoblin/hemogoblin.toml'}
+                    {bootstrap?.config_path ?? '~/.config/linetap/linetap.toml'}
                   </div>
                 </div>
                 <Button
@@ -479,7 +479,7 @@ export function SettingsView() {
 
               {bootstrap?.gateway.restart_required && (
                 <div className="bg-warn-bg/60 px-4 py-2.5 type-meta text-warn">
-                  Restart Hemogoblin to bind the updated host or port. Existing sessions stay active
+                  Restart Linetap to bind the updated host or port. Existing sessions stay active
                   until restart.
                 </div>
               )}
@@ -488,7 +488,7 @@ export function SettingsView() {
                 <div>
                   <div className="type-label font-medium text-ink">Hot-reload configuration</div>
                   <div className="type-meta text-ink-muted">
-                    Watch hemogoblin.toml for external edits and sync changes automatically.
+                    Watch linetap.toml for external edits and sync changes automatically.
                   </div>
                 </div>
                 <ToggleSwitch
@@ -531,12 +531,12 @@ export function SettingsView() {
           </section>
 
           <footer className="flex items-center justify-between pt-1 pb-6 type-meta text-ink-muted">
-            <span>Hemogoblin MCP Gateway</span>
+            <span>Linetap MCP Gateway</span>
             <button
               type="button"
               onClick={() =>
                 void rpc.call('open_external', {
-                  url: 'https://github.com/mohmaya/hemogoblin',
+                  url: 'https://github.com/MohMaya/linetap',
                 })
               }
               className="inline-flex items-center gap-1 hover:text-ink"

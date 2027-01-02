@@ -23,7 +23,7 @@
 
 // argv[0] can be a bare name, or an alias chosen by a launcher. Ask the OS
 // which file is actually running before generating a command for another app.
-uint64_t hemo_executable_path(uint8_t *out, uint64_t capacity) {
+uint64_t linetap_executable_path(uint8_t *out, uint64_t capacity) {
     if (!out || capacity < 2 || capacity > UINT32_MAX) return 0;
 #ifdef __APPLE__
     uint32_t size = (uint32_t)capacity;
@@ -39,7 +39,7 @@ uint64_t hemo_executable_path(uint8_t *out, uint64_t capacity) {
 
 // Follow symlinks (Homebrew shims), skipping directories and non-executable
 // files just as a process PATH search does. No login shell is run.
-int32_t hemo_is_executable(const uint8_t *path, uint64_t len) {
+int32_t linetap_is_executable(const uint8_t *path, uint64_t len) {
     char file[PATH_MAX];
     if (!path || !len || len >= sizeof(file) || memchr(path, 0, len)) return 0;
     memcpy(file, path, len);
@@ -48,7 +48,7 @@ int32_t hemo_is_executable(const uint8_t *path, uint64_t len) {
     return stat(file, &status) == 0 && S_ISREG(status.st_mode) && access(file, X_OK) == 0;
 }
 
-static bool hemo_path_contains_entry(const char *acc, size_t acc_len, const char *seg, size_t seg_len) {
+static bool linetap_path_contains_entry(const char *acc, size_t acc_len, const char *seg, size_t seg_len) {
     if (seg_len == 0) return true;
     size_t pos = 0;
     while (pos < acc_len) {
@@ -65,14 +65,14 @@ static bool hemo_path_contains_entry(const char *acc, size_t acc_len, const char
     return false;
 }
 
-static void hemo_path_append_unique(char *acc, size_t *acc_len, size_t cap, const char *seg, size_t seg_len) {
+static void linetap_path_append_unique(char *acc, size_t *acc_len, size_t cap, const char *seg, size_t seg_len) {
     while (seg_len > 1 && seg[seg_len - 1] == '/') {
         seg_len--;
     }
     if (seg_len == 0 || memchr(seg, '\n', seg_len) != NULL || memchr(seg, '\r', seg_len) != NULL) {
         return;
     }
-    if (hemo_path_contains_entry(acc, *acc_len, seg, seg_len)) {
+    if (linetap_path_contains_entry(acc, *acc_len, seg, seg_len)) {
         return;
     }
     size_t need = (*acc_len > 0 ? 1 : 0) + seg_len;
@@ -87,7 +87,7 @@ static void hemo_path_append_unique(char *acc, size_t *acc_len, size_t cap, cons
     acc[*acc_len] = '\0';
 }
 
-static void hemo_path_merge_colon_list(char *acc, size_t *acc_len, size_t cap, const char *list, size_t list_len) {
+static void linetap_path_merge_colon_list(char *acc, size_t *acc_len, size_t cap, const char *list, size_t list_len) {
     if (!list || list_len == 0) return;
     size_t pos = 0;
     while (pos < list_len) {
@@ -96,13 +96,13 @@ static void hemo_path_merge_colon_list(char *acc, size_t *acc_len, size_t cap, c
             end++;
         }
         if (end > pos) {
-            hemo_path_append_unique(acc, acc_len, cap, list + pos, end - pos);
+            linetap_path_append_unique(acc, acc_len, cap, list + pos, end - pos);
         }
         pos = (end < list_len) ? (end + 1) : list_len;
     }
 }
 
-static int64_t hemo_monotonic_ms(void) {
+static int64_t linetap_monotonic_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return 0;
@@ -110,7 +110,7 @@ static int64_t hemo_monotonic_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
 }
 
-static size_t hemo_probe_login_shell_path(char *dst, size_t dst_cap, uint32_t timeout_ms) {
+static size_t linetap_probe_login_shell_path(char *dst, size_t dst_cap, uint32_t timeout_ms) {
     if (timeout_ms == 0 || dst_cap < 2) {
         return 0;
     }
@@ -156,7 +156,7 @@ static size_t hemo_probe_login_shell_path(char *dst, size_t dst_cap, uint32_t ti
         close(pipefd[0]);
         close(pipefd[1]);
 
-        const char *cmd = "printf '__HEMO_PATH_BEGIN__%s__HEMO_PATH_END__' \"$PATH\"";
+        const char *cmd = "printf '__LINETAP_PATH_BEGIN__%s__LINETAP_PATH_END__' \"$PATH\"";
         char *const argv[] = { (char *)shell, "-ilc", (char *)cmd, NULL };
         execv(shell, argv);
         _exit(127);
@@ -170,11 +170,11 @@ static size_t hemo_probe_login_shell_path(char *dst, size_t dst_cap, uint32_t ti
 
     char raw[16384];
     size_t raw_len = 0;
-    int64_t deadline = hemo_monotonic_ms() + (int64_t)timeout_ms;
+    int64_t deadline = linetap_monotonic_ms() + (int64_t)timeout_ms;
     bool timed_out = false;
 
     for (;;) {
-        int64_t now = hemo_monotonic_ms();
+        int64_t now = linetap_monotonic_ms();
         int64_t rem = deadline - now;
         if (rem <= 0) {
             timed_out = true;
@@ -223,8 +223,8 @@ done_reading:
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
 
     raw[raw_len] = '\0';
-    const char *start_marker = "__HEMO_PATH_BEGIN__";
-    const char *end_marker = "__HEMO_PATH_END__";
+    const char *start_marker = "__LINETAP_PATH_BEGIN__";
+    const char *end_marker = "__LINETAP_PATH_END__";
     const char *s = strstr(raw, start_marker);
     if (!s) return 0;
     s += strlen(start_marker);
@@ -240,40 +240,40 @@ done_reading:
     return len;
 }
 
-static pthread_mutex_t g_hemo_login_path_mu = PTHREAD_MUTEX_INITIALIZER;
-static bool g_hemo_login_path_cached = false;
-static char g_hemo_login_path_buf[16384];
-static size_t g_hemo_login_path_len = 0;
+static pthread_mutex_t g_linetap_login_path_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool g_linetap_login_path_cached = false;
+static char g_linetap_login_path_buf[16384];
+static size_t g_linetap_login_path_len = 0;
 
-static size_t hemo_get_cached_login_shell_path(char *dst, size_t dst_cap, uint32_t timeout_ms) {
+static size_t linetap_get_cached_login_shell_path(char *dst, size_t dst_cap, uint32_t timeout_ms) {
     if (timeout_ms == 0 || dst_cap < 2) {
         return 0;
     }
-    pthread_mutex_lock(&g_hemo_login_path_mu);
-    if (!g_hemo_login_path_cached) {
-        g_hemo_login_path_len = hemo_probe_login_shell_path(
-            g_hemo_login_path_buf,
-            sizeof(g_hemo_login_path_buf),
+    pthread_mutex_lock(&g_linetap_login_path_mu);
+    if (!g_linetap_login_path_cached) {
+        g_linetap_login_path_len = linetap_probe_login_shell_path(
+            g_linetap_login_path_buf,
+            sizeof(g_linetap_login_path_buf),
             timeout_ms
         );
-        g_hemo_login_path_cached = true;
+        g_linetap_login_path_cached = true;
     }
-    size_t len = g_hemo_login_path_len;
+    size_t len = g_linetap_login_path_len;
     if (len >= dst_cap) {
         len = dst_cap - 1;
     }
     if (len > 0) {
-        memcpy(dst, g_hemo_login_path_buf, len);
+        memcpy(dst, g_linetap_login_path_buf, len);
     }
     dst[len] = '\0';
-    pthread_mutex_unlock(&g_hemo_login_path_mu);
+    pthread_mutex_unlock(&g_linetap_login_path_mu);
     return len;
 }
 
 // Resolves the user's login-shell PATH (with `timeout_ms` timeout; pass 0 to skip shell probe)
 // and merges standard macOS/Linux developer tool directories without duplicates.
 // Returns the number of bytes written to `out` (0 on invalid buffer).
-uint64_t hemo_resolve_login_shell_path(uint8_t *out, uint64_t capacity, uint32_t timeout_ms) {
+uint64_t linetap_resolve_login_shell_path(uint8_t *out, uint64_t capacity, uint32_t timeout_ms) {
     if (!out || capacity < 2) return 0;
     size_t cap = (capacity > 65536) ? 65536 : (size_t)capacity;
     char *acc = (char *)malloc(cap);
@@ -284,16 +284,16 @@ uint64_t hemo_resolve_login_shell_path(uint8_t *out, uint64_t capacity, uint32_t
     // 1. Login-shell PATH (cached once per process when timeout_ms > 0).
     if (timeout_ms > 0) {
         char shell_path[16384];
-        size_t slen = hemo_get_cached_login_shell_path(shell_path, sizeof(shell_path), timeout_ms);
+        size_t slen = linetap_get_cached_login_shell_path(shell_path, sizeof(shell_path), timeout_ms);
         if (slen > 0) {
-            hemo_path_merge_colon_list(acc, &acc_len, cap, shell_path, slen);
+            linetap_path_merge_colon_list(acc, &acc_len, cap, shell_path, slen);
         }
     }
 
     // 2. Current process PATH.
     const char *cur_path = getenv("PATH");
     if (cur_path) {
-        hemo_path_merge_colon_list(acc, &acc_len, cap, cur_path, strlen(cur_path));
+        linetap_path_merge_colon_list(acc, &acc_len, cap, cur_path, strlen(cur_path));
     }
 
     // 3. Standard user shims and package manager directories.
@@ -312,7 +312,7 @@ uint64_t hemo_resolve_login_shell_path(uint8_t *out, uint64_t capacity, uint32_t
             char dir_buf[PATH_MAX];
             int n = snprintf(dir_buf, sizeof(dir_buf), "%s/%s", home, home_dirs[i]);
             if (n > 0 && (size_t)n < sizeof(dir_buf)) {
-                hemo_path_append_unique(acc, &acc_len, cap, dir_buf, (size_t)n);
+                linetap_path_append_unique(acc, &acc_len, cap, dir_buf, (size_t)n);
             }
         }
     }
@@ -328,7 +328,7 @@ uint64_t hemo_resolve_login_shell_path(uint8_t *out, uint64_t capacity, uint32_t
         "/sbin",
     };
     for (size_t i = 0; i < sizeof(sys_dirs) / sizeof(sys_dirs[0]); i++) {
-        hemo_path_append_unique(acc, &acc_len, cap, sys_dirs[i], strlen(sys_dirs[i]));
+        linetap_path_append_unique(acc, &acc_len, cap, sys_dirs[i], strlen(sys_dirs[i]));
     }
 
     memcpy(out, acc, acc_len);
@@ -336,7 +336,7 @@ uint64_t hemo_resolve_login_shell_path(uint8_t *out, uint64_t capacity, uint32_t
     return (uint64_t)acc_len;
 }
 
-static int hemo_mkdir_parents_0755(const char *path) {
+static int linetap_mkdir_parents_0755(const char *path) {
     char buf[PATH_MAX];
     const char *slash = strrchr(path, '/');
     if (!slash || slash == path) return 0;
@@ -359,7 +359,7 @@ static int hemo_mkdir_parents_0755(const char *path) {
 // Atomically installs a symlink at `link_path` pointing to `target`.
 // If `link_path` already exists as a non-symlink file and `force == 0`, returns -2.
 // Returns 0 on success, -1 on IO error, -2 if blocked by existing regular file.
-int32_t hemo_install_cli_symlink(
+int32_t linetap_install_cli_symlink(
     const uint8_t *target,
     size_t target_len,
     const uint8_t *link_path,
@@ -380,7 +380,7 @@ int32_t hemo_install_cli_symlink(
     memcpy(dst, link_path, link_path_len);
     dst[link_path_len] = '\0';
 
-    if (hemo_mkdir_parents_0755(dst) != 0) {
+    if (linetap_mkdir_parents_0755(dst) != 0) {
         return -1;
     }
 

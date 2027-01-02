@@ -28,7 +28,7 @@ import type {
 } from '../types/protocol';
 import { RpcClientError } from '../types/protocol';
 
-const THEME_STORAGE_KEY = 'hemo.theme';
+const THEME_STORAGE_KEY = 'linetap.theme';
 
 export interface ToastItem {
   readonly id: number;
@@ -299,7 +299,7 @@ export function AppStoreProvider(props: { readonly children: ReactNode; readonly
       }
     } catch (err) {
       const message =
-        err instanceof Error ? err.message : 'Unable to reach Hemogoblin gateway control plane.';
+        err instanceof Error ? err.message : 'Unable to reach Linetap gateway control plane.';
       setInitialError(message);
     } finally {
       setLoading(false);

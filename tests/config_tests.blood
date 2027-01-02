@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 test "TOML config round-trips stdio and http servers with filters" {
     let input = r#"
@@ -72,7 +72,7 @@ X-Tenant = "acme"
 test "JSON config round-trips cleanly" {
     let cfg = GatewayConfig {}
     cfg.gateway.debug = true
-    cfg.gateway.debug_log = .Some("/tmp/hemo-json.jsonl")
+    cfg.gateway.debug_log = .Some("/tmp/linetap-json.jsonl")
     cfg.gateway.debug_capacity = 128u64
     let env: Map<str, str> = Map.new()
     env.insert("FOO", "bar")
@@ -86,7 +86,7 @@ test "JSON config round-trips cleanly" {
     let json = encode_json(cfg)
     let parsed = parse_json(json)?
     assert parsed.gateway.debug
-    assert parsed.gateway.debug_log == .Some("/tmp/hemo-json.jsonl")
+    assert parsed.gateway.debug_log == .Some("/tmp/linetap-json.jsonl")
     assert parsed.gateway.debug_capacity == 128u64
     assert parsed.servers.len() == 1
     assert parsed.servers[0].id == "alpha"
@@ -158,8 +158,8 @@ url = "https://example.com/mcp"
 
 test "expand_env_vars_with resolves set variables and keeps unset placeholders" {
     provide { std.sys.Env.Test } {
-        std.sys.Env.TestControl.set("HEMO_TOKEN", "s3cr3t")
-        assert expand_env_vars_with(r"Bearer ${HEMO_TOKEN} / ${MISSING_VAR}", snapshot_env()) == r"Bearer s3cr3t / ${MISSING_VAR}"
+        std.sys.Env.TestControl.set("LINETAP_TOKEN", "s3cr3t")
+        assert expand_env_vars_with(r"Bearer ${LINETAP_TOKEN} / ${MISSING_VAR}", snapshot_env()) == r"Bearer s3cr3t / ${MISSING_VAR}"
     }
 }
 
@@ -294,7 +294,7 @@ open_at_login_prompted = true
 name = "Linear"
 transport = "http"
 url = "https://mcp.linear.app/mcp"
-oauth_client_metadata_url = "https://hemogoblin.dev/client-metadata.json"
+oauth_client_metadata_url = "https://linetap.dev/client-metadata.json"
 oauth_redirect_port = 8765
 
 [servers.fs]
@@ -321,7 +321,7 @@ servers = ["fs"]
     assert cfg.gateway.auth_token_required
     assert cfg.gateway.hide_dock_when_closed
     assert cfg.gateway.open_at_login_prompted
-    assert cfg.servers[0].oauth_client_metadata_url == .Some("https://hemogoblin.dev/client-metadata.json")
+    assert cfg.servers[0].oauth_client_metadata_url == .Some("https://linetap.dev/client-metadata.json")
     assert cfg.servers[0].oauth_redirect_port == .Some(8765u16)
     assert cfg.profiles.len() == 2u64
     assert cfg.profiles[0].name == "work"
@@ -338,7 +338,7 @@ servers = ["fs"]
     let reparsed_json = parse_json(encode_json(cfg))?
     assert reparsed_json.default_profile == .Some("work")
     assert reparsed_json.profiles.len() == 2u64
-    assert reparsed_json.servers[0].oauth_client_metadata_url == .Some("https://hemogoblin.dev/client-metadata.json")
+    assert reparsed_json.servers[0].oauth_client_metadata_url == .Some("https://linetap.dev/client-metadata.json")
 
     // Profile projection filters servers and merges tool restrictions.
     let proj = cfg.apply_profile(.Some("work"))
@@ -400,9 +400,9 @@ servers = ["linear"]
 
 test "save_config_private writes 0600 with .bak backup and 0600 lockfile" {
     provide { std.sys.Host, ProcessMetricsSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-cfg-priv")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-cfg-priv")?
         defer dir.close_quiet()
-        let path = "${dir.path()}/hemogoblin.toml"
+        let path = "${dir.path()}/linetap.toml"
         let cfg1 = GatewayConfig.default()
         cfg1.gateway.port = 7421u16
         save_config_private(path, cfg1)?

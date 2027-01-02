@@ -1,7 +1,7 @@
-namespace hemogoblin
+namespace linetap
 
-pub const VERSION: str = "0.1.1"
-pub const DEFAULT_CONFIG_PATH: str = "hemogoblin.toml"
+pub const VERSION: str = "0.2.0"
+pub const DEFAULT_CONFIG_PATH: str = "linetap.toml"
 
 /// Parsed CLI command, positional arguments, and global/command options.
 @derive(Eq, Show)
@@ -34,11 +34,11 @@ pub struct CliParsedArgs {
 }
 
 priv fn cli_help_text() -> str {
-    r#"Hemogoblin — One gateway for all your AI tools.
+    r#"Linetap — One gateway for all your AI tools.
 An open-source, lightweight MCP gateway written in Blood.
 
 USAGE:
-  hemogoblin [OPTIONS] [COMMAND] [ARGS...]
+  linetap [OPTIONS] [COMMAND] [ARGS...]
 
 COMMANDS:
   ui           Launch the native desktop UI + HTTP gateway (default)
@@ -52,8 +52,8 @@ COMMANDS:
   import       Import MCP servers from OpenCode, Claude, Cursor, VS Code, Codex, Windsurf, Zed, Antigravity
   auth         Manage OAuth 2.1 authentication (status | login <id> | logout <id>)
   inspect      Show configured servers and RSS without starting them (add --connect to probe)
-  init         Write a starter hemogoblin.toml configuration file
-  install-cli  Install ~/.local/bin/hemogoblin symlink pointing to this executable
+  init         Write a starter linetap.toml configuration file
+  install-cli  Install ~/.local/bin/linetap symlink pointing to this executable
 
 GLOBAL OPTIONS (accepted before or after subcommand; --flag=value supported):
   --config PATH     Config file path (.toml or .json)
@@ -64,8 +64,8 @@ GLOBAL OPTIONS (accepted before or after subcommand; --flag=value supported):
   --require-auth    Require Authorization: Bearer <token> even on loopback HTTP
   --standalone      Run `stdio` as an isolated in-process gateway instead of bridging to the daemon
   --json            Emit machine-readable JSON output
-  --debug           Enable detailed structured logging & profiling (or HEMOGOBLIN_DEBUG=1)
-  --debug-log PATH  Append NDJSON debug events to PATH (or HEMOGOBLIN_DEBUG_LOG=PATH)
+  --debug           Enable detailed structured logging & profiling (or LINETAP_DEBUG=1)
+  --debug-log PATH  Append NDJSON debug events to PATH (or LINETAP_DEBUG_LOG=PATH)
   --no-browser      With auth login, print a link to open in your preferred browser profile
   --connect         With inspect, start enabled servers and report tools, tokens, and errors
   --from SOURCE     Import source: auto | opencode | claude | cursor | vscode | codex | windsurf | zed | antigravity
@@ -215,21 +215,21 @@ pub fn resolve_default_config_path() -> str needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? ""
     if !home.is_empty() {
         if std.os.target() is .MacOs {
-            let mac_path = "$home/Library/Application Support/Hemogoblin/hemogoblin.toml"
+            let mac_path = "$home/Library/Application Support/Linetap/linetap.toml"
             if std.sys.Fs.exists(mac_path) ?? false {
                 return mac_path
             }
         }
-        let xdg_path = "$home/.config/hemogoblin/hemogoblin.toml"
+        let xdg_path = "$home/.config/linetap/linetap.toml"
         if std.sys.Fs.exists(xdg_path) ?? false {
             return xdg_path
         }
     }
     if home.is_empty() { return DEFAULT_CONFIG_PATH }
     if std.os.target() is .MacOs {
-        "$home/Library/Application Support/Hemogoblin/hemogoblin.toml"
+        "$home/Library/Application Support/Linetap/linetap.toml"
     } else {
-        "$home/.config/hemogoblin/hemogoblin.toml"
+        "$home/.config/linetap/linetap.toml"
     }
 }
 
@@ -248,19 +248,19 @@ priv fn cli_self_executable() -> str needs { ProcessMetricsSys, std.sys.Fs, std.
         }
     }
     if std.os.argv0_bytes() is .Some(bytes) {
-        let prog = bytes.to_str() ?? "hemogoblin"
+        let prog = bytes.to_str() ?? "linetap"
         if prog.contains("/") {
             return std.sys.Fs.resolve(prog) ?? prog
         }
     }
-    "hemogoblin"
+    "linetap"
 }
 
 /// Missing and unreadable are distinct. Never offer to save defaults over a broken file.
 pub fn load_or_default_config(path: str) -> Option<GatewayConfig> needs { std.sys.Fs, std.sys.Stdio } {
     let exists = std.sys.Fs.exists(path) catch {
         std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln("hemogoblin: cannot check '$path' ($kind)")
+            std.sys.Stdio.eprintln("linetap: cannot check '$path' ($kind)")
             return .None
         }
     }
@@ -268,12 +268,12 @@ pub fn load_or_default_config(path: str) -> Option<GatewayConfig> needs { std.sy
     match try load_config_with_warnings(path) {
         .Ok((cfg, warnings)) => {
             for w in warnings {
-                std.sys.Stdio.eprintln("hemogoblin: warning in '$path': $w")
+                std.sys.Stdio.eprintln("linetap: warning in '$path': $w")
             }
             .Some(cfg)
         }
         .Err(e) => {
-            std.sys.Stdio.eprintln("hemogoblin: cannot load '$path': ${e.message}")
+            std.sys.Stdio.eprintln("linetap: cannot load '$path': ${e.message}")
             .None
         }
     }
@@ -295,29 +295,29 @@ priv fn cli_launch_options(parsed: CliParsedArgs) -> LaunchOptions needs { std.s
         opts.host = .Some(h.clone())
     }
     opts.port = cli_parse_port(parsed.port_raw)
-    if parsed.debug || cli_env_truthy("HEMOGOBLIN_DEBUG") {
+    if parsed.debug || cli_env_truthy("LINETAP_DEBUG") {
         opts.debug = true
     }
     if parsed.debug_log is .Some(dl) && !dl.trim().is_empty() {
         opts.debug_log = .Some(dl.clone())
         opts.debug = true
-    } else if std.sys.Env.var("HEMOGOBLIN_DEBUG_LOG") is .Some(dl) && !dl.trim().is_empty() {
+    } else if std.sys.Env.var("LINETAP_DEBUG_LOG") is .Some(dl) && !dl.trim().is_empty() {
         opts.debug_log = .Some(dl)
     }
     opts
 }
 
 priv fn cli_explicit_bearer_token(cfg_path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Random, ProcessMetricsSys, DaemonIpcSys } {
-    if std.sys.Env.var("HEMOGOBLIN_AUTH_TOKEN") is .Some(t) && !t.trim().is_empty() {
+    if std.sys.Env.var("LINETAP_AUTH_TOKEN") is .Some(t) && !t.trim().is_empty() {
         return .Some(t.trim().clone())
     }
     if keychain_is_available() {
         let acct = "gateway-token:${config_dir_for(cfg_path)}"
-        if keychain_load_secret("com.mohmaya.hemogoblin", acct) is .Some(kt) && !kt.trim().is_empty() {
+        if keychain_load_secret("com.mohmaya.linetap", acct) is .Some(kt) && !kt.trim().is_empty() {
             return .Some(kt.trim().clone())
         }
         if load_or_create_gateway_token(gateway_token_path_for(cfg_path), true) is .Some(ft) {
-            let _ = keychain_store_secret("com.mohmaya.hemogoblin", acct, ft)
+            let _ = keychain_store_secret("com.mohmaya.linetap", acct, ft)
             return .Some(ft)
         }
     }
@@ -407,7 +407,7 @@ priv fn cli_waits_for_initial_connect(line: str) -> bool {
     }
 }
 
-/// Handles one bridged `hemogoblin stdio` MCP JSON-RPC session over `daemon.sock`.
+/// Handles one bridged `linetap stdio` MCP JSON-RPC session over `daemon.sock`.
 priv fn cli_serve_unix_mcp_session(
     eng: GatewayEngine,
     client_fd: i32,
@@ -418,7 +418,7 @@ priv fn cli_serve_unix_mcp_session(
 ) needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys, DaemonIpcSys } {
     let _ = active_stdio.with { a => a.fetch_add(1u64, .AcqRel) }
     let init_res = std.sync.Shared.with_mutex(eng.state) { mut st =>
-        let sess_cfg = mcp.Session.Config.new("hemogoblin", VERSION.clone())
+        let sess_cfg = mcp.Session.Config.new("linetap", VERSION.clone())
         sess_cfg.max_message_bytes = st.config.gateway.max_message_bytes
         sess_cfg.tool_changes = .Notify
         sess_cfg.resource_changes = .Notify
@@ -846,14 +846,14 @@ priv fn cli_run_daemon_ipc_server(
 priv fn cmd_init(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ProcessMetricsSys } {
     let out_path = parsed.out ?? (parsed.config ?? resolve_default_config_path())
     if (std.sys.Fs.exists(out_path) ?? false) && !parsed.overwrite {
-        std.sys.Stdio.eprintln("hemogoblin init: '$out_path' already exists (pass --overwrite to replace)")
+        std.sys.Stdio.eprintln("linetap init: '$out_path' already exists (pass --overwrite to replace)")
         return 1u8
     }
     if (try std.path.parent(out_path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
         let _ = try std.sys.Fs.make_dir_all(parent)
     }
     if !write_private_file(out_path, starter_toml()) {
-        std.sys.Stdio.eprintln("hemogoblin init: failed to write '$out_path'")
+        std.sys.Stdio.eprintln("linetap init: failed to write '$out_path'")
         return 1u8
     }
     if parsed.json {
@@ -878,12 +878,12 @@ priv fn cmd_import(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs,
     if parsed.file is .Some(fp) {
         let src_opt = cli_parse_import_source_flag(from_raw)
         let .Some(src) = src_opt else {
-            std.sys.Stdio.eprintln("hemogoblin import: --file requires --from opencode|claude|cursor|vscode|antigravity")
+            std.sys.Stdio.eprintln("linetap import: --file requires --from opencode|claude|cursor|vscode|antigravity")
             return 2u8
         }
         let text_opt: Option<str> = try std.sys.Fs.read_text(fp)
         let .Some(text) = text_opt else {
-            std.sys.Stdio.eprintln("hemogoblin import: failed to read '$fp'")
+            std.sys.Stdio.eprintln("linetap import: failed to read '$fp'")
             return 1u8
         }
         results.push(parse_import_json(src, text, fp))
@@ -891,7 +891,7 @@ priv fn cmd_import(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs,
         results = discover_client_configs()
     } else {
         let .Some(want_src) = cli_parse_import_source_flag(from_raw) else {
-            std.sys.Stdio.eprintln("hemogoblin import: unknown source '$from_raw'")
+            std.sys.Stdio.eprintln("linetap import: unknown source '$from_raw'")
             return 2u8
         }
         for r in discover_client_configs() {
@@ -952,7 +952,7 @@ priv fn cmd_import(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs,
             0u8
         }
         .Err(e) => {
-            std.sys.Stdio.eprintln("hemogoblin import: ${e.message}")
+            std.sys.Stdio.eprintln("linetap import: ${e.message}")
             1u8
         }
     }
@@ -1035,12 +1035,12 @@ priv fn cmd_auth(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, s
 
     if action == "refresh" {
         if parsed.positionals.len() < 3u64 {
-            std.sys.Stdio.eprintln("usage: hemogoblin auth refresh <server-id>")
+            std.sys.Stdio.eprintln("usage: linetap auth refresh <server-id>")
             return 2u8
         }
         let sid = parsed.positionals[2].clone()
         let .Some(rec) = records.get_view(sid) else {
-            std.sys.Stdio.eprintln("hemogoblin auth refresh: no stored OAuth token for '$sid'")
+            std.sys.Stdio.eprintln("linetap auth refresh: no stored OAuth token for '$sid'")
             return 1u8
         }
         let refresh_url: Option<str> = .None
@@ -1067,7 +1067,7 @@ priv fn cmd_auth(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, s
                 return 0u8
             }
             .Err(oe) => {
-                std.sys.Stdio.eprintln("hemogoblin auth refresh: ${oe.message}")
+                std.sys.Stdio.eprintln("linetap auth refresh: ${oe.message}")
                 return 1u8
             }
         }
@@ -1075,7 +1075,7 @@ priv fn cmd_auth(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, s
 
     if action == "logout" {
         if parsed.positionals.len() < 3u64 {
-            std.sys.Stdio.eprintln("usage: hemogoblin auth logout <server-id>")
+            std.sys.Stdio.eprintln("usage: linetap auth logout <server-id>")
             return 2u8
         }
         let sid = parsed.positionals[2].clone()
@@ -1086,7 +1086,7 @@ priv fn cmd_auth(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, s
                 return 0u8
             }
             .Err(e) => {
-                std.sys.Stdio.eprintln("hemogoblin auth logout: ${e.message}")
+                std.sys.Stdio.eprintln("linetap auth logout: ${e.message}")
                 return 1u8
             }
         }
@@ -1094,7 +1094,7 @@ priv fn cmd_auth(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, s
 
     let target_id = if action == "login" {
         if parsed.positionals.len() < 3u64 {
-            std.sys.Stdio.eprintln("usage: hemogoblin auth login <server-id>")
+            std.sys.Stdio.eprintln("usage: linetap auth login <server-id>")
             return 2u8
         }
         parsed.positionals[2].clone()
@@ -1110,11 +1110,11 @@ priv fn cmd_auth(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, s
         }
     }
     let .Some(srv) = srv_opt else {
-        std.sys.Stdio.eprintln("hemogoblin auth: server '$target_id' not found in $cfg_path")
+        std.sys.Stdio.eprintln("linetap auth: server '$target_id' not found in $cfg_path")
         return 1u8
     }
     let .Http { url, oauth_client_id, oauth_client_secret_env, oauth_scopes, .. } = srv.transport else {
-        std.sys.Stdio.eprintln("hemogoblin auth: server '$target_id' is not a Streamable HTTP server")
+        std.sys.Stdio.eprintln("linetap auth: server '$target_id' is not a Streamable HTTP server")
         return 1u8
     }
     let pre_secret: Option<str> = match oauth_client_secret_env {
@@ -1198,19 +1198,19 @@ priv fn cmd_auth(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, s
                         return 1u8
                     }
                     if !verified {
-                        std.sys.Stdio.eprintln("Sign-in saved, but '$target_id' did not connect. Check the server in Hemogoblin and retry.")
+                        std.sys.Stdio.eprintln("Sign-in saved, but '$target_id' did not connect. Check the server in Linetap and retry.")
                         return 1u8
                     }
                     0u8
                 }
                 .Err(e) => {
-                    std.sys.Stdio.eprintln("hemogoblin auth: failed to save token: ${e.message}")
+                    std.sys.Stdio.eprintln("linetap auth: failed to save token: ${e.message}")
                     1u8
                 }
             }
         }
         .Err(oe) => {
-            std.sys.Stdio.eprintln("hemogoblin auth: ${oe.message}")
+            std.sys.Stdio.eprintln("linetap auth: ${oe.message}")
             1u8
         }
     }
@@ -1218,7 +1218,7 @@ priv fn cmd_auth(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, s
 
 priv fn cmd_inspect(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Stdio, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     let cfg_path = parsed.config ?? resolve_default_config_path()
-    let load_sp = DebugSpan.begin(parsed.debug || cli_env_truthy("HEMOGOBLIN_DEBUG"))
+    let load_sp = DebugSpan.begin(parsed.debug || cli_env_truthy("LINETAP_DEBUG"))
     let .Some(cfg) = load_or_default_config(cfg_path) else { return 1u8 }
     let path_opt = Option.Some(cfg_path.clone())
     let load_smp = load_sp.finish()
@@ -1226,7 +1226,7 @@ priv fn cmd_inspect(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
     let init_sp = DebugSpan.begin(cfg.gateway.debug)
     let eng_res = try GatewayEngine.new(move cfg, path_opt)
     let .Ok(eng) = move eng_res else {
-        std.sys.Stdio.eprintln("hemogoblin inspect: failed to initialize engine")
+        std.sys.Stdio.eprintln("linetap inspect: failed to initialize engine")
         return 1u8
     }
     defer eng.release()
@@ -1257,7 +1257,7 @@ priv fn cmd_inspect(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
         return if failed { 1u8 } else { 0u8 }
     }
 
-    let out = "Hemogoblin v$VERSION\n"
+    let out = "Linetap v$VERSION\n"
     out.push("Endpoint: ${snap.client_url()}\n")
     out.push("Gateway RSS: ${format_rss_kb(snap.gateway_rss_kb)}\n")
     out.push("Servers: ${snap.config.servers.len()}\n")
@@ -1303,7 +1303,7 @@ priv fn cmd_inspect(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
     if eng.is_debug_enabled() {
         std.sys.Stdio.eprintln("Peak RSS: ${format_rss_kb(snap.peak_rss_kb)}")
         eng.flush_debug_sink()
-        std.sys.Stdio.eprintln("[hemo:debug:profile] ${build_debug_profile_json(eng.debug_snapshot())}")
+        std.sys.Stdio.eprintln("[linetap:debug:profile] ${build_debug_profile_json(eng.debug_snapshot())}")
     }
     if failed { 1u8 } else { 0u8 }
 }
@@ -1323,7 +1323,7 @@ priv fn cmd_status(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs,
         if (try std.json.Doc.parse(reply)) is .Ok(doc) {
             let root = doc.root()
             let rpid = match root.get("pid") { .Some(v) => v.as_i64() ?? pid.to_i64(), .None => pid.to_i64() }
-            let out = "Hemogoblin daemon: running (pid $rpid)\n"
+            let out = "Linetap daemon: running (pid $rpid)\n"
             out.push("Config: $cfg_path\n")
             out.push("Socket: $sock_path\n")
             if root.get("status") is .Some(st) && st.is_object() {
@@ -1364,7 +1364,7 @@ priv fn cmd_status(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs,
         buf.push_str("}\n")
         let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")
     } else {
-        let _ = try std.sys.Stdio.write_out("Hemogoblin daemon: stopped\nConfig: $cfg_path\nSocket: $sock_path\n")
+        let _ = try std.sys.Stdio.write_out("Linetap daemon: stopped\nConfig: $cfg_path\nSocket: $sock_path\n")
     }
     0u8
 }
@@ -1445,17 +1445,17 @@ priv fn cmd_doctor(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs,
         checks.push(("daemon", true, "stopped ($sock_path)"))
     }
 
-    // 4. CLI symlink check (~/.local/bin/hemogoblin).
+    // 4. CLI symlink check (~/.local/bin/linetap).
     let self_exe = cli_self_executable()
     let home = std.sys.Env.var("HOME") ?? ""
     if !home.is_empty() {
-        let link_path = "$home/.local/bin/hemogoblin"
+        let link_path = "$home/.local/bin/linetap"
         if std.sys.Fs.exists(link_path) ?? false {
             match try std.sys.Fs.read_link(link_path) {
                 .Ok(target) => {
                     let same = (std.sys.Fs.resolve(target) ?? target.clone()) == self_exe
                     checks.push(("cli_symlink", same, if same { "$link_path -> $target" } else { "$link_path points to $target (current: $self_exe)" }))
-                    if !same { issues.push("CLI symlink points to different binary ($target); run 'hemogoblin install-cli'") }
+                    if !same { issues.push("CLI symlink points to different binary ($target); run 'linetap install-cli'") }
                 }
                 .Err(_) => {
                     checks.push(("cli_symlink", false, "$link_path is not a symlink"))
@@ -1463,7 +1463,7 @@ priv fn cmd_doctor(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs,
                 }
             }
         } else {
-            checks.push(("cli_symlink", true, "not installed (optional: run 'hemogoblin install-cli')"))
+            checks.push(("cli_symlink", true, "not installed (optional: run 'linetap install-cli')"))
         }
     }
 
@@ -1495,10 +1495,10 @@ priv fn cmd_doctor(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs,
         if c.client == .Codex && c.found {
             codex_found = true
         }
-        if c.has_hemogoblin && !c.servers.is_empty() {
+        if c.has_linetap && !c.servers.is_empty() {
             mixed_count = mixed_count + 1u64
-            issues.push("client ${c.client.label()} has both Hemogoblin and ${c.servers.len()} standalone server(s) (duplicate servers)")
-        } else if c.has_hemogoblin {
+            issues.push("client ${c.client.label()} has both Linetap and ${c.servers.len()} standalone server(s) (duplicate servers)")
+        } else if c.has_linetap {
             connected_count = connected_count + 1u64
         }
     }
@@ -1524,11 +1524,11 @@ priv fn cmd_doctor(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs,
                     parts.push("missing in config: ${std.text.join(rec.restorable_server_ids, ", ")}")
                 }
                 if !rec.stale_gateway_server_ids.is_empty() {
-                    parts.push("stale in Hemogoblin: ${std.text.join(rec.stale_gateway_server_ids, ", ")}")
+                    parts.push("stale in Linetap: ${std.text.join(rec.stale_gateway_server_ids, ", ")}")
                 }
                 let detail = std.text.join(parts, "; ")
                 checks.push(("codex_managed_mcp", false, detail.clone()))
-                issues.push("Codex built-in MCP servers need recovery ($detail); run 'hemogoblin clients recover codex --write'")
+                issues.push("Codex built-in MCP servers need recovery ($detail); run 'linetap clients recover codex --write'")
             } else if global_codex_found || codex_found {
                 checks.push(("codex_managed_mcp", true, "Codex built-in MCP servers intact"))
             }
@@ -1561,7 +1561,7 @@ priv fn cmd_doctor(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs,
         buf.push_str("]}\n")
         let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")
     } else {
-        let out = "Hemogoblin Doctor (v$VERSION)\n"
+        let out = "Linetap Doctor (v$VERSION)\n"
         for (name, ok, detail) in checks {
             let mark = if ok { "[ok]" } else { "[!!]" }
             out.push("  $mark $name: $detail\n")
@@ -1585,7 +1585,7 @@ priv fn cmd_logs(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, s
             match n_opt {
                 .Some(n) if n > 0u64 => n
                 _ => {
-                    std.sys.Stdio.eprintln("hemogoblin logs: --lines must be a positive integer")
+                    std.sys.Stdio.eprintln("linetap logs: --lines must be a positive integer")
                     return 2u8
                 }
             }
@@ -1616,7 +1616,7 @@ priv fn cmd_logs(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, s
             buf.push_str(",\"lines\":[]}\n")
             let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")
         } else {
-            std.sys.Stdio.eprintln("hemogoblin logs: no log file found at '$resolved_log' (enable --debug-log or start daemon)")
+            std.sys.Stdio.eprintln("linetap logs: no log file found at '$resolved_log' (enable --debug-log or start daemon)")
         }
         return 0u8
     }
@@ -1719,7 +1719,7 @@ priv fn cmd_restart(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
     }
 
     if !cli_spawn_background_daemon(cfg_path, parsed, false) {
-        std.sys.Stdio.eprintln("hemogoblin restart: failed to launch background daemon")
+        std.sys.Stdio.eprintln("linetap restart: failed to launch background daemon")
         return 1u8
     }
 
@@ -1740,12 +1740,12 @@ priv fn cmd_restart(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
                 let _ = try std.sys.Stdio.write_out("$rep\n")
             } else {
                 let new_pid = DaemonIpcSys.read_lock_pid(lb)
-                let _ = try std.sys.Stdio.write_out("Hemogoblin daemon restarted (pid $new_pid)\n")
+                let _ = try std.sys.Stdio.write_out("Linetap daemon restarted (pid $new_pid)\n")
             }
             0u8
         }
         .None => {
-            std.sys.Stdio.eprintln("hemogoblin restart: daemon did not become ready within 3s")
+            std.sys.Stdio.eprintln("linetap restart: daemon did not become ready within 3s")
             1u8
         }
     }
@@ -1776,9 +1776,9 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
                 let d = discovered[i]
                 let st_label = if !d.found {
                     "not_found"
-                } else if d.has_hemogoblin && !d.servers.is_empty() {
+                } else if d.has_linetap && !d.servers.is_empty() {
                     "mixed"
-                } else if d.has_hemogoblin {
+                } else if d.has_linetap {
                     "connected"
                 } else if !d.servers.is_empty() {
                     "standalone"
@@ -1807,9 +1807,9 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
         for d in discovered {
             let st_label = if !d.found {
                 "Not found"
-            } else if d.has_hemogoblin && !d.servers.is_empty() {
+            } else if d.has_linetap && !d.servers.is_empty() {
                 "Mixed (${d.servers.len()} duplicate server(s))"
-            } else if d.has_hemogoblin {
+            } else if d.has_linetap {
                 "Connected"
             } else if !d.servers.is_empty() {
                 "Standalone (${d.servers.len()} server(s))"
@@ -1827,7 +1827,7 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
         let backups = match try list_client_backups(bdir, .None) {
             .Ok(b) => b
             .Err(e) => {
-                std.sys.Stdio.eprintln("hemogoblin clients backups: ${e.message}")
+                std.sys.Stdio.eprintln("linetap clients backups: ${e.message}")
                 return 1u8
             }
         }
@@ -1863,7 +1863,7 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
 
     if action == "restore" {
         if parsed.positionals.len() < 3u64 {
-            std.sys.Stdio.eprintln("usage: hemogoblin clients restore <backup-path>")
+            std.sys.Stdio.eprintln("usage: linetap clients restore <backup-path>")
             return 2u8
         }
         let bpath = parsed.positionals[2].clone()
@@ -1874,7 +1874,7 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
                 return 0u8
             }
             .Err(e) => {
-                std.sys.Stdio.eprintln("hemogoblin clients restore: ${e.message}")
+                std.sys.Stdio.eprintln("linetap clients restore: ${e.message}")
                 return 1u8
             }
         }
@@ -1887,11 +1887,11 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
             parsed.client.clone()
         }
         let .Some(slug) = slug_opt else {
-            std.sys.Stdio.eprintln("usage: hemogoblin clients $action <client-slug> [--write]")
+            std.sys.Stdio.eprintln("usage: linetap clients $action <client-slug> [--write]")
             return 2u8
         }
         let .Some(client) = ClientKind.from_slug(slug) else {
-            std.sys.Stdio.eprintln("hemogoblin clients: unknown client '$slug' (e.g. claude-desktop, claude-code, cursor, vscode, opencode, codex, windsurf, zed, antigravity)")
+            std.sys.Stdio.eprintln("linetap clients: unknown client '$slug' (e.g. claude-desktop, claude-code, cursor, vscode, opencode, codex, windsurf, zed, antigravity)")
             return 2u8
         }
         let mode: SyncMode = if action == "disconnect" { .Disconnect } else { .ConnectAndMigrate }
@@ -1910,7 +1910,7 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
         let plan = match try preview_client_sync_from_env(opts) {
             .Ok(p) => p
             .Err(e) => {
-                std.sys.Stdio.eprintln("hemogoblin clients $action: ${e.message}")
+                std.sys.Stdio.eprintln("linetap clients $action: ${e.message}")
                 return 1u8
             }
         }
@@ -1952,7 +1952,7 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
                 return 0u8
             }
             .Err(e) => {
-                std.sys.Stdio.eprintln("hemogoblin clients $action: ${e.message}")
+                std.sys.Stdio.eprintln("linetap clients $action: ${e.message}")
                 return 1u8
             }
         }
@@ -1965,22 +1965,22 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
             parsed.client.clone()
         }
         let .Some(slug) = slug_opt else {
-            std.sys.Stdio.eprintln("usage: hemogoblin clients recover codex [--file PATH] [--write]")
+            std.sys.Stdio.eprintln("usage: linetap clients recover codex [--file PATH] [--write]")
             return 2u8
         }
         let .Some(client) = ClientKind.from_slug(slug) else {
-            std.sys.Stdio.eprintln("hemogoblin clients recover: unknown client '$slug'")
+            std.sys.Stdio.eprintln("linetap clients recover: unknown client '$slug'")
             return 2u8
         }
         if client != .Codex {
-            std.sys.Stdio.eprintln("hemogoblin clients recover: recovery is currently supported for 'codex' only (use 'hemogoblin clients restore <backup-path>' for other clients)")
+            std.sys.Stdio.eprintln("linetap clients recover: recovery is currently supported for 'codex' only (use 'linetap clients restore <backup-path>' for other clients)")
             return 2u8
         }
         let bdir = default_client_backup_dir(home)
         let plan = match try preview_codex_recovery(home, bdir, cfg.servers.view_of(), parsed.file.clone(), false, .None, codex_home_from_env()) {
             .Ok(p) => p
             .Err(e) => {
-                std.sys.Stdio.eprintln("hemogoblin clients recover: ${e.message}")
+                std.sys.Stdio.eprintln("linetap clients recover: ${e.message}")
                 return 1u8
             }
         }
@@ -2041,7 +2041,7 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
         let applied = match try apply_codex_recovery(plan, bdir) {
             .Ok(a) => a
             .Err(e) => {
-                std.sys.Stdio.eprintln("hemogoblin clients recover: ${e.message}")
+                std.sys.Stdio.eprintln("linetap clients recover: ${e.message}")
                 return 1u8
             }
         }
@@ -2054,7 +2054,7 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
                 pruned_ids = prune_codex_managed_servers(mut cur_cfg, applied.removed_gateway_server_ids.view_of())
                 if !pruned_ids.is_empty() {
                     if (try save_config_private(cfg_path, cur_cfg)) is .Err(e) {
-                        std.sys.Stdio.eprintln("hemogoblin clients recover: restored Codex config, but failed to save '$cfg_path': ${e.message}")
+                        std.sys.Stdio.eprintln("linetap clients recover: restored Codex config, but failed to save '$cfg_path': ${e.message}")
                         return 1u8
                     }
                 }
@@ -2085,7 +2085,7 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
         return 0u8
     }
 
-    std.sys.Stdio.eprintln("hemogoblin clients: unknown subcommand '$action' (expected list | connect | disconnect | recover | backups | restore)")
+    std.sys.Stdio.eprintln("linetap clients: unknown subcommand '$action' (expected list | connect | disconnect | recover | backups | restore)")
     2u8
 }
 
@@ -2107,7 +2107,7 @@ priv fn cmd_install_cli(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sy
             0u8
         }
         .Err(msg) => {
-            std.sys.Stdio.eprintln("hemogoblin install-cli: $msg")
+            std.sys.Stdio.eprintln("linetap install-cli: $msg")
             1u8
         }
     }
@@ -2115,7 +2115,7 @@ priv fn cmd_install_cli(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sy
 
 priv fn cmd_serve(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.tasks.Tasks, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
     let cfg_path = cli_canonical_path(parsed.config ?? resolve_default_config_path())
-    let load_sp = DebugSpan.begin(parsed.debug || cli_env_truthy("HEMOGOBLIN_DEBUG"))
+    let load_sp = DebugSpan.begin(parsed.debug || cli_env_truthy("LINETAP_DEBUG"))
     let .Some(cfg) = load_or_default_config(cfg_path) else { return 1u8 }
     let path_opt = Option.Some(cfg_path.clone())
     let load_smp = load_sp.finish()
@@ -2132,7 +2132,7 @@ priv fn cmd_serve(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
     let lock_fd = DaemonIpcSys.try_acquire_lock(lb)
     if lock_fd == -2i32 {
         let holder = DaemonIpcSys.read_lock_pid(lb)
-        std.sys.Stdio.eprintln("hemogoblin serve: another daemon is already running for '${config_dir_for(cfg_path)}' (pid $holder)")
+        std.sys.Stdio.eprintln("linetap serve: another daemon is already running for '${config_dir_for(cfg_path)}' (pid $holder)")
         return 1u8
     }
 
@@ -2147,7 +2147,7 @@ priv fn cmd_serve(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
     let eng_res = try GatewayEngine.new(move cfg, path_opt.clone())
     let .Ok(eng) = move eng_res else {
         DaemonIpcSys.release_lock(lock_fd)
-        std.sys.Stdio.eprintln("hemogoblin serve: failed to initialize engine")
+        std.sys.Stdio.eprintln("linetap serve: failed to initialize engine")
         return 1u8
     }
     std.sync.Shared.with_mutex(eng.state) { mut st =>
@@ -2162,7 +2162,7 @@ priv fn cmd_serve(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
         eng.record_debug("startup", "engine.init", ep_url, "ok", init_sp.finish(), "ok")
     }
 
-    // Bind `daemon.sock` immediately so `hemogoblin stdio` and CLI commands connect in <20ms!
+    // Bind `daemon.sock` immediately so `linetap stdio` and CLI commands connect in <20ms!
     let sock_path = daemon_socket_path_for(cfg_path)
     let sb: [u8] = sock_path
     let ipc_listen_fd = DaemonIpcSys.listen_unix(sb)
@@ -2205,7 +2205,7 @@ priv fn cmd_serve(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
         for s in st.config.servers {
             if s.enabled && !s.lazy_start {
                 if st.statuses.get_view(s.id) is .Some(.Error { message, .. }) {
-                    std.sys.Stdio.eprintln("hemogoblin serve: warning: server '${s.id}' failed to connect: $message")
+                    std.sys.Stdio.eprintln("linetap serve: warning: server '${s.id}' failed to connect: $message")
                 }
             }
         }
@@ -2237,7 +2237,7 @@ priv fn cmd_serve(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
         _ => .None
     }
 
-    std.sys.Stdio.eprintln("hemogoblin v$VERSION starting on $ep_url (RSS: ${format_rss_kb(read_process_rss_kb(.None))})")
+    std.sys.Stdio.eprintln("linetap v$VERSION starting on $ep_url (RSS: ${format_rss_kb(read_process_rss_kb(.None))})")
     let rc: u8 = try {
         if parsed.web {
             let web_tok = serve_web_tok ?? generate_ephemeral_control_token()
@@ -2258,7 +2258,7 @@ priv fn cmd_serve(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
         std.sys.IoError { kind, path: ep_p } => {
             if parsed.auto_daemon && kind == (std.sys.IoKind.Other { code: std.os.EADDRINUSE }) {
                 // Auto-launched daemon for stdio: keep serving `daemon.sock` even if another app owns HTTP port.
-                std.sys.Stdio.eprintln("hemogoblin serve: HTTP port busy ($ep_p); continuing Unix IPC daemon for stdio clients")
+                std.sys.Stdio.eprintln("linetap serve: HTTP port busy ($ep_p); continuing Unix IPC daemon for stdio clients")
                 while !eng.should_stop() {
                     if DaemonIpcSys.stop_signal_received() != 0i32 {
                         eng.request_stop()
@@ -2268,7 +2268,7 @@ priv fn cmd_serve(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
                 }
                 0u8
             } else {
-                std.sys.Stdio.eprintln("hemogoblin serve: IO error ($kind): $ep_p")
+                std.sys.Stdio.eprintln("linetap serve: IO error ($kind): $ep_p")
                 1u8
             }
         }
@@ -2278,15 +2278,15 @@ priv fn cmd_serve(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
             | http.RouteConflict.DuplicateRouteId { .. }
             | http.RouteConflict.InvalidPattern { .. }
             | http.RouteConflict.BacktrackLimitExceeded { .. } => {
-            std.sys.Stdio.eprintln("hemogoblin serve: HTTP route conflict")
+            std.sys.Stdio.eprintln("linetap serve: HTTP route conflict")
             1u8
         }
         mcp.Error { message, .. } => {
-            std.sys.Stdio.eprintln("hemogoblin serve: MCP error: $message")
+            std.sys.Stdio.eprintln("linetap serve: MCP error: $message")
             1u8
         }
         mcp.http.Error { message, .. } => {
-            std.sys.Stdio.eprintln("hemogoblin serve: MCP HTTP error: $message")
+            std.sys.Stdio.eprintln("linetap serve: MCP HTTP error: $message")
             1u8
         }
     }
@@ -2378,10 +2378,10 @@ priv fn cli_try_connect_stdio_bridge(
 
 priv fn cmd_stdio_standalone(parsed: CliParsedArgs, cfg_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.tasks.Tasks, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
     DaemonIpcSys.install_signal_handlers()
-    let load_sp = DebugSpan.begin(parsed.debug || cli_env_truthy("HEMOGOBLIN_DEBUG"))
+    let load_sp = DebugSpan.begin(parsed.debug || cli_env_truthy("LINETAP_DEBUG"))
     let .Some(cfg) = load_or_default_config(cfg_path) else { return 1u8 }
     if parsed.profile is .Some(p) && cfg.effective_profile(.Some(p.clone())).is_none() {
-        std.sys.Stdio.eprintln("hemogoblin stdio: unknown profile '$p'")
+        std.sys.Stdio.eprintln("linetap stdio: unknown profile '$p'")
         return 2u8
     }
     let path_opt = Option.Some(cfg_path.clone())
@@ -2394,7 +2394,7 @@ priv fn cmd_stdio_standalone(parsed: CliParsedArgs, cfg_path: str) -> u8 needs {
     let init_sp = DebugSpan.begin(dbg_on)
     let eng_res = try GatewayEngine.new(move cfg, path_opt)
     let .Ok(eng) = move eng_res else {
-        std.sys.Stdio.eprintln("hemogoblin stdio: failed to initialize engine")
+        std.sys.Stdio.eprintln("linetap stdio: failed to initialize engine")
         return 1u8
     }
     defer eng.release()
@@ -2429,7 +2429,7 @@ priv fn cmd_stdio(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
     // Validate config upfront so malformed TOML fails fast before launching a daemon.
     let .Some(cfg) = load_or_default_config(cfg_path) else { return 1u8 }
     if parsed.profile is .Some(p) && cfg.effective_profile(.Some(p.clone())).is_none() {
-        std.sys.Stdio.eprintln("hemogoblin stdio: unknown profile '$p'")
+        std.sys.Stdio.eprintln("linetap stdio: unknown profile '$p'")
         return 2u8
     }
 
@@ -2441,7 +2441,7 @@ priv fn cmd_stdio(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
             return if rc == 0i32 { 0u8 } else { 1u8 }
         }
         .Rejected { message } => {
-            std.sys.Stdio.eprintln("hemogoblin stdio: $message")
+            std.sys.Stdio.eprintln("linetap stdio: $message")
             return 2u8
         }
         .ConfigMismatch => {
@@ -2462,7 +2462,7 @@ priv fn cmd_stdio(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
                     return if rc == 0i32 { 0u8 } else { 1u8 }
                 }
                 .Rejected { message } => {
-                    std.sys.Stdio.eprintln("hemogoblin stdio: $message")
+                    std.sys.Stdio.eprintln("linetap stdio: $message")
                     return 2u8
                 }
                 .ConfigMismatch => return cmd_stdio_standalone(parsed, cfg_path)
@@ -2474,7 +2474,7 @@ priv fn cmd_stdio(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
     }
 
     // Fallback if daemon auto-launch could not attach within 3s.
-    std.sys.Stdio.eprintln("hemogoblin stdio: daemon unavailable; falling back to standalone mode")
+    std.sys.Stdio.eprintln("linetap stdio: daemon unavailable; falling back to standalone mode")
     cmd_stdio_standalone(parsed, cfg_path)
 }
 
@@ -2498,13 +2498,13 @@ priv fn cmd_ui(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std
                         .None => .None
                     }
                     if web_url_opt is .Some(url) && !url.is_empty() {
-                        let _ = try std.sys.Stdio.write_out("Hemogoblin Web UI: $url\n")
+                        let _ = try std.sys.Stdio.write_out("Linetap Web UI: $url\n")
                     } else {
                         let err_msg = match root.get("error") {
                             .Some(v) => v.as_str() ?? "headless_daemon_running"
                             .None => "headless_daemon_running"
                         }
-                        std.sys.Stdio.eprintln("hemogoblin ui: cannot focus window ($err_msg)")
+                        std.sys.Stdio.eprintln("linetap ui: cannot focus window ($err_msg)")
                     }
                 }
             }
@@ -2514,7 +2514,7 @@ priv fn cmd_ui(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std
 
     DaemonIpcSys.install_signal_handlers()
 
-    let load_sp = DebugSpan.begin(parsed.debug || cli_env_truthy("HEMOGOBLIN_DEBUG"))
+    let load_sp = DebugSpan.begin(parsed.debug || cli_env_truthy("LINETAP_DEBUG"))
     let loaded = load_or_default_config(cfg_path)
     let blocked = loaded.is_none()
     let cfg = loaded ?? GatewayConfig.default()
@@ -2532,7 +2532,7 @@ priv fn cmd_ui(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std
     let eng_res = try GatewayEngine.new(move cfg, path_opt.clone())
     let .Ok(eng) = move eng_res else {
         DaemonIpcSys.release_lock(lock_fd)
-        std.sys.Stdio.eprintln("hemogoblin ui: failed to initialize engine")
+        std.sys.Stdio.eprintln("linetap ui: failed to initialize engine")
         return 1u8
     }
     std.sync.Shared.with_mutex(eng.state) { mut st =>
@@ -2551,7 +2551,7 @@ priv fn cmd_ui(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std
         eng.record_debug("startup", "engine.init", "ui", "ok", init_sp.finish(), "ok")
     }
 
-    // Bind `daemon.sock` so `hemogoblin stdio`, `status`, `auth login`, and second-instance focus work with Desktop UI!
+    // Bind `daemon.sock` so `linetap stdio`, `status`, `auth login`, and second-instance focus work with Desktop UI!
     let use_web_mode = parsed.web || !(std.os.target() is .MacOs)
     let native_ui_active = !use_web_mode
     let ui_web_tok: Option<str> = if use_web_mode { .Some(generate_ephemeral_control_token()) } else { .None }
@@ -2620,7 +2620,7 @@ priv fn cmd_ui(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std
             0u8
         } catch {
             std.sys.IoError { kind, path: ep_p } => {
-                std.sys.Stdio.eprintln("hemogoblin ui --web: IO error ($kind): $ep_p")
+                std.sys.Stdio.eprintln("linetap ui --web: IO error ($kind): $ep_p")
                 1u8
             }
             http.RouteConflict.Duplicate { .. }
@@ -2629,15 +2629,15 @@ priv fn cmd_ui(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std
                 | http.RouteConflict.DuplicateRouteId { .. }
                 | http.RouteConflict.InvalidPattern { .. }
                 | http.RouteConflict.BacktrackLimitExceeded { .. } => {
-                std.sys.Stdio.eprintln("hemogoblin ui --web: HTTP route conflict")
+                std.sys.Stdio.eprintln("linetap ui --web: HTTP route conflict")
                 1u8
             }
             mcp.Error { message, .. } => {
-                std.sys.Stdio.eprintln("hemogoblin ui --web: MCP error: $message")
+                std.sys.Stdio.eprintln("linetap ui --web: MCP error: $message")
                 1u8
             }
             mcp.http.Error { message, .. } => {
-                std.sys.Stdio.eprintln("hemogoblin ui --web: MCP HTTP error: $message")
+                std.sys.Stdio.eprintln("linetap ui --web: MCP HTTP error: $message")
                 1u8
             }
         }
@@ -2685,7 +2685,7 @@ pub fn main() -> u8 {
         let parsed = match parse_cli_args(args.view_of()) {
             .Ok(p) => p
             .Err(msg) => {
-                std.sys.Stdio.eprintln("hemogoblin: $msg")
+                std.sys.Stdio.eprintln("linetap: $msg")
                 return 2u8
             }
         }
@@ -2694,15 +2694,15 @@ pub fn main() -> u8 {
             return 0u8
         }
         if parsed.version {
-            let _ = try std.sys.Stdio.write_out("hemogoblin $VERSION\n")
+            let _ = try std.sys.Stdio.write_out("linetap $VERSION\n")
             return 0u8
         }
         if parsed.host is .Some(h) && parse_bind_ip(h).is_none() {
-            std.sys.Stdio.eprintln("hemogoblin: --host needs localhost, an IPv4 address, or an IPv6 address (e.g. ::1)")
+            std.sys.Stdio.eprintln("linetap: --host needs localhost, an IPv4 address, or an IPv6 address (e.g. ::1)")
             return 2u8
         }
         if parsed.port_raw.is_some() && cli_parse_port(parsed.port_raw).is_none() {
-            std.sys.Stdio.eprintln("hemogoblin: --port needs a number between 1 and 65535")
+            std.sys.Stdio.eprintln("linetap: --port needs a number between 1 and 65535")
             return 2u8
         }
         match parsed.subcommand {
@@ -2720,7 +2720,7 @@ pub fn main() -> u8 {
             "init" => cmd_init(parsed)
             "install-cli" => cmd_install_cli(parsed)
             other => {
-                std.sys.Stdio.eprintln("hemogoblin: unknown command '$other' (run with --help)")
+                std.sys.Stdio.eprintln("linetap: unknown command '$other' (run with --help)")
                 2u8
             }
         }

@@ -1,0 +1,171 @@
+{
+  "$schema": "https://raw.githubusercontent.com/hashgraph-online/awesome-blood/main/schema/blood-resource-v1.2.0.schema.json",
+  "specVersion": "1.2.0",
+  "name": "Linetap",
+  "version": "0.2.0",
+  "kind": "cli-tool",
+  "summary": "Native macOS desktop app and CLI local MCP gateway written in Blood (pre-alpha, AWS-LC TLS) that connects and migrates 9 AI apps through one shared daemon with OAuth 2.1, profiles, and dynamic tool discovery.",
+  "url": "https://github.com/MohMaya/linetap",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MohMaya/linetap"
+  },
+  "homepage": "https://github.com/MohMaya/linetap",
+  "documentation": "https://github.com/MohMaya/linetap/blob/main/docs/cli-and-config.md",
+  "license": "MIT",
+  "icon": "https://raw.githubusercontent.com/MohMaya/linetap/main/docs/assets/logo.svg",
+  "screenshots": [
+    {
+      "url": "https://raw.githubusercontent.com/MohMaya/linetap/main/docs/assets/ui-clients-dark.png",
+      "alt": "Linetap Clients view in dark mode showing one-click Connect and Migrate across AI apps.",
+      "caption": "Clients view (Dark mode) with live session attribution across 9 AI apps."
+    },
+    {
+      "url": "https://raw.githubusercontent.com/MohMaya/linetap/main/docs/assets/ui-clients-light.png",
+      "alt": "Linetap Clients view in light mode.",
+      "caption": "Clients view (Light mode) with WCAG AA theme parity."
+    },
+    {
+      "url": "https://raw.githubusercontent.com/MohMaya/linetap/main/docs/assets/ui-connections.png",
+      "alt": "Linetap Connections view showing multi-account connector groups and live latency.",
+      "caption": "Connections view with collapsible multi-account groups and inline rename."
+    },
+    {
+      "url": "https://raw.githubusercontent.com/MohMaya/linetap/main/docs/assets/ui-tools.png",
+      "alt": "Linetap Tools view showing context budget bar and dynamic discovery mode.",
+      "caption": "Tools and Profiles view with context budget tracking and dynamic discovery."
+    },
+    {
+      "url": "https://raw.githubusercontent.com/MohMaya/linetap/main/docs/assets/ui-activity.png",
+      "alt": "Linetap Activity Inspector displaying redacted MCP JSON-RPC calls with microsecond timings.",
+      "caption": "Activity Inspector with live redacted calls, Replay, and tool controls."
+    },
+    {
+      "url": "https://raw.githubusercontent.com/MohMaya/linetap/main/docs/assets/ui-add-connection.png",
+      "alt": "Linetap Add Connection modal with keyboard-first connector search.",
+      "caption": "Add Connection modal supporting OAuth 2.1, token, and local stdio connectors."
+    }
+  ],
+  "blood": {
+    "testedVersions": [
+      "0.0.28"
+    ],
+    "notes": "Pinned to Blood v0.0.28 (early pre-alpha). Wires crypto.awslc and tls.awslc explicitly for TLS 1.3 and cryptography."
+  },
+  "platforms": [
+    "macos"
+  ],
+  "maturity": "alpha",
+  "topics": [
+    "mcp",
+    "mcp-gateway",
+    "macos",
+    "cli",
+    "ai-agents",
+    "oauth"
+  ],
+  "maintainers": [
+    {
+      "github": "MohMaya"
+    }
+  ],
+  "usage": {
+    "summary": "Install Linetap.app on Apple Silicon macOS 15+, connect AI clients from the Clients view or CLI, and optionally link the CLI binary into ~/.local/bin/linetap.",
+    "commands": [
+      {
+        "label": "Launch macOS app and daemon",
+        "command": "linetap"
+      },
+      {
+        "label": "Discover AI clients",
+        "command": "linetap clients list"
+      },
+      {
+        "label": "Preview Cursor migration diff",
+        "command": "linetap clients connect cursor"
+      },
+      {
+        "label": "Check daemon status",
+        "command": "linetap status"
+      },
+      {
+        "label": "Run diagnostics",
+        "command": "linetap doctor"
+      },
+      {
+        "label": "Build macOS app from source",
+        "command": "./scripts/build-macos.sh"
+      }
+    ]
+  },
+  "safety": {
+    "notes": [
+      "Blood is early pre-alpha with no backward-compatibility guarantee before 1.0 and known ownership-checker gaps.",
+      "Linetap links AWS-LC (crypto.awslc and tls.awslc) for cryptography and TLS 1.3; verify upstream security status before sensitive production use.",
+      "Local stdio MCP servers launched by Linetap execute with the current user's permissions. Only enable trusted server commands.",
+      "On macOS the control plane runs in-process over WKScriptMessageHandlerWithReply; opt-in --web mode gates HTTP control routes behind a per-launch 256-bit bearer token."
+    ]
+  },
+  "links": [
+    {
+      "label": "Source",
+      "url": "https://github.com/MohMaya/linetap",
+      "kind": "source"
+    },
+    {
+      "label": "CLI & Configuration Docs",
+      "url": "https://github.com/MohMaya/linetap/blob/main/docs/cli-and-config.md",
+      "kind": "documentation"
+    },
+    {
+      "label": "Releases",
+      "url": "https://github.com/MohMaya/linetap/releases",
+      "kind": "release"
+    },
+    {
+      "label": "Security Policy",
+      "url": "https://github.com/MohMaya/linetap/blob/main/SECURITY.md",
+      "kind": "documentation"
+    }
+  ],
+  "packages": [
+    {
+      "path": ".",
+      "releaseTag": "v{version}",
+      "access": [
+        {
+          "kind": "Clock",
+          "reason": "Measures call latency, schedules OAuth token refresh expiry checks, and enforces request timeouts."
+        },
+        {
+          "kind": "Env",
+          "reason": "Reads configuration overrides (LINETAP_*), user home directory, and ${ENV_VAR} secret references for upstream MCP servers."
+        },
+        {
+          "kind": "Fs",
+          "reason": "Reads and writes private 0600 configuration, backups, tool-hashes.json, OAuth token fallback store, and 0600 Unix daemon socket."
+        },
+        {
+          "kind": "Net",
+          "reason": "Serves loopback Streamable HTTP MCP endpoints and connects outbound to configured remote HTTPS MCP servers and OAuth 2.1 endpoints."
+        },
+        {
+          "kind": "Process",
+          "reason": "Spawns and manages configured local stdio MCP server subprocesses and launches the user's browser for OAuth sign-in."
+        },
+        {
+          "kind": "Random",
+          "reason": "Generates PKCE verifiers, OAuth state nonces, and per-launch 256-bit bearer tokens for opt-in web mode."
+        },
+        {
+          "kind": "Scheduler",
+          "reason": "Runs concurrent dispatch worker pools, HTTP keep-alive reactor tasks, and background OAuth/config watcher loops."
+        },
+        {
+          "kind": "Stdio",
+          "reason": "Speaks MCP JSON-RPC over stdin/stdout in `linetap stdio` mode and writes CLI output and stderr-only diagnostics."
+        }
+      ]
+    }
+  ]
+}

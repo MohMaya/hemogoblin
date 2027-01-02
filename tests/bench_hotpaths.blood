@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 pub fn bench_glob_match(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64

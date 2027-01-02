@@ -56,18 +56,18 @@ describe('surface craft: clipped rounded cards and dotted canvas', () => {
     expect(offending).toEqual([]);
   });
 
-  test('tokens.css defines --dot-grid for dark and light themes and .hemo-dot-canvas', () => {
+  test('tokens.css defines --dot-grid for dark and light themes and .linetap-dot-canvas', () => {
     const src = readFileSync(resolve(WEB_SRC, 'styles/tokens.css'), 'utf8');
     const darkBlock = src.slice(src.indexOf(':root,'), src.indexOf('[data-theme="light"]'));
     const lightBlock = src.slice(src.indexOf('[data-theme="light"]'), src.indexOf('@layer base'));
     expect(darkBlock).toContain('--dot-grid:');
     expect(lightBlock).toContain('--dot-grid:');
-    expect(src).toContain('.hemo-dot-canvas');
-    const canvasIdx = src.indexOf('.hemo-dot-canvas');
+    expect(src).toContain('.linetap-dot-canvas');
+    const canvasIdx = src.indexOf('.linetap-dot-canvas');
     expect(src.slice(canvasIdx, canvasIdx + 240)).toContain('radial-gradient');
   });
 
-  test('primary content/detail panels apply hemo-dot-canvas', () => {
+  test('primary content/detail panels apply linetap-dot-canvas', () => {
     const required = [
       'views/ConnectionsView.tsx',
       'views/ClientsView.tsx',
@@ -76,7 +76,7 @@ describe('surface craft: clipped rounded cards and dotted canvas', () => {
     ];
     for (const rel of required) {
       const src = readFileSync(resolve(WEB_SRC, rel), 'utf8');
-      expect(src).toContain('hemo-dot-canvas');
+      expect(src).toContain('linetap-dot-canvas');
     }
   });
 });

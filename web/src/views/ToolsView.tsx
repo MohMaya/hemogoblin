@@ -473,10 +473,10 @@ export function ToolsView() {
     <div className="flex h-full flex-col overflow-hidden bg-app">
       {/* Header with Profile Switcher & Dynamic Discovery toggle */}
       <header
-        data-hemo-drag="true"
-        className="hemo-drag-region flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line-subtle px-6"
+        data-linetap-drag="true"
+        className="linetap-drag-region flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line-subtle px-6"
       >
-        <div className="hemo-no-drag flex items-center gap-3">
+        <div className="linetap-no-drag flex items-center gap-3">
           <h1 className="type-section text-ink">Tools</h1>
           <div className="flex items-center gap-1.5">
             <Layers size={13} className="text-ink-muted" aria-hidden="true" />
@@ -515,9 +515,9 @@ export function ToolsView() {
           </div>
         </div>
 
-        <div className="hemo-no-drag flex items-center gap-3">
+        <div className="linetap-no-drag flex items-center gap-3">
           <div
-            data-hemo-no-drag="true"
+            data-linetap-no-drag="true"
             className="flex items-center gap-2 rounded-[7px] border border-line-subtle bg-surface px-2.5 py-1"
           >
             <div className="text-right">
@@ -527,7 +527,7 @@ export function ToolsView() {
               <div className="type-caption text-ink-muted tabular-nums leading-tight">
                 {isDynamic
                   ? `~${dynamicMetaTokens} tok (saving ${formatTokens(Math.max(0, totalActiveTokens - dynamicMetaTokens))})`
-                  : `hemo_search_tools + hemo_call_tool (~${dynamicMetaTokens} tok)`}
+                  : `linetap_search_tools + linetap_call_tool (~${dynamicMetaTokens} tok)`}
               </div>
             </div>
             <ToggleSwitch

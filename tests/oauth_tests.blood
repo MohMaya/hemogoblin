@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 test "oauth token store encodes, parses, saves, loads, and isolates multiple accounts" {
     let recs: Map<str, StoredOAuthRecord> = Map.new()
@@ -199,7 +199,7 @@ priv fn run_oauth_cb_client(
             .Ok(resp) => {
                 let body = match try resp.text() { .Ok(b) => b, .Err(_) => "" }
                 resp.status == 400u16
-                    && body.contains("The goblin came back empty-handed.")
+                    && body.contains("Sign-in did not complete.")
                     && body.contains("<svg")
             }
             .Err(_) => false
@@ -213,7 +213,7 @@ priv fn run_oauth_cb_client(
                 let body = match try resp.text() { .Ok(b) => b, .Err(_) => "" }
                 resp.status == 200u16
                     && body.contains("Authorization received for Linear")
-                    && body.contains("The goblin has the keys.")
+                    && body.contains("Authorization received.")
                     && body.contains("<svg")
                     && body.contains("prefers-color-scheme: light")
                     && !body.contains("Connected")
@@ -402,7 +402,7 @@ test "build_http_client_config_with_env supports Legacy protocol mode and HTTP c
             let has_tool = snap.routes.tools.contains("mock_dd__dd_query")
             // A replacement sign-in can be cancelled while the original client is still live.
             defer eng.release()
-            let dir = std.r#test.TempDir.with_prefix("hemo-cancel")?
+            let dir = std.r#test.TempDir.with_prefix("linetap-cancel")?
             defer dir.close_quiet()
             let path = "${dir.path()}/accounts.json"
             std.sys.write_text(path, "{")?
@@ -729,7 +729,7 @@ test "upsert_oauth_record and delete_oauth_record persist privately with lockfil
         std.sys.Host,
         ProcessMetricsSys,
     } {
-        let dir = std.r#test.TempDir.with_prefix("hemo_oauth")?
+        let dir = std.r#test.TempDir.with_prefix("linetap_oauth")?
         defer dir.close_quiet()
         let path = "${dir.path()}/oauth-tokens.json"
         let rec = StoredOAuthRecord {
@@ -809,7 +809,7 @@ test "upsert_oauth_record preserves concurrent updates under flock and keeps 060
         std.sys.Threads.Live,
         ProcessMetricsSys,
     } {
-        let dir = std.r#test.TempDir.with_prefix("hemo_oauth_conc")?
+        let dir = std.r#test.TempDir.with_prefix("linetap_oauth_conc")?
         defer dir.close_quiet()
         let path = "${dir.path()}/oauth-tokens.json"
 
@@ -1006,11 +1006,11 @@ test "discover_oauth_metadata tries fallback authorization_servers and does not 
             .None,
             .None,
             .None,
-            .Some("https://hemogoblin.dev/oauth-client.json"),
+            .Some("https://linetap.dev/oauth-client.json"),
             .None,
             1000i64
         )?
-        assert cimd_reg.credentials.client_id == "https://hemogoblin.dev/oauth-client.json"
+        assert cimd_reg.credentials.client_id == "https://linetap.dev/oauth-client.json"
         assert cimd_reg.credentials.auth_method == .Public
     }
 }
@@ -1028,7 +1028,7 @@ test "refresh_oauth_token_locked returns fresh disk token without re-calling tok
         }
     })
     provide { std.sys.Host, http.Client.Stub(move stub_cfg), ProcessMetricsSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-oauth-sf")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-oauth-sf")?
         defer dir.close_quiet()
         let store_path = "${dir.path()}/sub/oauth-tokens.json"
 

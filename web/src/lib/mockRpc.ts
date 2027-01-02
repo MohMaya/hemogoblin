@@ -191,8 +191,8 @@ function buildManualSnippet(slug: ClientSlug, mcpUrl: string, profile: string | 
     return prettyJson(
       JSON.stringify({
         mcpServers: {
-          hemogoblin: {
-            command: '~/.local/bin/hemogoblin',
+          linetap: {
+            command: '~/.local/bin/linetap',
             args: profile && profile !== 'default' ? ['stdio', '--profile', profile] : ['stdio'],
           },
         },
@@ -200,13 +200,13 @@ function buildManualSnippet(slug: ClientSlug, mcpUrl: string, profile: string | 
     );
   }
   if (slug === 'codex') {
-    return `[mcp_servers.hemogoblin]\nurl = "${url}"\n`;
+    return `[mcp_servers.linetap]\nurl = "${url}"\n`;
   }
   if (slug === 'opencode') {
     return prettyJson(
       JSON.stringify({
         mcp: {
-          hemogoblin: {
+          linetap: {
             type: 'remote',
             url,
           },
@@ -217,7 +217,7 @@ function buildManualSnippet(slug: ClientSlug, mcpUrl: string, profile: string | 
   return prettyJson(
     JSON.stringify({
       mcpServers: {
-        hemogoblin: {
+        linetap: {
           url,
         },
       },
@@ -351,7 +351,7 @@ export function createMockRpcTransport(): MockRpcHandle {
       missingCommand: false,
       authKind: 'oauth',
       authStatus: 'expired',
-      authUrl: 'https://linear.app/oauth/authorize?client_id=hemogoblin&state=mock_work',
+      authUrl: 'https://linear.app/oauth/authorize?client_id=linetap&state=mock_work',
       authScope: 'read write',
       authIssuer: 'https://linear.app',
       authExpiresAtSecs: Math.floor(now / 1000) - 900,
@@ -926,10 +926,10 @@ export function createMockRpcTransport(): MockRpcHandle {
         {
           path: '~/.cursor/mcp.json',
           scope: 'global',
-          has_hemogoblin: true,
-          hemogoblin_ids: ['hemogoblin'],
+          has_linetap: true,
+          linetap_ids: ['linetap'],
           server_count: 1,
-          server_ids: ['hemogoblin'],
+          server_ids: ['linetap'],
           workspace_scoped_server_ids: [],
           warnings: [],
         },
@@ -939,7 +939,7 @@ export function createMockRpcTransport(): MockRpcHandle {
       manual_snippet: buildManualSnippet('cursor', 'http://127.0.0.1:7420/mcp', 'default'),
       backups: [
         {
-          backup_path: '~/.config/hemogoblin/backups/cursor-2026-04-12T10-14-00Z.json.bak',
+          backup_path: '~/.config/linetap/backups/cursor-2026-04-12T10-14-00Z.json.bak',
           file_name: 'cursor-2026-04-12T10-14-00Z.json.bak',
           timestamp: '2026-04-12 10:14:00',
           target_path: '~/.cursor/mcp.json',
@@ -963,10 +963,10 @@ export function createMockRpcTransport(): MockRpcHandle {
         {
           path: '~/.config/opencode/opencode.json',
           scope: 'global',
-          has_hemogoblin: true,
-          hemogoblin_ids: ['hemogoblin'],
+          has_linetap: true,
+          linetap_ids: ['linetap'],
           server_count: 1,
-          server_ids: ['hemogoblin'],
+          server_ids: ['linetap'],
           workspace_scoped_server_ids: [],
           warnings: [],
         },
@@ -992,8 +992,8 @@ export function createMockRpcTransport(): MockRpcHandle {
         {
           path: '~/Library/Application Support/Claude/claude_desktop_config.json',
           scope: 'global',
-          has_hemogoblin: false,
-          hemogoblin_ids: [],
+          has_linetap: false,
+          linetap_ids: [],
           server_count: 2,
           server_ids: ['github', 'notion'],
           workspace_scoped_server_ids: [],
@@ -1042,12 +1042,12 @@ export function createMockRpcTransport(): MockRpcHandle {
         {
           path: '~/.claude.json',
           scope: 'global',
-          has_hemogoblin: true,
-          hemogoblin_ids: ['hemogoblin'],
+          has_linetap: true,
+          linetap_ids: ['linetap'],
           server_count: 2,
-          server_ids: ['hemogoblin', 'sentry'],
+          server_ids: ['linetap', 'sentry'],
           workspace_scoped_server_ids: [],
-          warnings: ['1 standalone MCP server still runs directly outside Hemogoblin.'],
+          warnings: ['1 standalone MCP server still runs directly outside Linetap.'],
         },
       ],
       importable_servers: [
@@ -1062,7 +1062,7 @@ export function createMockRpcTransport(): MockRpcHandle {
           scope: 'global',
         },
       ],
-      warnings: ['1 standalone MCP server still runs directly outside Hemogoblin.'],
+      warnings: ['1 standalone MCP server still runs directly outside Linetap.'],
       manual_snippet: buildManualSnippet('claude-code', 'http://127.0.0.1:7420/mcp', 'default'),
       backups: [],
     },
@@ -1082,8 +1082,8 @@ export function createMockRpcTransport(): MockRpcHandle {
         {
           path: './.vscode/mcp.json',
           scope: 'workspace',
-          has_hemogoblin: false,
-          hemogoblin_ids: [],
+          has_linetap: false,
+          linetap_ids: [],
           server_count: 2,
           server_ids: ['repo_docs', 'stripe'],
           workspace_scoped_server_ids: ['repo_docs'],
@@ -1132,8 +1132,8 @@ export function createMockRpcTransport(): MockRpcHandle {
         {
           path: '~/.codex/config.toml',
           scope: 'global',
-          has_hemogoblin: false,
-          hemogoblin_ids: [],
+          has_linetap: false,
+          linetap_ids: [],
           server_count: 0,
           server_ids: [],
           workspace_scoped_server_ids: [],
@@ -1179,8 +1179,8 @@ export function createMockRpcTransport(): MockRpcHandle {
         {
           path: '~/.config/zed/settings.json',
           scope: 'global',
-          has_hemogoblin: false,
-          hemogoblin_ids: [],
+          has_linetap: false,
+          linetap_ids: [],
           server_count: 0,
           server_ids: [],
           workspace_scoped_server_ids: [],
@@ -1208,10 +1208,10 @@ export function createMockRpcTransport(): MockRpcHandle {
         {
           path: '~/.gemini/antigravity/mcp_config.json',
           scope: 'global',
-          has_hemogoblin: true,
-          hemogoblin_ids: ['hemogoblin'],
+          has_linetap: true,
+          linetap_ids: ['linetap'],
           server_count: 1,
-          server_ids: ['hemogoblin'],
+          server_ids: ['linetap'],
           workspace_scoped_server_ids: [],
           warnings: [],
         },
@@ -1242,11 +1242,11 @@ export function createMockRpcTransport(): MockRpcHandle {
       request_preview: JSON.stringify({
         jsonrpc: '2.0',
         method: 'tools/call',
-        params: { name: 'fs__read_file', arguments: { path: '/Users/demo/Projects/hemogoblin/README.md' } },
+        params: { name: 'fs__read_file', arguments: { path: '/Users/demo/Projects/linetap/README.md' } },
         id: 44,
       }),
       response_preview: JSON.stringify({
-        content: [{ type: 'text', text: '# Hemogoblin\nLocal MCP gateway for macOS and Linux.' }],
+        content: [{ type: 'text', text: '# Linetap\nLocal MCP gateway for macOS and Linux.' }],
         isError: false,
       }),
       error_message: null,
@@ -1477,10 +1477,10 @@ export function createMockRpcTransport(): MockRpcHandle {
 
     const resources: ResourceItem[] = [
       {
-        public_uri: 'file:///Users/demo/Projects/hemogoblin/README.md',
+        public_uri: 'file:///Users/demo/Projects/linetap/README.md',
         server_id: 'filesystem',
         server_name: 'Filesystem',
-        upstream_uri: 'file:///Users/demo/Projects/hemogoblin/README.md',
+        upstream_uri: 'file:///Users/demo/Projects/linetap/README.md',
         name: 'README.md',
       },
       {
@@ -1632,11 +1632,11 @@ export function createMockRpcTransport(): MockRpcHandle {
     const mcpUrl = `http://${settings.host}:${settings.port}${settings.endpoint}`;
     return {
       version: '0.3.0',
-      config_path: '~/.config/hemogoblin/hemogoblin.toml',
+      config_path: '~/.config/linetap/linetap.toml',
       platform: 'macos',
       is_in_applications: isInApplications,
       cli_installed: cliInstalled,
-      cli_symlink_path: cliInstalled ? '~/.local/bin/hemogoblin' : null,
+      cli_symlink_path: cliInstalled ? '~/.local/bin/linetap' : null,
       settings: { ...settings },
       gateway: {
         listening: true,
@@ -1984,17 +1984,17 @@ export function createMockRpcTransport(): MockRpcHandle {
           '   "mcpServers": {',
         ];
         if (mode === 'disconnect') {
-          diffLines.push(`-    "hemogoblin": { "url": "${url}" }`);
+          diffLines.push(`-    "linetap": { "url": "${url}" }`);
         } else {
           for (const id of migrated) {
             diffLines.push(`-    "${id}": { ... }`);
           }
           if (client.default_stdio) {
             diffLines.push(
-              `+    "hemogoblin": { "command": "~/.local/bin/hemogoblin", "args": ["stdio"] }`,
+              `+    "linetap": { "command": "~/.local/bin/linetap", "args": ["stdio"] }`,
             );
           } else {
-            diffLines.push(`+    "hemogoblin": { "url": "${url}" }`);
+            diffLines.push(`+    "linetap": { "url": "${url}" }`);
           }
         }
         diffLines.push('   }', ' }');
@@ -2036,7 +2036,7 @@ export function createMockRpcTransport(): MockRpcHandle {
           mode === 'connect_and_migrate'
             ? client.importable_servers.filter((s) => s.workspace_bound).map((s) => s.id)
             : [];
-        const backupPath = `~/.config/hemogoblin/backups/${client.slug}-${new Date().toISOString().replace(/[:.]/g, '-')}.bak`;
+        const backupPath = `~/.config/linetap/backups/${client.slug}-${new Date().toISOString().replace(/[:.]/g, '-')}.bak`;
         const mcpUrl = `http://${settings.host}:${settings.port}${settings.endpoint}`;
         clients = clients.map((c, i) =>
           i !== idx
@@ -2089,7 +2089,7 @@ export function createMockRpcTransport(): MockRpcHandle {
           client_slug: client.slug,
           target_path: client.primary_path,
           changed: true,
-          backup_path: `~/.config/hemogoblin/backups/${client.slug}-disconnect.bak`,
+          backup_path: `~/.config/linetap/backups/${client.slug}-disconnect.bak`,
           warnings: [],
         });
       }
@@ -2426,7 +2426,7 @@ export function createMockRpcTransport(): MockRpcHandle {
               : newId,
           status: 'needs_auth',
           authStatus: 'needs_auth',
-          authUrl: `https://linear.app/oauth/authorize?client_id=hemogoblin&account=${encodeURIComponent(label)}`,
+          authUrl: `https://linear.app/oauth/authorize?client_id=linetap&account=${encodeURIComponent(label)}`,
           statusMessage: 'Finish signing in via your browser.',
           allowTools: [...base.allowTools],
           denyTools: [...base.denyTools],
@@ -2556,7 +2556,7 @@ export function createMockRpcTransport(): MockRpcHandle {
         const serverId = String(paramsObj.server_id ?? '');
         const srv = servers.find((s) => s.id === serverId);
         if (!srv) return err('not_found', `Connection "${serverId}" not found.`);
-        const authUrl = `https://linear.app/oauth/authorize?client_id=hemogoblin&state=${encodeURIComponent(serverId)}`;
+        const authUrl = `https://linear.app/oauth/authorize?client_id=linetap&state=${encodeURIComponent(serverId)}`;
         srv.status = 'connected';
         srv.authStatus = 'authenticated';
         srv.authUrl = authUrl;
@@ -2588,7 +2588,7 @@ export function createMockRpcTransport(): MockRpcHandle {
           server_id: srv.id,
           auth_url:
             srv.authUrl ??
-            `https://linear.app/oauth/authorize?client_id=hemogoblin&state=${encodeURIComponent(serverId)}`,
+            `https://linear.app/oauth/authorize?client_id=linetap&state=${encodeURIComponent(serverId)}`,
           status: srv.authStatus,
         });
       }
@@ -2898,12 +2898,12 @@ export function createMockRpcTransport(): MockRpcHandle {
         return ok({ opened: true });
 
       case 'reveal_in_finder':
-        return ok({ revealed: true, path: '~/.config/hemogoblin/hemogoblin.toml' });
+        return ok({ revealed: true, path: '~/.config/linetap/linetap.toml' });
 
       case 'install_cli_symlink': {
         cliInstalled = true;
         pushStateChanged(false);
-        return ok({ installed: true, path: '~/.local/bin/hemogoblin' });
+        return ok({ installed: true, path: '~/.local/bin/linetap' });
       }
 
       case 'move_to_applications': {
@@ -2911,8 +2911,8 @@ export function createMockRpcTransport(): MockRpcHandle {
         pushStateChanged(false);
         return ok({
           moved: true,
-          destination: '/Applications/Hemogoblin.app',
-          message: 'Moved Hemogoblin to /Applications.',
+          destination: '/Applications/Linetap.app',
+          message: 'Moved Linetap to /Applications.',
         });
       }
 
@@ -2921,7 +2921,7 @@ export function createMockRpcTransport(): MockRpcHandle {
           current_version: '0.3.0',
           latest_version: '0.3.0',
           update_available: false,
-          release_url: 'https://github.com/mohmaya/hemogoblin/releases',
+          release_url: 'https://github.com/MohMaya/linetap/releases',
           message: 'You are running the latest version (0.3.0).',
         });
 

@@ -897,7 +897,7 @@ export function AddConnectionModal() {
                           />
                           <p id="aws-profile-help" className="mt-1 type-caption text-ink-muted">
                             {isAwsProfile(awsProfile.trim())
-                              ? 'Run aws configure list-profiles to find a profile. Hemogoblin ignores the shell’s AWS_PROFILE.'
+                              ? 'Run aws configure list-profiles to find a profile. Linetap ignores the shell’s AWS_PROFILE.'
                               : 'Enter one profile name, for example team-readonly.'}
                           </p>
                         </div>

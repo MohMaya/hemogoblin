@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 priv fn e2e_wait_ms(ms: u64) {
     let ch: std.sync.Channel<u8> = std.sync.Channel.new(1u64)
@@ -341,7 +341,7 @@ test "E2E HTTP Streamable MCP: initialize, ClientSession, async tools/call SSE, 
 
 test "E2E non-blocking HTTP dispatch keeps /health responsive during slow upstream tool call" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-nonblock-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-nonblock-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("slow_mcp.py")?
         let started_file = tmp.join("slow_started.txt")?
@@ -455,7 +455,7 @@ test "E2E downstream stdio gateway mode processes initialize, tools/list, and to
 
 test "E2E concurrent stdio calls queue cleanly on StdioActorHandle without not-connected failures" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-conc-stdio-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-conc-stdio-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("conc_mcp.py")?
         std.sys.write_text(script, r#"import sys, json, time
@@ -559,7 +559,7 @@ test "E2E HTTP upstream: 401 OAuth refresh retry, 404 SessionExpired re-init, in
         ProcessMetricsSys,
         DaemonIpcSys,
     } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-http-up-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-http-up-")?
         defer { let _ = try tmp.close() }
         let port_file = tmp.join("port.txt")?
         let state_file = tmp.join("state.json")?
@@ -709,7 +709,7 @@ srv.serve_forever()
 
         let cfg = GatewayConfig {}
         cfg.gateway.debug = true
-        // Add a colliding mock resource `doc://readme` first so `remote` gets disambiguated `hemo://remote/doc://readme`!
+        // Add a colliding mock resource `doc://readme` first so `remote` gets disambiguated `linetap://remote/doc://readme`!
         cfg.servers.push(ServerConfig {
             id: "first"
             name: "First"
@@ -775,11 +775,11 @@ srv.serve_forever()
         let st_text0 = std.sys.Fs.read_text(state_file)?
         assert st_text0.contains("\"tool_calls\": 0")
 
-        // 2. Disambiguated resource read MUST preserve `hemo://remote/doc://readme` URI and record real res_bytes + DebugSpan
-        let contents = eng.dispatch_read_resource(.Http, "hemo://remote/doc://readme")?
+        // 2. Disambiguated resource read MUST preserve `linetap://remote/doc://readme` URI and record real res_bytes + DebugSpan
+        let contents = eng.dispatch_read_resource(.Http, "linetap://remote/doc://readme")?
         assert contents.len() == 1u64
         let res_uri = match contents[0] { .Text { uri, .. } => uri, .Blob { uri, .. } => uri }
-        assert res_uri == "hemo://remote/doc://readme"
+        assert res_uri == "linetap://remote/doc://readme"
         let pr = eng.dispatch_get_prompt(.Http, "remote__summary", [])?
         assert pr.messages.len() == 1u64
         let snap_meta = eng.snapshot_for_http()
@@ -826,7 +826,7 @@ srv.serve_forever()
 
 test "E2E stale stdio connect guard never resurrects deleted server or leaks orphan slot" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-stale-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-stale-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("slow_init.py")?
         let init_started = tmp.join("init_started.txt")?
@@ -894,9 +894,9 @@ for line in sys.stdin:
 
 test "E2E rug-pull schema drift detection, approve_tool_schema persistence, and capability-aware pagination" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-rugpull-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-rugpull-")?
         defer { let _ = try tmp.close() }
-        let cfg_path = tmp.join("hemogoblin.toml")?
+        let cfg_path = tmp.join("linetap.toml")?
         let hashes_path = tmp.join("tool-hashes.json")?
         let script = tmp.join("paged_mcp.py")?
         std.sys.write_text(script, r#"import sys, json
@@ -1028,7 +1028,7 @@ for line in sys.stdin:
 
 test "E2E idle and mid-call stdio SIGKILL recovery, restarts counter, crash-loop circuit breaker, and fast shutdown" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-crash-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-crash-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("crashable_mcp.py")?
         let hang_file = tmp.join("hang_started.txt")?
@@ -1152,7 +1152,7 @@ for line in sys.stdin:
 
 test "E2E capability-aware discovery skips unsupported resources/prompts without stalling tools-only servers" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-cap-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-cap-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("tools_only.py")?
         // Deliberately NEVER replies to resources/list, resources/templates/list, or prompts/list!
@@ -1248,7 +1248,7 @@ test "E2E HTTP cold-start Discovery wait holds resources/templates/list until re
 
 test "E2E profile stream progress routing, cross-profile cancel isolation, and profile session eviction" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-prof-stream-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-prof-stream-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("prof_stream_mcp.py")?
         let def_started = tmp.join("def_started.txt")?

@@ -1,10 +1,10 @@
-# Hemogoblin — One gateway for all your AI tools.
-# Copy to hemogoblin.toml or run `hemogoblin init`.
+# Linetap — One gateway for all your AI tools.
+# Copy to linetap.toml or run `linetap init`.
 # Changes hot-reload automatically without restarting unchanged servers.
 
 schema_version = 1
 
-# Optional default profile applied to `/mcp` and `hemogoblin stdio` without `--profile`.
+# Optional default profile applied to `/mcp` and `linetap stdio` without `--profile`.
 # Omit (or set to "default") to expose all enabled servers with their per-server filters.
 # default_profile = "coding"
 
@@ -21,7 +21,7 @@ startup_timeout_ms = 15000
 call_timeout_ms = 30000
 
 # Require `Authorization: Bearer <token>` even on loopback HTTP (127.0.0.1 / ::1).
-# Non-loopback binds (e.g. 0.0.0.0) ALWAYS require a token via HEMOGOBLIN_AUTH_TOKEN or `<config_dir>/gateway-token`.
+# Non-loopback binds (e.g. 0.0.0.0) ALWAYS require a token via LINETAP_AUTH_TOKEN or `<config_dir>/gateway-token`.
 auth_token_required = false
 
 # On macOS, switch to accessory (menu-bar-only) mode when the main window is closed.
@@ -68,7 +68,7 @@ hide_dock_when_closed = false
 # bearer_env = "CONTEXT7_API_KEY"
 #
 # [servers.context7.headers]
-# X-Client = "hemogoblin"
+# X-Client = "linetap"
 
 # ---------------------------------------------------------------------------
 # Example 3: Remote Streamable HTTP MCP server (Multi-account OAuth 2.1)
@@ -82,13 +82,13 @@ hide_dock_when_closed = false
 # url = "https://mcp.linear.app/mcp"
 # oauth_scopes = ["read", "write"]
 # # Optional Client ID Metadata Document (CIMD) URL for OAuth 2.1 providers that support it:
-# oauth_client_metadata_url = "https://example.com/hemogoblin/oauth-client.json"
+# oauth_client_metadata_url = "https://example.com/linetap/oauth-client.json"
 # # Optional fixed loopback callback port for providers that require a pre-registered redirect URI:
 # oauth_redirect_port = 43123
 
 # ---------------------------------------------------------------------------
 # Profiles: tailor exposed servers & tools per AI client or workflow.
-# Route HTTP clients via `/mcp/<profile>` and stdio clients via `hemogoblin stdio --profile <profile>`.
+# Route HTTP clients via `/mcp/<profile>` and stdio clients via `linetap stdio --profile <profile>`.
 # ---------------------------------------------------------------------------
 
 # Explicit profile: exposes curated tools directly in `tools/list`.
@@ -101,7 +101,7 @@ hide_dock_when_closed = false
 # disabled_tools = []
 
 # Dynamic profile: replaces full upstream tool lists with two compact meta-tools
-# (`hemo_search_tools` + `hemo_call_tool`, ~357 prompt tokens total) while preserving full access on demand.
+# (`linetap_search_tools` + `linetap_call_tool`, ~357 prompt tokens total) while preserving full access on demand.
 # [profiles.compact]
 # display_name = "Compact (Dynamic Discovery)"
 # mode = "dynamic"

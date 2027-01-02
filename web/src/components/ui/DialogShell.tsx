@@ -32,11 +32,11 @@ export function DialogShell(props: DialogShellProps) {
       }}
     >
       <Dialog.Portal>
-        <Dialog.Backdrop className="hemo-backdrop fixed inset-0 z-50 bg-black/50" />
+        <Dialog.Backdrop className="linetap-backdrop fixed inset-0 z-50 bg-black/50" />
         <Dialog.Viewport className="fixed inset-0 z-50 flex items-center justify-center p-4">
           <Dialog.Popup
             initialFocus={props.initialFocus}
-            className={`hemo-dialog flex max-h-[86vh] w-full flex-col overflow-hidden rounded-[12px] border border-line bg-elevated text-ink outline-none ${props.widthClass ?? 'max-w-[620px]'} ${props.heightClass ?? ''}`}
+            className={`linetap-dialog flex max-h-[86vh] w-full flex-col overflow-hidden rounded-[12px] border border-line bg-elevated text-ink outline-none ${props.widthClass ?? 'max-w-[620px]'} ${props.heightClass ?? ''}`}
             style={{ boxShadow: 'var(--shadow-modal)' }}
           >
             <div className="flex items-start justify-between gap-3 border-b border-line-subtle px-5 py-3.5">

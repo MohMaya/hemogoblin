@@ -1,7 +1,7 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security Vulnerability
-    url: https://github.com/MohMaya/hemogoblin/security/advisories/new
+    url: https://github.com/MohMaya/linetap/security/advisories/new
     about: Please report security issues privately via GitHub Security Advisories instead of public issues.
   - name: Blood Toolchain Issues
     url: https://github.com/anomalyco/blood/issues

@@ -117,7 +117,7 @@ describe('catalog setup', () => {
     for (const slug of ['vercel', 'tldraw', 'excalidraw-plus']) {
       expect(buildCatalogSetup(connector(slug), '', '', '')).toMatchObject({
         start_oauth: true,
-        oauth_client_metadata_url: 'https://cdn.jsdelivr.net/gh/MohMaya/hemogoblin@main/docs/oauth-client.json',
+        oauth_client_metadata_url: 'https://cdn.jsdelivr.net/gh/MohMaya/linetap@main/docs/oauth-client.json',
         oauth_redirect_port: 43123,
       });
     }

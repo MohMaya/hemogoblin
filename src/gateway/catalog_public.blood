@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 /// Public documentation and search connectors.
 pub fn public_docs_connectors() -> Vec<CatalogConnector> {

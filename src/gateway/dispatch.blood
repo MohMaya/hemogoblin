@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 priv enum DispHttpCheckout {
     Client { hc: mcp.http.Client }
@@ -760,7 +760,7 @@ priv fn disp_prompt_result_stats(pr: mcp.Prompt.Result) -> (u64, str) {
     (total_bytes, out)
 }
 
-/// Preserves `hemo://<server_id>/...` disambiguation prefixes on returned `resources/read` contents.
+/// Preserves `linetap://<server_id>/...` disambiguation prefixes on returned `resources/read` contents.
 priv fn disp_rewrite_resource_contents(
     server_id: str,
     public_uri: str,
@@ -770,7 +770,7 @@ priv fn disp_rewrite_resource_contents(
     if public_uri == upstream_uri {
         return contents
     }
-    let ns_prefix = "hemo://$server_id/"
+    let ns_prefix = "linetap://$server_id/"
     if !public_uri.starts_with(ns_prefix) {
         return contents
     }
@@ -840,7 +840,7 @@ pub fn GatewayEngine.dispatch_tool_call_checked(
     }
 
     if !route.enabled {
-        let msg = "tool '$public_name' is disabled by Hemogoblin filter policy"
+        let msg = "tool '$public_name' is disabled by Linetap filter policy"
         let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
         record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), arguments_raw, msg, .Some(msg.clone()), .None, client_name)
         if dbg_on { eng.record_debug("dispatch", "dispatch.tools_call", public_name, "error", dbg_sp.finish(), msg) }
@@ -848,7 +848,7 @@ pub fn GatewayEngine.dispatch_tool_call_checked(
     }
 
     if route.schema_changed {
-        let msg = "Tool '$public_name' is paused because its schema or description changed since last approval. Review and approve the change in Hemogoblin to resume."
+        let msg = "Tool '$public_name' is paused because its schema or description changed since last approval. Review and approve the change in Linetap to resume."
         let lat_us = std.sys.Clock.now().saturating_sub(start_ns) / 1000u64
         record_gateway_call(eng, transport, route.server_id, "tools/call", public_name, .Error, lat_us, arguments_raw.len(), msg.len(), arguments_raw, msg, .Some(msg.clone()), .None, client_name)
         if dbg_on { eng.record_debug("dispatch", "dispatch.tools_call", public_name, "error", dbg_sp.finish(), "schema_changed:blocked") }
@@ -894,7 +894,7 @@ pub fn GatewayEngine.dispatch_tool_call_checked(
             return mcp.Tool.Result.error("Connection details unavailable. Reconnect before running this tool.")
         }
         if needs_approval {
-            let detail = "Hemogoblin · ${route.server_id} · ${route.upstream_name}\nThis may change or delete resources.\n$arguments_raw"
+            let detail = "Linetap · ${route.server_id} · ${route.upstream_name}\nThis may change or delete resources.\n$arguments_raw"
             let already_cancelled = cancel_flag is .Some(cf) && (cf.with { a => a.load(.Acquire) })
             let approved = !already_cancelled && !eng.should_stop() && ProcessMetricsSys.confirm_cloud_command(detail) == 1i32
             let cancelled = cancel_flag is .Some(cf) && (cf.with { a => a.load(.Acquire) })

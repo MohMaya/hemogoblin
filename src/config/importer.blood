@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 /// Legacy 5-client enum kept backward compatible for existing CLI and UI callers.
 @derive(Copy, Eq, Show)
@@ -160,7 +160,7 @@ pub fn ClientKind.supports_http(client: ClientKind) -> bool {
     }
 }
 
-/// Returns whether `client` defaults to stdio transport when connecting to Hemogoblin.
+/// Returns whether `client` defaults to stdio transport when connecting to Linetap.
 pub fn ClientKind.default_stdio(client: ClientKind) -> bool {
     !client.supports_http()
 }
@@ -190,7 +190,7 @@ pub struct ClientImportResult {
     pub found: bool = true
     pub servers: Vec<ServerConfig> = []
     pub warnings: Vec<str> = []
-    pub hemogoblin_ids: Vec<str> = []
+    pub linetap_ids: Vec<str> = []
     pub client_managed_ids: Vec<str> = []
     pub missing_container: bool = false
 }
@@ -202,8 +202,8 @@ pub struct DiscoveredConfigFile {
     pub scope: ConfigScope
     pub servers: Vec<ServerConfig> = []
     pub warnings: Vec<str> = []
-    pub has_hemogoblin: bool = false
-    pub hemogoblin_ids: Vec<str> = []
+    pub has_linetap: bool = false
+    pub linetap_ids: Vec<str> = []
     pub client_managed_ids: Vec<str> = []
     pub workspace_scoped_server_ids: Vec<str> = []
 }
@@ -217,8 +217,8 @@ pub struct ClientDiscovery {
     pub files: Vec<DiscoveredConfigFile> = []
     pub servers: Vec<ServerConfig> = []
     pub warnings: Vec<str> = []
-    pub has_hemogoblin: bool = false
-    pub hemogoblin_ids: Vec<str> = []
+    pub has_linetap: bool = false
+    pub linetap_ids: Vec<str> = []
     pub client_managed_ids: Vec<str> = []
 }
 
@@ -327,7 +327,7 @@ pub fn strip_jsonc(raw: str) -> str {
     out.to_str() ?? raw.clone()
 }
 
-/// Translates OpenCode `{env:VAR}` variable placeholders into Hemogoblin `${VAR}` syntax.
+/// Translates OpenCode `{env:VAR}` variable placeholders into Linetap `${VAR}` syntax.
 pub fn translate_opencode_env_syntax(raw: str) -> str {
     if !raw.contains("{env:") {
         return raw.clone()
@@ -1405,9 +1405,10 @@ priv fn basename_of_command(cmd: str) -> str {
     }
 }
 
-priv fn is_hemogoblin_binary(cmd: str) -> bool {
+priv fn is_linetap_binary(cmd: str) -> bool {
     let base = basename_of_command(cmd)
-    base == "hemogoblin" || base == "hemogoblin-dev"
+    // Also recognize legacy Hemogoblin entries so existing configs migrate cleanly to Linetap.
+    base == "linetap" || base == "linetap-dev" || base == "hemogoblin" || base == "hemogoblin-dev"
 }
 
 priv fn normalize_endpoint_path(ep: str) -> str {
@@ -1448,10 +1449,11 @@ priv fn url_matches_gateway_listener(
     path == norm_ep || path.starts_with("$norm_ep/")
 }
 
-/// Returns true when a server config entry points back to Hemogoblin itself (self-loop).
-/// Rejects ANY ID whose HTTP URL targets Hemogoblin's loopback listener (including `/mcp/<profile>`)
-/// OR whose stdio command/args invoke `hemogoblin` with `stdio` anywhere in `args`.
-pub fn is_hemogoblin_server_entry(
+/// Returns true when a server config entry points back to Linetap itself (self-loop),
+/// including legacy Hemogoblin gateway entries during upgrade migration.
+/// Rejects ANY ID whose HTTP URL targets Linetap's loopback listener (including `/mcp/<profile>`)
+/// OR whose stdio command/args invoke `linetap` (or legacy `hemogoblin`) with `stdio` anywhere in `args`.
+pub fn is_linetap_server_entry(
     srv: ServerConfig,
     gateway_host: str = "127.0.0.1",
     gateway_port: u16 = 7420u16,
@@ -1460,20 +1462,20 @@ pub fn is_hemogoblin_server_entry(
     match srv.transport {
         .Stdio { command, args, .. } => {
             let has_stdio = false
-            let has_hemo_arg = false
+            let has_linetap_arg = false
             for a in args {
                 if a == "stdio" {
                     has_stdio = true
                 }
-                if is_hemogoblin_binary(a) {
-                    has_hemo_arg = true
+                if is_linetap_binary(a) {
+                    has_linetap_arg = true
                 }
             }
-            if is_hemogoblin_binary(command) && has_stdio {
+            if is_linetap_binary(command) && has_stdio {
                 return true
             }
             let base = basename_of_command(command)
-            if base == "env" && has_hemo_arg && has_stdio {
+            if base == "env" && has_linetap_arg && has_stdio {
                 return true
             }
             false
@@ -1483,7 +1485,8 @@ pub fn is_hemogoblin_server_entry(
                 return true
             }
             let lower_id = std.text.ascii_lower_str(srv.id.trim())
-            (lower_id == "hemogoblin" || lower_id == "hemogoblin-dev") && is_loopback_http_endpoint(url)
+            (lower_id == "linetap" || lower_id == "linetap-dev" || lower_id == "hemogoblin" || lower_id == "hemogoblin-dev")
+                && is_loopback_http_endpoint(url)
         }
     }
 }
@@ -1496,8 +1499,8 @@ priv fn filter_self_loops(
 ) {
     let kept: Vec<ServerConfig> = []
     for srv in res.servers {
-        if is_hemogoblin_server_entry(srv, gateway_host, gateway_port, gateway_endpoint) {
-            res.hemogoblin_ids.push(srv.id.clone())
+        if is_linetap_server_entry(srv, gateway_host, gateway_port, gateway_endpoint) {
+            res.linetap_ids.push(srv.id.clone())
             res.warnings.push("Skipped '${srv.id}' because it points back to the gateway.")
         } else {
             kept.push(srv.clone_val())
@@ -1826,7 +1829,7 @@ priv fn probe_client(
         primary_scope: .Global
     }
     let seen_server_from: Map<str, str> = Map.new()
-    let seen_hemo: Map<str, bool> = Map.new()
+    let seen_linetap: Map<str, bool> = Map.new()
     let picked_primary_with_mcp = false
     let picked_primary_any = false
     let benign_missing_warnings: Vec<str> = []
@@ -1898,7 +1901,7 @@ priv fn probe_client(
             gateway_endpoint,
             extra_managed.view_of(),
         )
-        let has_mcp_content = !parsed.servers.is_empty() || !parsed.hemogoblin_ids.is_empty() || !parsed.client_managed_ids.is_empty()
+        let has_mcp_content = !parsed.servers.is_empty() || !parsed.linetap_ids.is_empty() || !parsed.client_managed_ids.is_empty()
         if has_mcp_content && !picked_primary_with_mcp {
             disc.primary_path = cand.path.clone()
             disc.primary_scope = cand.scope
@@ -1920,11 +1923,11 @@ priv fn probe_client(
                 }
             }
         }
-        for hid in parsed.hemogoblin_ids {
-            disc.has_hemogoblin = true
-            if !seen_hemo.contains(hid) {
-                seen_hemo.insert(hid.clone(), true)
-                disc.hemogoblin_ids.push(hid.clone())
+        for hid in parsed.linetap_ids {
+            disc.has_linetap = true
+            if !seen_linetap.contains(hid) {
+                seen_linetap.insert(hid.clone(), true)
+                disc.linetap_ids.push(hid.clone())
             }
         }
         for mid in parsed.client_managed_ids {
@@ -1947,15 +1950,15 @@ priv fn probe_client(
             scope: cand.scope
             servers: parsed.servers
             warnings: parsed.warnings
-            has_hemogoblin: !parsed.hemogoblin_ids.is_empty()
-            hemogoblin_ids: parsed.hemogoblin_ids
+            has_linetap: !parsed.linetap_ids.is_empty()
+            linetap_ids: parsed.linetap_ids
             client_managed_ids: parsed.client_managed_ids
             workspace_scoped_server_ids: ws_bound_ids
         })
     }
 
     // Only surface benign "no '<container>' object found" warnings if NO candidate file had MCP config.
-    if disc.found && disc.servers.is_empty() && !disc.has_hemogoblin && disc.client_managed_ids.is_empty() && disc.warnings.is_empty() {
+    if disc.found && disc.servers.is_empty() && !disc.has_linetap && disc.client_managed_ids.is_empty() && disc.warnings.is_empty() {
         for w in benign_missing_warnings {
             disc.warnings.push(w.clone())
         }
@@ -2114,7 +2117,7 @@ pub fn build_stdio_launcher_args(config_path: Option<str> = .None, profile: Opti
     args
 }
 
-/// Formats a single compact JSON entry object body for `"hemogoblin"` in `client`'s native schema.
+/// Formats a single compact JSON entry object body for `"linetap"` in `client`'s native schema.
 pub fn build_client_json_entry_body(
     client: ClientKind,
     host: str,
@@ -2169,14 +2172,14 @@ pub fn generate_snippet_for_client(
     port: u16,
     endpoint: str,
     use_stdio: bool,
-    executable: str = "hemogoblin",
+    executable: str = "linetap",
     config_path: Option<str> = .None,
     profile: Option<str> = .None,
     bearer_token: Option<str> = .None,
 ) -> str {
     if client == .Codex {
         let out = std.bytes.Bytes.new()
-        out.push_str("[mcp_servers.hemogoblin]\n")
+        out.push_str("[mcp_servers.linetap]\n")
         if use_stdio {
             let args = build_stdio_launcher_args(config_path, profile)
             out.push_str("command = ")
@@ -2193,7 +2196,7 @@ pub fn generate_snippet_for_client(
             toml.write_toml_basic_str(mut out, url)
             out.push_byte('\n')
             if bearer_token is .Some(tok) && !tok.trim().is_empty() {
-                out.push_str("\n[mcp_servers.hemogoblin.http_headers]\nAuthorization = ")
+                out.push_str("\n[mcp_servers.linetap.http_headers]\nAuthorization = ")
                 toml.write_toml_basic_str(mut out, "Bearer ${tok.trim()}")
                 out.push_byte('\n')
             }
@@ -2213,10 +2216,10 @@ pub fn generate_snippet_for_client(
         bearer_token,
     )
     let raw = match client {
-        .OpenCode => "{\"mcp\":{\"hemogoblin\":$entry}}"
-        .VsCode => "{\"servers\":{\"hemogoblin\":$entry}}"
-        .Zed => "{\"context_servers\":{\"hemogoblin\":$entry}}"
-        _ => "{\"mcpServers\":{\"hemogoblin\":$entry}}"
+        .OpenCode => "{\"mcp\":{\"linetap\":$entry}}"
+        .VsCode => "{\"servers\":{\"linetap\":$entry}}"
+        .Zed => "{\"context_servers\":{\"linetap\":$entry}}"
+        _ => "{\"mcpServers\":{\"linetap\":$entry}}"
     }
     std.json.format_pretty(raw) ?? raw
 }
@@ -2228,7 +2231,7 @@ pub fn generate_client_snippet(
     port: u16,
     endpoint: str,
     use_stdio: bool,
-    executable: str = "hemogoblin",
+    executable: str = "linetap",
     config_path: Option<str> = .None,
 ) -> str {
     let client = ClientKind.from_import_source(source)

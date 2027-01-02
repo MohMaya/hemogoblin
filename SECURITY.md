@@ -4,26 +4,26 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x` | Yes |
+| `0.2.x` | Yes |
 
 ## Reporting a Vulnerability
 
 Please **do not** open a public GitHub issue for security vulnerabilities.
 
-Instead, report vulnerabilities privately via **[GitHub Security Advisories](https://github.com/MohMaya/hemogoblin/security/advisories/new)**. Include:
+Instead, report vulnerabilities privately via **[GitHub Security Advisories](https://github.com/MohMaya/linetap/security/advisories/new)**. Include:
 
 - A description of the issue and its potential impact
 - Minimal reproduction steps or configuration snippet (with any real secrets removed)
-- Your OS, architecture, and Hemogoblin / Blood version
+- Your OS, architecture, and Linetap / Blood version
 
 We will acknowledge receipt promptly, coordinate a fix, and credit reporters who wish to be acknowledged.
 
 ## Security Design
 
-- **In-process macOS control plane:** On macOS, the desktop UI communicates strictly over `WKScriptMessageHandlerWithReply` against bundled `hemo://app/` assets — zero TCP control-plane mutation endpoints are exposed by default.
+- **In-process macOS control plane:** On macOS, the desktop UI communicates strictly over `WKScriptMessageHandlerWithReply` against bundled `linetap://app/` assets — zero TCP control-plane mutation endpoints are exposed by default.
 - **Token-gated `--web` mode:** Opt-in `--web` mode (and default `ui` on Linux) protects `POST /api/control/rpc` and `GET /api/control/events` with a per-launch 256-bit constant-time-verified bearer token.
 - **HTTP DNS-rebinding & CSRF protection:** Every HTTP route validates `Host` (rejecting missing, duplicate, non-loopback, or mismatched-port headers), `Origin`, and `Sec-Fetch-Site` (`cross-site`/`same-site` blocked), and sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-- **Fail-closed non-loopback binding:** Hemogoblin binds to `127.0.0.1:7420` by default and refuses non-loopback binds (`0.0.0.0`, `::`, LAN IPs) without a configured bearer token. Pass `--require-auth` (or `auth_token_required = true`) to enforce bearer auth on loopback too.
+- **Fail-closed non-loopback binding:** Linetap binds to `127.0.0.1:7420` by default and refuses non-loopback binds (`0.0.0.0`, `::`, LAN IPs) without a configured bearer token. Pass `--require-auth` (or `auth_token_required = true`) to enforce bearer auth on loopback too.
 - **SSRF, DNS-pinning & redirect guards:** `SafePooledHttpClient` and `SafeHttpClientFetch*` block metadata and forbidden hosts first, enforce `allow_http: false` and `allow_private_ips: false` on remote HTTPS, pin explicit local/LAN lookups without auto-redirects, validate 3xx `Location` headers (closing linear body handles on rejection), and bound `execute_all` response and batch sizes (`BodyTooLarge`).
 - **TLS 1.3 & Cryptography:** Wires `crypto.awslc` and `tls.awslc` (AWS-LC) explicitly with no fallback to unaudited crypto.
 - **Tool Rug-Pull Guard:** Persists approved SHA-256 hashes of `(name, description, input_schema)` in `tool-hashes.json` (`0600`) and flags unexpected upstream schema mutations as **Schema changed** alerts.

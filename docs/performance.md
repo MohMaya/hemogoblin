@@ -6,8 +6,8 @@ All numbers below are measured on **Apple Silicon (`arm64`, macOS 15)** using Bl
 
 | Metric | Measurement |
 | --- | --- |
-| Release binary (`target/hemogoblin`) | **7.8 MiB** (`arm64` Mach-O) |
-| Packaged macOS app (`target/Hemogoblin.app`) | **9.9 MiB** *(includes native shell + offline fonts + UI)* |
+| Release binary (`target/linetap`) | **7.9 MiB** (`arm64` Mach-O) |
+| Packaged macOS app (`target/Linetap.app`) | **9.9 MiB** *(includes native shell + offline fonts + UI)* |
 | Web UI bundle (`web/dist/`) | **1.4 MiB** raw *(JS **278.2 KiB** gz, CSS **11.1 KiB** gz)* |
 | Headless daemon RSS (`smoke.py 200 400`, 398 tools) | **12.5 MiB** (`12,832 KiB`) |
 | Desktop app physical footprint *(incl. WebKit helpers)* | **~95 MiB** open → **~52.5 MiB** closed |
@@ -16,11 +16,11 @@ All numbers below are measured on **Apple Silicon (`arm64`, macOS 15)** using Bl
 
 ## Live Multi-Account Stress Results (516 Active Tools)
 
-Measured on branch `sc/heavy-perf-pass` against the rebuilt `target/Hemogoblin.app` release binary with **190/190 read-only calls OK and 0 errors** across 3 remote HTTPS MCP accounts (all payloads synthetic/redacted; zero private data recorded):
+Measured on branch `sc/heavy-perf-pass` against the rebuilt pre-rename `0.1.x` release binary with **190/190 read-only calls OK and 0 errors** across 3 remote HTTPS MCP accounts (all payloads synthetic/redacted; zero private data recorded):
 
 | Metric | Before (`9d9a034`) | After (`sc/heavy-perf-pass`) | Change |
 | --- | ---: | ---: | --- |
-| `hemo_search_tools` (300 @ c=10) | `390.2 req/s` (`p50 24.19ms`, `p95 34.41ms`) | **`3,319.8 req/s` (`p50 2.90ms`, `p95 3.57ms`)** | **8.5× throughput, 8.3× faster p50** |
+| `linetap_search_tools` (300 @ c=10) | `390.2 req/s` (`p50 24.19ms`, `p95 34.41ms`) | **`3,319.8 req/s` (`p50 2.90ms`, `p95 3.57ms`)** | **8.5× throughput, 8.3× faster p50** |
 | Unknown-tool error path (300 @ c=20) | `603.6 req/s` (`p50 31.65ms`, `p95 39.29ms`) | **`13,888 req/s` (`p50 1.30ms`, `p95 1.97ms`)** | **23× throughput, 24.3× faster p50** |
 | Stage 1 `http.request` allocs / churn | `6,353/op` (`9,082.1 MB`) | **`25/op` (`140.0 MB`)** | **254× fewer allocs, -98.5% churn** |
 | Stage 2 `http.request` allocs / churn | `11,012/op` (`14.79 MB/op`) | **`580/op` (`0.87 MB/op`)** | **19× fewer allocs, -94.1% churn** |
@@ -40,19 +40,19 @@ Measured on branch `sc/heavy-perf-pass` against the rebuilt `target/Hemogoblin.a
 
 | Benchmark | Median (`ns/iter`) | `p95` (`ns/iter`) | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `hemogoblin.bench_glob_match` | `11.78` | `12.19` | `1.8 MiB` |
-| `hemogoblin.bench_redact_preview` | `163.7` | `169.0` | `1.9 MiB` |
-| `hemogoblin.bench_strip_jsonc` | `214.2` | `217.0` | `1.8 MiB` |
-| `hemogoblin.bench_route_table_build` (16 tools) | `4,490.6` | `4,647.4` | `2.2 MiB` |
-| `hemogoblin.bench_dynamic_search_tools` (64 tools, unindexed) | `5,608.6` | `6,247.1` | `2.5 MiB` |
-| `hemogoblin.bench_dynamic_search_tools_500_indexed` (500 tools, cached index) | **`15,758`** | `16,583` | `3.6 MiB` |
-| `hemogoblin.bench_route_table_build_500` (500 tools) | **`231,531`** | `238,292` | `4.0 MiB` |
+| `linetap.bench_glob_match` | `11.78` | `12.19` | `1.8 MiB` |
+| `linetap.bench_redact_preview` | `163.7` | `169.0` | `1.9 MiB` |
+| `linetap.bench_strip_jsonc` | `214.2` | `217.0` | `1.8 MiB` |
+| `linetap.bench_route_table_build` (16 tools) | `4,490.6` | `4,647.4` | `2.2 MiB` |
+| `linetap.bench_dynamic_search_tools` (64 tools, unindexed) | `5,608.6` | `6,247.1` | `2.5 MiB` |
+| `linetap.bench_dynamic_search_tools_500_indexed` (500 tools, cached index) | **`15,758`** | `16,583` | `3.6 MiB` |
+| `linetap.bench_route_table_build_500` (500 tools) | **`231,531`** | `238,292` | `4.0 MiB` |
 
 The 500-tool benchmarks make the caching payoff explicit: skipping per-request route builds avoids `~232 µs` of CPU and `~14 MB` of real-world schema cloning/SHA-256 hashing on every call.
 
 ## Profiling & Debug Workflow
 
-Pass `--debug` (or `HEMOGOBLIN_DEBUG=1`, or `debug = true` under `[gateway]`) to enable `DebugSpan` counters (microsecond timings, heap alloc counts, allocated bytes, buffer copies) and macOS `physical_footprint_kb`. Add `--debug-log PATH` to append redacted NDJSON trace events to disk.
+Pass `--debug` (or `LINETAP_DEBUG=1`, or `debug = true` under `[gateway]`) to enable `DebugSpan` counters (microsecond timings, heap alloc counts, allocated bytes, buffer copies) and macOS `physical_footprint_kb`. Add `--debug-log PATH` to append redacted NDJSON trace events to disk.
 
 ```bash
 make debug          # launch native macOS app with --debug + target/debug-trace.jsonl
@@ -69,7 +69,7 @@ Reproduce the isolated smoke suites locally on macOS:
 
 ```bash
 make app
-python3 scripts/smoke.py target/Hemogoblin.app/Contents/MacOS/hemogoblin 200 400
-python3 scripts/smoke_oauth.py target/Hemogoblin.app/Contents/MacOS/hemogoblin
-python3 scripts/smoke_reconnect.py target/Hemogoblin.app/Contents/MacOS/hemogoblin
+python3 scripts/smoke.py target/Linetap.app/Contents/MacOS/linetap 200 400
+python3 scripts/smoke_oauth.py target/Linetap.app/Contents/MacOS/linetap
+python3 scripts/smoke_reconnect.py target/Linetap.app/Contents/MacOS/linetap
 ```

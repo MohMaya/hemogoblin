@@ -222,9 +222,9 @@
     flex-shrink: 0;
   }
 
-  html.hemo-native,
-  html.hemo-native body,
-  html.hemo-native #root {
+  html.linetap-native,
+  html.linetap-native body,
+  html.linetap-native #root {
     background-color: transparent;
   }
 
@@ -310,35 +310,35 @@
   }
 }
 
-.hemo-sidebar-traffic-spacer {
+.linetap-sidebar-traffic-spacer {
   height: 12px;
 }
 
-html.hemo-native .hemo-sidebar-traffic-spacer {
+html.linetap-native .linetap-sidebar-traffic-spacer {
   height: 38px;
 }
 
-.hemo-sidebar {
+.linetap-sidebar {
   background-color: var(--bg-sidebar);
 }
 
-html.hemo-native .hemo-sidebar {
+html.linetap-native .linetap-sidebar {
   background-color: var(--bg-sidebar-native);
 }
 
-.hemo-dot-canvas {
+.linetap-dot-canvas {
   background-color: var(--bg-app);
   background-image: radial-gradient(circle, var(--dot-grid) 1px, transparent 1px);
   background-size: 20px 20px;
   background-position: 10px 10px;
 }
 
-.hemo-drag-region {
+.linetap-drag-region {
   -webkit-app-region: drag;
   user-select: none;
 }
 
-.hemo-no-drag {
+.linetap-no-drag {
   -webkit-app-region: no-drag;
 }
 
@@ -370,7 +370,7 @@ html.hemo-native .hemo-sidebar {
 }
 
 /* Motion discipline: calm, fast, compositor-only, interruptible, reduced-motion compliant */
-@keyframes hemo-toast-in {
+@keyframes linetap-toast-in {
   from {
     opacity: 0;
     transform: translateY(8px);
@@ -381,22 +381,22 @@ html.hemo-native .hemo-sidebar {
   }
 }
 
-.hemo-backdrop {
+.linetap-backdrop {
   opacity: 1;
   transition: opacity 150ms var(--ease-out);
 }
 
-.hemo-backdrop[data-starting-style],
-.hemo-backdrop[data-ending-style] {
+.linetap-backdrop[data-starting-style],
+.linetap-backdrop[data-ending-style] {
   opacity: 0;
 }
 
-.hemo-backdrop[data-ending-style] {
+.linetap-backdrop[data-ending-style] {
   transition-duration: 120ms;
   pointer-events: none;
 }
 
-.hemo-dialog {
+.linetap-dialog {
   opacity: 1;
   transform: translate3d(0, 0, 0) scale(1);
   transition:
@@ -404,18 +404,18 @@ html.hemo-native .hemo-sidebar {
     transform 160ms var(--ease-out);
 }
 
-.hemo-dialog[data-starting-style],
-.hemo-dialog[data-ending-style] {
+.linetap-dialog[data-starting-style],
+.linetap-dialog[data-ending-style] {
   opacity: 0;
   transform: translate3d(0, 6px, 0) scale(0.97);
 }
 
-.hemo-dialog[data-ending-style] {
+.linetap-dialog[data-ending-style] {
   transition-duration: 120ms;
   pointer-events: none;
 }
 
-.hemo-palette {
+.linetap-palette {
   opacity: 1;
   transform: translate3d(0, 0, 0) scale(1);
   transition:
@@ -423,18 +423,18 @@ html.hemo-native .hemo-sidebar {
     transform 110ms var(--ease-out);
 }
 
-.hemo-palette[data-starting-style],
-.hemo-palette[data-ending-style] {
+.linetap-palette[data-starting-style],
+.linetap-palette[data-ending-style] {
   opacity: 0;
   transform: translate3d(0, -4px, 0) scale(0.985);
 }
 
-.hemo-palette[data-ending-style] {
+.linetap-palette[data-ending-style] {
   transition-duration: 90ms;
   pointer-events: none;
 }
 
-.hemo-drawer {
+.linetap-drawer {
   opacity: 1;
   transform: translate3d(0, 0, 0);
   transition:
@@ -442,18 +442,18 @@ html.hemo-native .hemo-sidebar {
     transform 200ms var(--ease-drawer);
 }
 
-.hemo-drawer[data-starting-style],
-.hemo-drawer[data-ending-style] {
+.linetap-drawer[data-starting-style],
+.linetap-drawer[data-ending-style] {
   opacity: 0;
   transform: translate3d(24px, 0, 0);
 }
 
-.hemo-drawer[data-ending-style] {
+.linetap-drawer[data-ending-style] {
   transition-duration: 150ms;
   pointer-events: none;
 }
 
-.hemo-menu {
+.linetap-menu {
   opacity: 1;
   transform: scale(1);
   transform-origin: var(--transform-origin, top right);
@@ -462,22 +462,22 @@ html.hemo-native .hemo-sidebar {
     transform 120ms var(--ease-out);
 }
 
-.hemo-menu[data-starting-style],
-.hemo-menu[data-ending-style] {
+.linetap-menu[data-starting-style],
+.linetap-menu[data-ending-style] {
   opacity: 0;
   transform: scale(0.96);
 }
 
-.hemo-menu[data-ending-style] {
+.linetap-menu[data-ending-style] {
   transition-duration: 90ms;
   pointer-events: none;
 }
 
-.hemo-menu[data-instant] {
+.linetap-menu[data-instant] {
   transition-duration: 0ms;
 }
 
-.hemo-tooltip {
+.linetap-tooltip {
   opacity: 1;
   transform: scale(1);
   transform-origin: var(--transform-origin, top center);
@@ -486,23 +486,23 @@ html.hemo-native .hemo-sidebar {
     transform 110ms var(--ease-out);
 }
 
-.hemo-tooltip[data-starting-style],
-.hemo-tooltip[data-ending-style] {
+.linetap-tooltip[data-starting-style],
+.linetap-tooltip[data-ending-style] {
   opacity: 0;
   transform: scale(0.96);
 }
 
-.hemo-tooltip[data-ending-style] {
+.linetap-tooltip[data-ending-style] {
   transition-duration: 80ms;
   pointer-events: none;
 }
 
-.hemo-tooltip[data-instant] {
+.linetap-tooltip[data-instant] {
   transition-duration: 0ms;
 }
 
-.hemo-toast {
-  animation: hemo-toast-in 150ms var(--ease-out);
+.linetap-toast {
+  animation: linetap-toast-in 150ms var(--ease-out);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -515,16 +515,16 @@ html.hemo-native .hemo-sidebar {
     scroll-behavior: auto !important;
   }
 
-  .hemo-dialog[data-starting-style],
-  .hemo-dialog[data-ending-style],
-  .hemo-palette[data-starting-style],
-  .hemo-palette[data-ending-style],
-  .hemo-drawer[data-starting-style],
-  .hemo-drawer[data-ending-style],
-  .hemo-menu[data-starting-style],
-  .hemo-menu[data-ending-style],
-  .hemo-tooltip[data-starting-style],
-  .hemo-tooltip[data-ending-style] {
+  .linetap-dialog[data-starting-style],
+  .linetap-dialog[data-ending-style],
+  .linetap-palette[data-starting-style],
+  .linetap-palette[data-ending-style],
+  .linetap-drawer[data-starting-style],
+  .linetap-drawer[data-ending-style],
+  .linetap-menu[data-starting-style],
+  .linetap-menu[data-ending-style],
+  .linetap-tooltip[data-starting-style],
+  .linetap-tooltip[data-ending-style] {
     transform: none !important;
   }
 }

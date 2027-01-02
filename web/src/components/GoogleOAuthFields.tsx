@@ -30,7 +30,7 @@ export function GoogleOAuthFields({ setup, onChange, quotaProject }: {
         />
       </label>
       <p id="google-env-help" className="type-caption text-ink-muted">
-        Enter only the variable name. Set its value in the environment that starts Hemogoblin, then restart the app.
+        Enter only the variable name. Set its value in the environment that starts Linetap, then restart the app.
       </p>
       {quotaProject && (
         <label className="block type-meta font-medium text-ink-secondary">

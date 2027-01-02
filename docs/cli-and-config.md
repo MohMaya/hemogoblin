@@ -4,34 +4,34 @@
 
 ```bash
 # 1. Launch the native macOS desktop UI + shared daemon (default)
-hemogoblin
-# (Pass --web on macOS or run `hemogoblin` on Linux for the tokenized browser UI)
+linetap
+# (Pass --web on macOS or run `linetap` on Linux for the tokenized browser UI)
 
 # 2. Discover installed AI clients and preview a comment-preserving migration diff
-hemogoblin clients list
-hemogoblin clients connect cursor           # dry-run diff preview
-hemogoblin clients connect cursor --write   # writes 0600 .bak backup, migrates servers, connects Cursor
-hemogoblin clients backups                  # list timestamped backups
-hemogoblin clients restore <backup-path>    # 1-click restore
+linetap clients list
+linetap clients connect cursor           # dry-run diff preview
+linetap clients connect cursor --write   # writes 0600 .bak backup, migrates servers, connects Cursor
+linetap clients backups                  # list timestamped backups
+linetap clients restore <backup-path>    # 1-click restore
 
 # 3. Check live daemon health, run diagnostics, inspect logs, or restart cleanly
-hemogoblin status
-hemogoblin doctor
-hemogoblin logs --lines 50
-hemogoblin restart
+linetap status
+linetap doctor
+linetap logs --lines 50
+linetap restart
 
 # 4. Run headless or bridge a stdio client to a specific profile
-hemogoblin serve --config hemogoblin.toml --port 7420
-hemogoblin stdio --profile compact
+linetap serve --config linetap.toml --port 7420
+linetap stdio --profile compact
 
 # 5. Manage OAuth 2.1 sessions from the terminal
-hemogoblin auth status
-hemogoblin auth login linear_work --no-browser
-hemogoblin auth refresh linear_work
-hemogoblin auth logout linear_work
+linetap auth status
+linetap auth login linear_work --no-browser
+linetap auth refresh linear_work
+linetap auth logout linear_work
 
-# 6. Install ~/.local/bin/hemogoblin symlink pointing to the current binary
-hemogoblin install-cli
+# 6. Install ~/.local/bin/linetap symlink pointing to the current binary
+linetap install-cli
 ```
 
 ## Add a connector
@@ -39,10 +39,10 @@ hemogoblin install-cli
 Press **⌘N**, type the provider’s name and press **Enter**. Open the setup guide to check prerequisites. A label like **Work** distinguishes a second account and previews its tool prefix.
 
 - **Browser sign-in** — Choose the region or environment first. For PayPal, start in Sandbox. Select **Add & sign in** and review the access request. In web mode, open **Overview → Copy sign-in link**.
-- **Tokens and keys** — Paste only the credential. Hemogoblin adds the header or environment variable and saves the value in plain text in the private config file. For GitHub, limit a personal access token to the repositories you need. For Datadog, match the site to your account. Replace rejected credentials under **Settings**.
+- **Tokens and keys** — Paste only the credential. Linetap adds the header or environment variable and saves the value in plain text in the private config file. For GitHub, limit a personal access token to the repositories you need. For Datadog, match the site to your account. Replace rejected credentials under **Settings**.
 - **Local commands** — Review the command and install its prerequisites. Select a folder for Filesystem, Git or Memory and an existing file for SQLite. Use a restricted database role for Postgres or MongoDB.
 
-Check **Tools** after connecting. [OAuth · Preview](connector-compatibility.md) marks providers where Hemogoblin has yet to complete a live sign-in. Access still depends on your plan, account permissions and organization policies.
+Check **Tools** after connecting. [OAuth · Preview](connector-compatibility.md) marks providers where Linetap has yet to complete a live sign-in. Access still depends on your plan, account permissions and organization policies.
 
 ![Selecting a Datadog region before adding a token](assets/ui-connector-setup.png)
 
@@ -50,21 +50,21 @@ For a region-specific server such as Knock, choose the region before you sign in
 
 ### AWS account access
 
-For the [local AWS proxy](https://github.com/aws/mcp-proxy-for-aws), choose an AWS CLI profile with a read-only role. Check the account first with `aws sts get-caller-identity --profile team-readonly`, replacing `team-readonly` with your profile name. Hemogoblin passes that name explicitly with `--profile` and starts the proxy with `--read-only`. Changing the account label or your shell’s `AWS_PROFILE` leaves the selected profile unchanged. AWS Knowledge provides public documentation without account access.
+For the [local AWS proxy](https://github.com/aws/mcp-proxy-for-aws), choose an AWS CLI profile with a read-only role. Check the account first with `aws sts get-caller-identity --profile team-readonly`, replacing `team-readonly` with your profile name. Linetap passes that name explicitly with `--profile` and starts the proxy with `--read-only`. Changing the account label or your shell’s `AWS_PROFILE` leaves the selected profile unchanged. AWS Knowledge provides public documentation without account access.
 
 ### Google Cloud
 
-Create a **Desktop app** OAuth client and enable the [Cloud CLI Execution API](https://docs.cloud.google.com/sdk/use-gcloud-mcp) on a billing-enabled project. Grant MCP Tool User and only the IAM roles needed for the commands you intend to run. Start Hemogoblin from an environment that supplies the client secret. For example, with `HEMOGOBLIN_GOOGLE_CLIENT_SECRET` already exported, run `/Applications/Hemogoblin.app/Contents/MacOS/hemogoblin ui` after quitting the existing app. Enter the variable name, client ID and quota project ID in setup. The private config stores the variable name. The OAuth store retains client credentials for refresh.
+Create a **Desktop app** OAuth client and enable the [Cloud CLI Execution API](https://docs.cloud.google.com/sdk/use-gcloud-mcp) on a billing-enabled project. Grant MCP Tool User and only the IAM roles needed for the commands you intend to run. Start Linetap from an environment that supplies the client secret. For example, with `LINETAP_GOOGLE_CLIENT_SECRET` already exported, run `/Applications/Linetap.app/Contents/MacOS/linetap ui` after quitting the existing app. Enter the variable name, client ID and quota project ID in setup. The private config stores the variable name. The OAuth store retains client credentials for refresh.
 
-The service menu also offers BigQuery, Cloud Monitoring, Cloud Run, Cloud Storage and Firestore. Enable the [corresponding API and MCP service](https://docs.cloud.google.com/mcp/supported-products) for each one you add. Choose a limited IAM role. Hemogoblin asks on the gateway computer before each call, including reads. Check the connection, project and command. Cancel, timeout, a second simultaneous prompt or a missing desktop dialog prevents execution. Linux requires Zenity at `/usr/bin/zenity`. Shorten requests that exceed the 1,024-byte prompt limit.
+The service menu also offers BigQuery, Cloud Monitoring, Cloud Run, Cloud Storage and Firestore. Enable the [corresponding API and MCP service](https://docs.cloud.google.com/mcp/supported-products) for each one you add. Choose a limited IAM role. Linetap asks on the gateway computer before each call, including reads. Check the connection, project and command. Cancel, timeout, a second simultaneous prompt or a missing desktop dialog prevents execution. Linux requires Zenity at `/usr/bin/zenity`. Shorten requests that exceed the 1,024-byte prompt limit.
 
 ### Google Workspace
 
-Follow [Google’s setup guide](https://developers.google.com/workspace/guides/configure-mcp-servers) to enable each service’s MCP API. Create a Desktop app client with **Use this client for an AI-powered agent** selected. For your own account, use personal mode. Supply the secret to Hemogoblin through the environment as described above. Use separate connections for each service and account.
+Follow [Google’s setup guide](https://developers.google.com/workspace/guides/configure-mcp-servers) to enable each service’s MCP API. Create a Desktop app client with **Use this client for an AI-powered agent** selected. For your own account, use personal mode. Supply the secret to Linetap through the environment as described above. Use separate connections for each service and account.
 
 The catalog requests read access only for the selected service. Gmail can also [create new drafts](https://developers.google.com/workspace/gmail/api/reference/mcp/tools_list/create_draft) if you choose that option. Sending is excluded. Gmail access uses [restricted scopes](https://developers.google.com/workspace/gmail/api/auth/scopes). Public apps can require verification and a security assessment.
 
-Google can list tools outside your grant. Calls that require [Google approval forms](https://developers.google.com/workspace/guides/mcp-elicitation) cannot complete in Hemogoblin. For a smaller tool list you can change the endpoint from `/mcp/v1` to `/mcp/v1self` and sign in again, except for People.
+Google can list tools outside your grant. Calls that require [Google approval forms](https://developers.google.com/workspace/guides/mcp-elicitation) cannot complete in Linetap. For a smaller tool list you can change the endpoint from `/mcp/v1` to `/mcp/v1self` and sign in again, except for People.
 
 ### Providers that require extra registration
 
@@ -85,8 +85,8 @@ COMMANDS:
   import       Import MCP servers from OpenCode, Claude, Cursor, VS Code, Codex, Windsurf, Zed, Antigravity
   auth         Manage OAuth 2.1 authentication (status | login <id> | logout <id> | refresh <id>)
   inspect      Show configured servers and RSS offline (add --connect to probe live upstreams)
-  init         Write a starter hemogoblin.toml configuration file
-  install-cli  Install ~/.local/bin/hemogoblin symlink pointing to this executable
+  init         Write a starter linetap.toml configuration file
+  install-cli  Install ~/.local/bin/linetap symlink pointing to this executable
 
 OPTIONS (accepted before or after subcommand; --flag=value supported):
   --config PATH     Config file path (.toml or .json)
@@ -97,8 +97,8 @@ OPTIONS (accepted before or after subcommand; --flag=value supported):
   --require-auth    Require Authorization: Bearer <token> even on loopback HTTP
   --standalone      Run `stdio` as an isolated in-process gateway instead of bridging to the daemon
   --json            Emit machine-readable JSON output
-  --debug           Enable detailed structured logging & profiling (or HEMOGOBLIN_DEBUG=1)
-  --debug-log PATH  Append NDJSON debug events to PATH (or HEMOGOBLIN_DEBUG_LOG=PATH)
+  --debug           Enable detailed structured logging & profiling (or LINETAP_DEBUG=1)
+  --debug-log PATH  Append NDJSON debug events to PATH (or LINETAP_DEBUG_LOG=PATH)
   --no-browser      With `auth login`, print a private link to open in your preferred browser profile
   --connect         With `inspect`, start enabled servers and report tools, tokens, and errors
   --from SOURCE     Import source: auto | opencode | claude | cursor | vscode | codex | windsurf | zed | antigravity
@@ -128,15 +128,15 @@ OPTIONS (accepted before or after subcommand; --flag=value supported):
 
 ## Manual Client Setup
 
-In most cases use **Clients → Connect & migrate** in the desktop app or `hemogoblin clients connect <slug> --write` (supported slugs: `opencode`, `claude-desktop`, `claude-code`, `cursor`, `vscode`, `codex`, `windsurf`, `zed`, `antigravity`).
+In most cases use **Clients → Connect & migrate** in the desktop app or `linetap clients connect <slug> --write` (supported slugs: `opencode`, `claude-desktop`, `claude-code`, `cursor`, `vscode`, `codex`, `windsurf`, `zed`, `antigravity`).
 
-For manual edits, point HTTP clients at `http://127.0.0.1:7420/mcp` (append `/<profile>` for a named profile) and `stdio` clients at `hemogoblin stdio` (add `"--profile", "<name>"` to bind a profile):
+For manual edits, point HTTP clients at `http://127.0.0.1:7420/mcp` (append `/<profile>` for a named profile) and `stdio` clients at `linetap stdio` (add `"--profile", "<name>"` to bind a profile):
 
 ```json
 // HTTP clients (OpenCode, Cursor, VS Code, Windsurf, Zed, Claude Code, Antigravity)
 {
   "mcpServers": {
-    "hemogoblin": {
+    "linetap": {
       "url": "http://127.0.0.1:7420/mcp"
     }
   }
@@ -147,17 +147,17 @@ For manual edits, point HTTP clients at `http://127.0.0.1:7420/mcp` (append `/<p
 // stdio clients (Claude Desktop — bridges into the running daemon over daemon.sock)
 {
   "mcpServers": {
-    "hemogoblin": {
-      "command": "/Users/you/.local/bin/hemogoblin",
+    "linetap": {
+      "command": "/Users/you/.local/bin/linetap",
       "args": ["stdio"]
     }
   }
 }
 ```
 
-## Configuration (`hemogoblin.toml`)
+## Configuration (`linetap.toml`)
 
-Hemogoblin reads `.toml` or `.json` files, checking `./hemogoblin.toml` first, then `~/Library/Application Support/Hemogoblin/hemogoblin.toml` on macOS or `~/.config/hemogoblin/hemogoblin.toml` on Linux. See [`examples/hemogoblin.example.toml`](../examples/hemogoblin.example.toml) for a full annotated sample. `${VAR}` placeholders expand from the process environment; unset variables remain literal.
+Linetap reads `.toml` or `.json` files, checking `./linetap.toml` first, then `~/Library/Application Support/Linetap/linetap.toml` on macOS or `~/.config/linetap/linetap.toml` on Linux. See [`examples/linetap.example.toml`](../examples/linetap.example.toml) for a full annotated sample. `${VAR}` placeholders expand from the process environment; unset variables remain literal.
 
 ```toml
 schema_version = 1
@@ -202,7 +202,7 @@ deny_tools = ["*_delete_*"]
 
 [profiles.compact]
 display_name = "Compact (Dynamic)"
-mode = "dynamic"             # exposes only hemo_search_tools + hemo_call_tool (~357 tok)
+mode = "dynamic"             # exposes only linetap_search_tools + linetap_call_tool (~357 tok)
 ```
 
 **Filter precedence:** `disabled_tools` and `deny_*` patterns always override `allow_*` patterns (`*` and `?` globs).

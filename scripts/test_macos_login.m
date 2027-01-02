@@ -42,7 +42,7 @@ static int registrations;
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        assert(temporaryBundle([NSURL fileURLWithPath:@"/private/tmp/AppTranslocation/123/d/Hemogoblin.app"]));
+        assert(temporaryBundle([NSURL fileURLWithPath:@"/private/tmp/AppTranslocation/123/d/Linetap.app"]));
         assert(!temporaryBundle([NSURL fileURLWithPath:@"/usr/bin/true"]));
         if (argc == 3) {
             assert(temporaryBundle([NSURL fileURLWithPath:@(argv[1])]));
@@ -57,7 +57,7 @@ int main(int argc, const char *argv[]) {
         [launch setParamDescriptor:[NSAppleEventDescriptor descriptorWithEnumCode:keyAELaunchedAsLogInItem]
                        forKeyword:keyAEPropData];
         assert(isLoginLaunch(launch));
-        HemoMenu *menu = [HemoMenu new];
+        LinetapMenu *menu = [LinetapMenu new];
         FakeLogin *service = FakeLogin.mainAppService;
         assert(![menu applyLoginDefault] && !applied);
         menu.installed = YES;

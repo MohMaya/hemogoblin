@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 /// Typed diagnostic cause attached to server failures and metrics.
 @derive(Copy, Eq, Show)
@@ -481,7 +481,7 @@ pub fn build_http_client_config_with_env(
     oauth_bearer: Option<str> = .None,
     protocol_mode: mcp.client.ProtocolMode = .Auto,
 ) -> mcp.http.Client.Config fails { mcp.http.Error } {
-    let client_cfg = mcp.client.Client.Config.new("hemogoblin", VERSION.clone())
+    let client_cfg = mcp.client.Client.Config.new("linetap", VERSION.clone())
     client_cfg.max_message_bytes = max_message_bytes
     client_cfg.mode = protocol_mode
     let hdrs: Vec<mcp.http.Header> = []
@@ -949,7 +949,7 @@ priv fn open_stdio_upstream_with_mode(
     fails { mcp.client.Error, UpstreamError }
 {
     let cmd = build_stdio_command_with_env(command, args, cwd, env, parent_env, login_shell_path)?
-    let client_cfg = mcp.client.Client.Config.new("hemogoblin", VERSION.clone())
+    let client_cfg = mcp.client.Client.Config.new("linetap", VERSION.clone())
     client_cfg.max_message_bytes = max_message_bytes
     client_cfg.mode = mode
     let proc_cfg = mcp.process.Config {

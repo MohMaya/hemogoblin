@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Sign, notarize, staple, package DMG, and verify Hemogoblin.app for public macOS distribution.
+# Sign, notarize, staple, package DMG, and verify Linetap.app for public macOS distribution.
 # Requires:
 #   DEVELOPER_ID_APPLICATION  (e.g. "Developer ID Application: MohMaya Inc. (TEAMID)")
 #   NOTARY_KEYCHAIN_PROFILE   (keychain profile stored via `xcrun notarytool store-credentials`)
 # Optional:
-#   SKIP_BUILD=1              (reuse existing target/Hemogoblin.app without rebuilding)
+#   NOTARY_KEYCHAIN           (explicit keychain path containing NOTARY_KEYCHAIN_PROFILE)
+#   SKIP_BUILD=1              (reuse existing target/Linetap.app without rebuilding)
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 DEVELOPER_ID="${DEVELOPER_ID_APPLICATION:-}"
 NOTARY_PROFILE="${NOTARY_KEYCHAIN_PROFILE:-}"
+NOTARY_KEYCHAIN="${NOTARY_KEYCHAIN:-}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
+
+NOTARY_ARGS=(--keychain-profile "$NOTARY_PROFILE")
+if [[ -n "$NOTARY_KEYCHAIN" ]]; then
+  NOTARY_ARGS+=(--keychain "$NOTARY_KEYCHAIN")
+fi
 
 usage() {
   cat <<'EOF'
@@ -24,8 +31,8 @@ Environment variables (required):
   NOTARY_KEYCHAIN_PROFILE    Keychain profile configured for `xcrun notarytool`
 
 Workflow:
-  1. Build target/Hemogoblin.app (unless --skip-build / SKIP_BUILD=1)
-  2. Sign target/Hemogoblin.app with Hardened Runtime + secure timestamp
+  1. Build target/Linetap.app (unless --skip-build / SKIP_BUILD=1)
+  2. Sign target/Linetap.app with Hardened Runtime + secure timestamp
   3. Build & verify submission archive via scripts/archive-macos.py submission
   4. Notarize app via `xcrun notarytool submit --wait` and staple ticket
   5. Build distribution DMG via scripts/archive-macos.py distribution
@@ -58,7 +65,7 @@ if [[ -z "$VERSION" ]]; then
   exit 1
 fi
 
-APP_DIR="target/Hemogoblin.app"
+APP_DIR="target/Linetap.app"
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   echo "==> Building release app bundle..."
@@ -84,10 +91,10 @@ codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 echo "==> Creating notarization submission archive..."
 uv run --script scripts/archive-macos.py submission
 
-SUBMISSION_ZIP="target/submission/Hemogoblin-submission.zip"
+SUBMISSION_ZIP="target/submission/Linetap-submission.zip"
 echo "==> Submitting ${SUBMISSION_ZIP} to Apple Notary Service..."
 xcrun notarytool submit "$SUBMISSION_ZIP" \
-  --keychain-profile "$NOTARY_PROFILE" \
+  "${NOTARY_ARGS[@]}" \
   --wait
 
 echo "==> Stapling notarization ticket to ${APP_DIR}..."
@@ -98,7 +105,7 @@ syspolicy_check distribution "$APP_DIR"
 echo "==> Building distribution DMG..."
 uv run --script scripts/archive-macos.py distribution
 
-DMG_PATH="target/signing/${VERSION}/Hemogoblin.dmg"
+DMG_PATH="target/signing/${VERSION}/Linetap.dmg"
 echo "==> Signing ${DMG_PATH}..."
 codesign \
   --force \
@@ -109,7 +116,7 @@ codesign --verify --strict "$DMG_PATH"
 
 echo "==> Submitting ${DMG_PATH} to Apple Notary Service..."
 xcrun notarytool submit "$DMG_PATH" \
-  --keychain-profile "$NOTARY_PROFILE" \
+  "${NOTARY_ARGS[@]}" \
   --wait
 
 echo "==> Stapling notarization ticket to ${DMG_PATH}..."
@@ -121,5 +128,5 @@ uv run --script scripts/archive-macos.py verify
 
 echo ""
 echo "Release ready:"
-echo "  DMG:    target/distribution/${VERSION}/Hemogoblin.dmg"
-echo "  SHA256: target/distribution/${VERSION}/Hemogoblin.dmg.sha256"
+echo "  DMG:    target/distribution/${VERSION}/Linetap.dmg"
+echo "  SHA256: target/distribution/${VERSION}/Linetap.dmg.sha256"

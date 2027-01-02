@@ -1,30 +1,30 @@
-namespace hemogoblin
+namespace linetap
 
 /// Meta-tool name for dynamic tool discovery in `mode = "dynamic"` profiles.
-pub const DYNAMIC_SEARCH_TOOL: str = "hemo_search_tools"
+pub const DYNAMIC_SEARCH_TOOL: str = "linetap_search_tools"
 
-/// Meta-tool name for invoking any tool discovered via `hemo_search_tools`.
-pub const DYNAMIC_CALL_TOOL: str = "hemo_call_tool"
+/// Meta-tool name for invoking any tool discovered via `linetap_search_tools`.
+pub const DYNAMIC_CALL_TOOL: str = "linetap_call_tool"
 
-/// Returns true if `name` is one of Hemogoblin's built-in dynamic discovery meta-tools.
+/// Returns true if `name` is one of Linetap's built-in dynamic discovery meta-tools.
 pub fn is_dynamic_meta_tool(name: str) -> bool {
     name == DYNAMIC_SEARCH_TOOL || name == DYNAMIC_CALL_TOOL
 }
 
-/// Builds the two compact meta-tools (`hemo_search_tools` and `hemo_call_tool`)
+/// Builds the two compact meta-tools (`linetap_search_tools` and `linetap_call_tool`)
 /// exposed by profiles configured with `mode = "dynamic"`.
 pub fn build_dynamic_meta_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
     let search_schema = mcp.Schema.parse(
         r#"{"type":"object","properties":{"query":{"type":"string","description":"Keywords to match against tool names, servers, or descriptions. Leave empty to list top tools."},"server":{"type":"string","description":"Optional server ID filter."},"limit":{"type":"integer","minimum":1,"maximum":50,"default":15,"description":"Maximum matching tools to return."}}}"#
     )?
     let call_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"name":{"type":"string","description":"Exact public tool name returned by hemo_search_tools."},"arguments":{"type":"object","description":"JSON arguments object matching the target tool's input_schema."}},"required":["name"]}"#
+        r#"{"type":"object","properties":{"name":{"type":"string","description":"Exact public tool name returned by linetap_search_tools."},"arguments":{"type":"object","description":"JSON arguments object matching the target tool's input_schema."}},"required":["name"]}"#
     )?
     [
         mcp.Tool {
             name: DYNAMIC_SEARCH_TOOL
             title: .Some("Search available tools")
-            description: .Some("Search enabled MCP tools in the current Hemogoblin profile by keyword or server and return their exact names and input schemas.")
+            description: .Some("Search enabled MCP tools in the current Linetap profile by keyword or server and return their exact names and input schemas.")
             input_schema: search_schema
             annotations: .Some(mcp.Tool.Annotations {
                 title: .Some("Search available tools")
@@ -37,7 +37,7 @@ pub fn build_dynamic_meta_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
         mcp.Tool {
             name: DYNAMIC_CALL_TOOL
             title: .Some("Call discovered tool")
-            description: .Some("Invoke an enabled MCP tool discovered via hemo_search_tools by its exact name and JSON arguments.")
+            description: .Some("Invoke an enabled MCP tool discovered via linetap_search_tools by its exact name and JSON arguments.")
             input_schema: call_schema
             annotations: .Some(mcp.Tool.Annotations {
                 title: .Some("Call discovered tool")
@@ -74,7 +74,7 @@ pub struct BuiltProfileCatalog {
 
 /// Builds the profile-projected `RouteTable` and downstream `mcp.Catalog`.
 /// In `.Dynamic` mode, `routes` still holds every enabled/disabled tool for UI accounting and
-/// `hemo_search_tools` / `hemo_call_tool` execution, while `catalog` advertises ONLY the two
+/// `linetap_search_tools` / `linetap_call_tool` execution, while `catalog` advertises ONLY the two
 /// compact meta-tools (cutting 2,000 tools from ~150k tokens to <500 tokens).
 pub fn build_profile_catalog_with_state(
     cfg: GatewayConfig,
@@ -117,7 +117,7 @@ pub fn build_profile_catalog_with_state(
                 let pub_uri = if !used_res.contains(res.uri) {
                     res.uri.clone()
                 } else {
-                    "hemo://${srv.id}/${res.uri}"
+                    "linetap://${srv.id}/${res.uri}"
                 }
                 used_res.insert(pub_uri.clone(), true)
                 cat_resources.push(mcp.Resource {
@@ -141,7 +141,7 @@ pub fn build_profile_catalog_with_state(
                     .None => false
                 }
                 let disamb = up_prefix.is_empty() || used_tmpls.contains(tmpl.uri_template) || collides
-                let pub_tmpl = if disamb { "hemo://${srv.id}/${tmpl.uri_template}" } else { tmpl.uri_template.clone() }
+                let pub_tmpl = if disamb { "linetap://${srv.id}/${tmpl.uri_template}" } else { tmpl.uri_template.clone() }
                 used_tmpls.insert(pub_tmpl.clone(), true)
                 if !disamb {
                     used_tmpl_prefixes.insert(up_prefix, srv.id.clone())
@@ -224,7 +224,7 @@ pub fn parse_mcp_profile_path(endpoint: str, req_path: str) -> Option<Option<str
     .Some(.Some(rest))
 }
 
-/// Pre-lowercased, pre-serialized tool entry powering zero-rebuild `hemo_search_tools`.
+/// Pre-lowercased, pre-serialized tool entry powering zero-rebuild `linetap_search_tools`.
 pub struct SearchToolEntry {
     pub public_name: str
     pub server_id: str
@@ -433,7 +433,7 @@ priv fn prof_score_tool(tr: ToolRoute, terms: [str]) -> u64 {
     score + std.num.min(tr.call_count, 20u64)
 }
 
-/// Executes `hemo_search_tools` against a profile-scoped `RouteTable` and returns a compact JSON result.
+/// Executes `linetap_search_tools` against a profile-scoped `RouteTable` and returns a compact JSON result.
 pub fn execute_dynamic_search_tools(routes: RouteTable, arguments_raw: str) -> mcp.Tool.Result {
     let query = ""
     let server_filter: Option<str> = .None
@@ -461,7 +461,7 @@ pub fn execute_dynamic_search_tools(routes: RouteTable, arguments_raw: str) -> m
                     }
                 }
             }
-            .Err(_) => return mcp.Tool.Result.error("hemo_search_tools expects a JSON object with optional 'query', 'server', and 'limit' fields.")
+            .Err(_) => return mcp.Tool.Result.error("linetap_search_tools expects a JSON object with optional 'query', 'server', and 'limit' fields.")
         }
     }
 
@@ -575,7 +575,7 @@ priv fn prof_score_entry(entry: SearchToolEntry, terms: [str], call_count: u64) 
     score + std.num.min(call_count, 20u64)
 }
 
-/// Executes `hemo_search_tools` against a pre-indexed profile snapshot (zero lowercasing,
+/// Executes `linetap_search_tools` against a pre-indexed profile snapshot (zero lowercasing,
 /// zero schema re-serialization, live call-count ranking from `tool_usage`).
 pub fn execute_dynamic_search_indexed(
     index: [SearchToolEntry],
@@ -609,7 +609,7 @@ pub fn execute_dynamic_search_indexed(
                     }
                 }
             }
-            .Err(_) => return mcp.Tool.Result.error("hemo_search_tools expects a JSON object with optional 'query', 'server', and 'limit' fields.")
+            .Err(_) => return mcp.Tool.Result.error("linetap_search_tools expects a JSON object with optional 'query', 'server', and 'limit' fields.")
         }
     }
 
@@ -660,7 +660,7 @@ pub fn execute_dynamic_search_indexed(
 }
 
 /// Dispatches a tool call within an optional named profile, handling dynamic discovery
-/// meta-tools (`hemo_search_tools` & `hemo_call_tool`) and enforcing profile tool boundaries.
+/// meta-tools (`linetap_search_tools` & `linetap_call_tool`) and enforcing profile tool boundaries.
 pub fn GatewayEngine.dispatch_profile_tool_call_checked(
     eng: GatewayEngine,
     transport: ClientTransport,
@@ -697,7 +697,7 @@ pub fn GatewayEngine.dispatch_profile_tool_call_checked(
                 record_gateway_call(
                     eng,
                     transport,
-                    "hemogoblin",
+                    "linetap",
                     "tools/call",
                     DYNAMIC_SEARCH_TOOL,
                     if res.is_error() { .Error } else { .Ok },
@@ -721,7 +721,7 @@ pub fn GatewayEngine.dispatch_profile_tool_call_checked(
             .Err(_) => {
                 if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
                 if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
-                return mcp.Tool.Result.error("hemo_call_tool expects JSON arguments: {\"name\": \"<tool>\", \"arguments\": {...}}")
+                return mcp.Tool.Result.error("linetap_call_tool expects JSON arguments: {\"name\": \"<tool>\", \"arguments\": {...}}")
             }
         }
         let root = parsed_doc.root()
@@ -732,7 +732,7 @@ pub fn GatewayEngine.dispatch_profile_tool_call_checked(
         if target_name.is_empty() {
             if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
             if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
-            return mcp.Tool.Result.error("hemo_call_tool requires a non-empty 'name' parameter.")
+            return mcp.Tool.Result.error("linetap_call_tool requires a non-empty 'name' parameter.")
         }
         if is_dynamic_meta_tool(target_name) {
             if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
@@ -746,7 +746,7 @@ pub fn GatewayEngine.dispatch_profile_tool_call_checked(
             _ => {
                 if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
                 if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
-                return mcp.Tool.Result.error("hemo_call_tool 'arguments' must be a JSON object.")
+                return mcp.Tool.Result.error("linetap_call_tool 'arguments' must be a JSON object.")
             }
         }
         // Enforce profile visibility via O(1) lookup against the cached profile view.

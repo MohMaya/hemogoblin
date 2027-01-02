@@ -1,6 +1,6 @@
-# Contributing to Hemogoblin
+# Contributing to Linetap
 
-Thanks for contributing to Hemogoblin. Bug reports, docs improvements, connector fixes, and focused pull requests are all welcome.
+Thanks for contributing to Linetap. Bug reports, docs improvements, connector fixes, and focused pull requests are all welcome.
 
 Before opening a PR, skim [`docs/standards.md`](docs/standards.md) for the exact backend, TypeScript, design-system, keyboard, and performance contracts enforced across the repository.
 
@@ -16,10 +16,10 @@ Before opening a PR, skim [`docs/standards.md`](docs/standards.md) for the exact
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
 
-# Frontend typecheck, design-system lint (20 tests), unit tests (71 tests), and build
+# Frontend typecheck, design-system lint (21 tests), unit tests (104 tests), and build
 cd web && bun install --frozen-lockfile && bun run lint && bun test && bun run build && cd ..
 
-# Blood check, test (146 tests), arm64 release build, and packaged target/Hemogoblin.app
+# Blood check, test (169 tests), arm64 release build, and packaged target/Linetap.app
 ./scripts/build-macos.sh
 ```
 
@@ -32,14 +32,14 @@ make test           # blood test --show-output
 make web-lint       # web typecheck + design-system lint gate
 make web-test       # web unit & contrast tests
 make web-build      # build web/dist/
-make dev            # fast dev binary (target/hemogoblin-dev)
-make app            # release binary + target/Hemogoblin.app
+make dev            # fast dev binary (target/linetap-dev)
+make app            # release binary + target/Linetap.app
 make debug          # launch UI + gateway with --debug + target/debug-trace.jsonl
 make debug-profile  # pretty-print GET /api/debug/profile
 make bench          # run all 7 Blood hot-path benchmarks (-O3)
 make profile        # run Blood allocation/line profiler on --help
 make smoke          # run smoke.py, smoke_oauth.py, and smoke_reconnect.py
-make dmg            # build and verify target/local/Hemogoblin.dmg
+make dmg            # build and verify target/local/Linetap.dmg
 ```
 
 ### Linux `x86_64` (Secondary)
@@ -47,7 +47,7 @@ make dmg            # build and verify target/local/Hemogoblin.dmg
 ```bash
 export BLOOD_CC=clang-20
 cd web && bun install --frozen-lockfile && bun run lint && bun test && bun run build && cd ..
-blood pkg fetch && blood check && blood test --show-output && blood build --release -o target/hemogoblin
+blood pkg fetch && blood check && blood test --show-output && blood build --release -o target/linetap
 ```
 
 ## Architecture Overview
@@ -60,8 +60,8 @@ See [`docs/architecture.md`](docs/architecture.md) for the full diagram and modu
 | `src/config/` | `config.blood`, `importer.blood`, `client_sync.blood` (9-client discovery & comment-preserving sync) |
 | `src/gateway/` | Modular MCP gateway engine (`engine`, `dispatch`, `router`, `profiles`, `catalog`, `control_api`, `http_server`, `streams`, `stdio_server`, `upstream`, `connect`, `mutations`, `oauth`, `oauth_worker`, `telemetry`, `debug`, `watcher`) |
 | `native/` | Native macOS `WKWebView`/`NSPopover`/AppKit/Keychain shell (`*.m`) + cross-platform C23 helpers (`daemon_ipc.c`, `executable.c`, `private_file.c`) |
-| `web/` | Strict TypeScript / React 19 / Vite 8 / Tailwind CSS v4 frontend + 15 Bun test files |
-| `tests/` | 146 Blood unit, security, integration, and E2E tests + 7 hot-path benchmarks (`bench_hotpaths.blood`) |
+| `web/` | Strict TypeScript / React 19 / Vite 8 / Tailwind CSS v4 frontend + 17 Bun test files |
+| `tests/` | 169 Blood unit, security, integration, and E2E tests + 7 hot-path benchmarks (`bench_hotpaths.blood`) |
 | `scripts/` | `build-macos.sh`, `sign-and-notarize.sh`, `archive-macos.py`, and Python smoke suites |
 | `docs/` | `architecture.md`, `standards.md`, `performance.md`, `cli-and-config.md`, and real Retina screenshots under `docs/assets/` |
 
@@ -71,7 +71,7 @@ Public macOS releases require a Developer ID Application identity and an `xcrun 
 
 ```bash
 export DEVELOPER_ID_APPLICATION="Developer ID Application: Your Org (TEAMID)"
-export NOTARY_KEYCHAIN_PROFILE="hemogoblin-notary"
+export NOTARY_KEYCHAIN_PROFILE="linetap-notary"
 ./scripts/sign-and-notarize.sh
 ```
 
@@ -80,5 +80,5 @@ export NOTARY_KEYCHAIN_PROFILE="hemogoblin-notary"
 1. Work on a feature branch (`sc/<description>`) focused on one clear change.
 2. Verify all relevant checks pass (`blood check && blood test`, plus `cd web && bun run lint && bun test && bun run build` when touching `web/`).
 3. Include before/after evidence (command output, benchmark numbers, or real screenshots) in the PR body.
-4. Keep `web/src/` strictly zero `any` and zero `as ` casts, and keep `hemogoblin stdio` `stdout` pure JSON-RPC.
-5. Never commit `target/`, `.blood/`, `web/dist/`, `hemogoblin.toml`, `oauth-tokens.json`, `docs/work/`, or secrets.
+4. Keep `web/src/` strictly zero `any` and zero `as ` casts, and keep `linetap stdio` `stdout` pure JSON-RPC.
+5. Never commit `target/`, `.blood/`, `web/dist/`, `linetap.toml`, `oauth-tokens.json`, `docs/work/`, or secrets.

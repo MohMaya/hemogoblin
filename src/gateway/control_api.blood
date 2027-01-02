@@ -1,55 +1,55 @@
-namespace hemogoblin
+namespace linetap
 
 /// Native macOS WKWebView + NSPopover + AppKit helpers FFI seam (`native/macos_webview.m`).
 pub shareable extern service WebViewSys {
     @target(os: "macos")
-    fn abi_version() -> i32 = "hemo_webview_abi_version"
+    fn abi_version() -> i32 = "linetap_webview_abi_version"
     @target(os: "macos")
-    fn init() -> i32 = "hemo_webview_init"
+    fn init() -> i32 = "linetap_webview_init"
     @target(os: "macos")
-    fn set_asset_root(dir: [u8]) -> i32 = "hemo_webview_set_asset_root"
+    fn set_asset_root(dir: [u8]) -> i32 = "linetap_webview_set_asset_root"
     @target(os: "macos")
-    fn set_dev_url(url: [u8]) -> i32 = "hemo_webview_set_dev_url"
+    fn set_dev_url(url: [u8]) -> i32 = "linetap_webview_set_dev_url"
     @target(os: "macos")
-    fn set_appearance(mode: [u8]) -> i32 = "hemo_webview_set_appearance"
+    fn set_appearance(mode: [u8]) -> i32 = "linetap_webview_set_appearance"
     @target(os: "macos")
-    fn set_hide_dock_when_closed(enabled: i32) -> i32 = "hemo_webview_set_hide_dock_when_closed"
+    fn set_hide_dock_when_closed(enabled: i32) -> i32 = "linetap_webview_set_hide_dock_when_closed"
     @target(os: "macos")
-    fn install_status_popover() -> i32 = "hemo_webview_install_status_popover"
+    fn install_status_popover() -> i32 = "linetap_webview_install_status_popover"
     @target(os: "macos")
-    fn update_popover(json: [u8]) -> i32 = "hemo_webview_update_popover"
+    fn update_popover(json: [u8]) -> i32 = "linetap_webview_update_popover"
     @target(os: "macos")
-    fn was_login_launch() -> i32 = "hemo_webview_was_login_launch"
+    fn was_login_launch() -> i32 = "linetap_webview_was_login_launch"
     @target(os: "macos")
-    fn open() -> i32 = "hemo_webview_open"
+    fn open() -> i32 = "linetap_webview_open"
     @target(os: "macos")
-    fn close() -> i32 = "hemo_webview_close"
+    fn close() -> i32 = "linetap_webview_close"
     @target(os: "macos")
-    fn is_open() -> i32 = "hemo_webview_is_open"
+    fn is_open() -> i32 = "linetap_webview_is_open"
     @target(os: "macos")
-    fn quit_requested() -> i32 = "hemo_webview_quit_requested"
+    fn quit_requested() -> i32 = "linetap_webview_quit_requested"
     @target(os: "macos")
-    fn run() = "hemo_webview_run"
+    fn run() = "linetap_webview_run"
     @target(os: "macos")
-    fn stop() = "hemo_webview_stop"
+    fn stop() = "linetap_webview_stop"
     @target(os: "macos")
-    fn recv_rpc(mut req_id: u64, mut buf: [u8], mut out_len: u64, timeout_ms: i32) -> i32 = "hemo_webview_recv_rpc_u64"
+    fn recv_rpc(mut req_id: u64, mut buf: [u8], mut out_len: u64, timeout_ms: i32) -> i32 = "linetap_webview_recv_rpc_u64"
     @target(os: "macos")
-    fn reply_rpc(req_id: u64, ok: i32, payload: [u8]) -> i32 = "hemo_webview_reply_rpc"
+    fn reply_rpc(req_id: u64, ok: i32, payload: [u8]) -> i32 = "linetap_webview_reply_rpc"
     @target(os: "macos")
-    fn emit_event(json: [u8]) -> i32 = "hemo_webview_emit_event"
+    fn emit_event(json: [u8]) -> i32 = "linetap_webview_emit_event"
     @target(os: "macos")
-    fn pick_folder(title: [u8], default_path: [u8], choose_file: i32, mut out: [u8]) -> i64 = "hemo_macos_pick_folder"
+    fn pick_folder(title: [u8], default_path: [u8], choose_file: i32, mut out: [u8]) -> i64 = "linetap_macos_pick_folder"
     @target(os: "macos")
-    fn reveal_in_finder(path: [u8]) -> i32 = "hemo_macos_reveal_in_finder"
+    fn reveal_in_finder(path: [u8]) -> i32 = "linetap_macos_reveal_in_finder"
     @target(os: "macos")
-    fn is_in_applications() -> i32 = "hemo_macos_is_in_applications"
+    fn is_in_applications() -> i32 = "linetap_macos_is_in_applications"
     @target(os: "macos")
-    fn move_to_applications(mut out: [u8]) -> i64 = "hemo_macos_move_to_applications"
+    fn move_to_applications(mut out: [u8]) -> i64 = "linetap_macos_move_to_applications"
     @target(os: "macos")
-    fn open_at_login_status() -> i32 = "hemo_macos_open_at_login_status"
+    fn open_at_login_status() -> i32 = "linetap_macos_open_at_login_status"
     @target(os: "macos")
-    fn set_open_at_login(enabled: i32) -> i32 = "hemo_macos_set_open_at_login"
+    fn set_open_at_login(enabled: i32) -> i32 = "linetap_macos_set_open_at_login"
 }
 
 /// Environment/context passed to `dispatch_control_rpc` so desktop, `--web`, and unit tests
@@ -58,7 +58,7 @@ pub struct ControlRuntime {
     pub home_dir: str = ""
     pub workspace_dir: Option<str> = .None
     pub backup_dir: str = ""
-    pub executable_path: str = "hemogoblin"
+    pub executable_path: str = "linetap"
     pub oauth_store_path: str = ""
     pub parent_env: Map<str, str> = Map.new()
     pub native_ui: bool = false
@@ -423,7 +423,7 @@ priv fn ctrl_cli_symlink_status(runtime: ControlRuntime) -> (bool, Option<str>) 
     if runtime.home_dir.is_empty() {
         return (false, .None)
     }
-    let link_path = "${runtime.home_dir}/.local/bin/hemogoblin"
+    let link_path = "${runtime.home_dir}/.local/bin/linetap"
     let exists = std.sys.Fs.exists(link_path) ?? false
     if exists { (true, .Some(link_path)) } else { (false, .Some(link_path)) }
 }
@@ -700,8 +700,8 @@ priv fn ctrl_server_name_and_account(cfg: GatewayConfig, server_id: str) -> (str
             return (s.name.clone(), s.account.clone())
         }
     }
-    if server_id == "hemogoblin" {
-        return ("Hemogoblin", .None)
+    if server_id == "linetap" {
+        return ("Linetap", .None)
     }
     (server_id.clone(), .None)
 }
@@ -1033,7 +1033,7 @@ priv fn rpc_get_bootstrap(
     let clients_connected: u64 = 0u64
     for d in discovered {
         if d.found { clients_detected += 1u64 }
-        if d.has_hemogoblin { clients_connected += 1u64 }
+        if d.has_linetap { clients_connected += 1u64 }
     }
 
     let servers_connected: u64 = 0u64
@@ -1326,9 +1326,9 @@ priv fn rpc_list_clients(
         let slug = d.client.slug()
         let status: ClientConnectionStatus = if !d.found {
             .NotFound
-        } else if d.has_hemogoblin && !d.servers.is_empty() {
+        } else if d.has_linetap && !d.servers.is_empty() {
             .Mixed
-        } else if d.has_hemogoblin {
+        } else if d.has_linetap {
             .Connected
         } else if !d.servers.is_empty() {
             .Standalone
@@ -1392,10 +1392,10 @@ priv fn rpc_list_clients(
             std.json.push_str(mut buf, f.path)
             buf.push_str(",\"scope\":")
             std.json.push_str(mut buf, ctrl_scope_str(f.scope))
-            buf.push_str(",\"has_hemogoblin\":")
-            buf.push_str(if f.has_hemogoblin { "true" } else { "false" })
-            buf.push_str(",\"hemogoblin_ids\":")
-            ctrl_push_str_array(mut buf, f.hemogoblin_ids.view_of())
+            buf.push_str(",\"has_linetap\":")
+            buf.push_str(if f.has_linetap { "true" } else { "false" })
+            buf.push_str(",\"linetap_ids\":")
+            ctrl_push_str_array(mut buf, f.linetap_ids.view_of())
             buf.push_str(",\"server_count\":")
             buf.push_u64(f.servers.len())
             buf.push_str(",\"server_ids\":")
@@ -1451,13 +1451,13 @@ priv fn rpc_list_clients(
                     if !rec.restorable_server_ids.is_empty() && !rec.stale_gateway_server_ids.is_empty() {
                         let rj = std.text.join(rec.restorable_server_ids, ", ")
                         let sj = std.text.join(rec.stale_gateway_server_ids, ", ")
-                        client_warnings.push("Codex built-in MCP servers ($rj) can be restored and stale Hemogoblin entries ($sj) can be removed without disconnecting Hemogoblin. Open Manage to recover.")
+                        client_warnings.push("Codex built-in MCP servers ($rj) can be restored and stale Linetap entries ($sj) can be removed without disconnecting Linetap. Open Manage to recover.")
                     } else if !rec.restorable_server_ids.is_empty() {
                         let rj = std.text.join(rec.restorable_server_ids, ", ")
-                        client_warnings.push("Codex built-in MCP servers ($rj) can be restored without disconnecting Hemogoblin. Open Manage to recover.")
+                        client_warnings.push("Codex built-in MCP servers ($rj) can be restored without disconnecting Linetap. Open Manage to recover.")
                     } else {
                         let sj = std.text.join(rec.stale_gateway_server_ids, ", ")
-                        client_warnings.push("Stale Codex built-in MCP entries ($sj) can be removed from Hemogoblin. Open Manage to clean up.")
+                        client_warnings.push("Stale Codex built-in MCP entries ($sj) can be removed from Linetap. Open Manage to clean up.")
                     }
                 }
             }
@@ -2266,7 +2266,7 @@ priv fn rpc_probe_url(
         let opts = http.RequestOptions {
             headers: [("Accept", "application/json, text/event-stream")]
         }
-        let body = http.ClientBody.Bytes { data: std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"hemogoblin-probe\",\"version\":\"$VERSION\"}}}") }
+        let body = http.ClientBody.Bytes { data: std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"linetap-probe\",\"version\":\"$VERSION\"}}}") }
         match try http.Client.post(url, move body, opts) {
             .Ok(resp) => {
                 reachable = true
@@ -3655,7 +3655,7 @@ priv fn rpc_update_settings(
             let prev_status = WebViewSys.open_at_login_status()
             let rc = WebViewSys.set_open_at_login(if enable_login { 1i32 } else { 0i32 })
             if rc < 0i32 {
-                return ctrl_err("unsupported", "Move Hemogoblin to Applications to enable Open at Login.", .Some("open_at_login"))
+                return ctrl_err("unsupported", "Move Linetap to Applications to enable Open at Login.", .Some("open_at_login"))
             }
             if prev_status == 0i32 || prev_status == 1i32 {
                 let prev_enabled = prev_status == 1i32
@@ -3846,7 +3846,7 @@ priv fn rpc_install_cli_symlink(
     if runtime.home_dir.is_empty() {
         return ctrl_err("io_error", "HOME directory is unavailable")
     }
-    let dst = "${runtime.home_dir}/.local/bin/hemogoblin"
+    let dst = "${runtime.home_dir}/.local/bin/linetap"
     let tb: [u8] = tgt
     let lb: [u8] = dst
     let rc = DaemonIpcSys.install_cli_symlink(tb, lb, if force { 1i32 } else { 0i32 })
@@ -3871,35 +3871,35 @@ priv fn rpc_move_to_applications(runtime: ControlRuntime) -> str needs { WebView
     let out = std.buf.slice_u8_mut(mut raw, 0u64, 4096u64)
     let n = WebViewSys.move_to_applications(mut out)
     if n == 0i64 {
-        return ctrl_ok_raw("{\"moved\":false,\"destination\":null,\"message\":\"Hemogoblin is already in Applications.\"}")
+        return ctrl_ok_raw("{\"moved\":false,\"destination\":null,\"message\":\"Linetap is already in Applications.\"}")
     }
     if n < 0i64 {
-        return ctrl_err("io_error", "Could not copy Hemogoblin.app into Applications. Drag it to Applications manually.")
+        return ctrl_err("io_error", "Could not copy Linetap.app into Applications. Drag it to Applications manually.")
     }
     let dest = out[0..n.to_u64()].to_str() ?? ""
     let buf = std.bytes.Bytes.new()
     buf.push_str("{\"moved\":true,\"destination\":")
     std.json.push_str(mut buf, dest)
     buf.push_str(",\"message\":")
-    std.json.push_str(mut buf, "Copied Hemogoblin to $dest. Relaunch from Applications to finish.")
+    std.json.push_str(mut buf, "Copied Linetap to $dest. Relaunch from Applications to finish.")
     buf.push_byte('}')
     ctrl_ok_raw(buf.to_str() ?? "{}")
 }
 
 priv fn rpc_check_for_updates(runtime: ControlRuntime) -> str needs { http.Client } {
-    let release_url = "https://github.com/MohMaya/hemogoblin/releases"
+    let release_url = "https://github.com/MohMaya/linetap/releases"
     let latest_ver: Option<str> = .None
     let update_available = false
-    let msg = "You’re running Hemogoblin v$VERSION."
+    let msg = "You’re running Linetap v$VERSION."
 
     if runtime.allow_network_probe {
         let opts = http.RequestOptions {
             headers: [
-                ("User-Agent", "hemogoblin/$VERSION"),
+                ("User-Agent", "linetap/$VERSION"),
                 ("Accept", "application/vnd.github+json"),
             ]
         }
-        match try http.Client.get("https://api.github.com/repos/MohMaya/hemogoblin/releases/latest", opts) {
+        match try http.Client.get("https://api.github.com/repos/MohMaya/linetap/releases/latest", opts) {
             .Ok(resp) if resp.status == 200u16 => {
                 if (try std.text.from_utf8_slice(resp.body.view_of())) is .Ok(txt) {
                     if (try std.json.Doc.parse(txt)) is .Ok(doc) {
@@ -3910,7 +3910,7 @@ priv fn rpc_check_for_updates(runtime: ControlRuntime) -> str needs { http.Clien
                                 latest_ver = .Some(clean.clone())
                                 if clean != VERSION {
                                     update_available = true
-                                    msg = "Hemogoblin v$clean is available (you have v$VERSION)."
+                                    msg = "Linetap v$clean is available (you have v$VERSION)."
                                 }
                             }
                         }
@@ -3923,7 +3923,7 @@ priv fn rpc_check_for_updates(runtime: ControlRuntime) -> str needs { http.Clien
                 }
             }
             _ => {
-                msg = "Running Hemogoblin v$VERSION (could not check GitHub releases right now)."
+                msg = "Running Linetap v$VERSION (could not check GitHub releases right now)."
             }
         }
     }
@@ -4366,7 +4366,7 @@ priv fn ctrl_http_worker_entry(
             mcp.http.Error { message, .. } => Option.Some("MCP HTTP error: $message")
         }
         if err_msg is .Some(msg) && !e.should_stop() {
-            std.sys.Stdio.eprintln("hemogoblin http worker: $msg")
+            std.sys.Stdio.eprintln("linetap http worker: $msg")
             std.sync.Shared.with_mutex(e.state) { mut st =>
                 st.listening = false
                 st.listener_error = .Some(msg)

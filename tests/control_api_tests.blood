@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 // Helper: invoke control RPC and return raw JSON response string (parse in caller so Doc borrows local str).
 priv fn test_ctrl_raw(
@@ -70,7 +70,7 @@ priv fn test_make_http_req(raw: str) -> http.Request fails { http.Rejected } {
 // ============================================================================
 
 // Regenerate the development UI fixture from the same RPC the desktop app consumes.
-// HEMO_UPDATE_CATALOG=1 blood test -k "catalog fixture"
+// LINETAP_UPDATE_CATALOG=1 blood test -k "catalog fixture"
 test "catalog fixture matches the gateway response for an empty configuration" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
         let eng = GatewayEngine.new(GatewayConfig {}, .None)?
@@ -80,7 +80,7 @@ test "catalog fixture matches the gateway response for an empty configuration" {
         let result = jget(doc.root(), "result")?
         let expected = std.json.format_pretty(result.encode())?
         let path = "web/src/lib/catalog.json"
-        if std.sys.Env.var("HEMO_UPDATE_CATALOG") == .Some("1") {
+        if std.sys.Env.var("LINETAP_UPDATE_CATALOG") == .Some("1") {
             std.sys.write_text(path, "$expected\n")?
         }
         let fixture = std.sys.Fs.read_text(path)?
@@ -141,7 +141,7 @@ test "paper-local matches desktop CLI paths without matching unrelated commands"
 
 test "list_catalog offers usable transports, credentials and configured state" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-cat")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-ctrl-cat")?
         defer dir.close_quiet()
         let cfg = GatewayConfig {}
         cfg.servers.push(ServerConfig {
@@ -156,7 +156,7 @@ test "list_catalog offers usable transports, credentials and configured state" {
             name: "Custom database"
             transport: .Stdio { command: "uvx", args: ["postgres-mcp", "--access-mode=restricted"], env: db_env }
         })
-        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        let cfg_path = "${dir.path()}/linetap.toml"
         save_config(cfg_path, cfg)?
         let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
         defer eng.release()
@@ -249,7 +249,7 @@ test "list_catalog offers usable transports, credentials and configured state" {
 
 test "get_bootstrap, get_diagnostics, and popover snapshot reflect live gateway state" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-boot")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-ctrl-boot")?
         defer dir.close_quiet()
         let cfg = GatewayConfig {}
         cfg.gateway.debug = true
@@ -258,7 +258,7 @@ test "get_bootstrap, get_diagnostics, and popover snapshot reflect live gateway 
             name: "GitHub"
             transport: .Http { url: "https://api.githubcopilot.com/mcp/" }
         })
-        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        let cfg_path = "${dir.path()}/linetap.toml"
         save_config(cfg_path, cfg)?
         let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
         defer eng.release()
@@ -322,7 +322,7 @@ test "get_bootstrap, get_diagnostics, and popover snapshot reflect live gateway 
 
 test "list_connections groups multi-account integrations and masks secrets on read and update" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-conn")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-ctrl-conn")?
         defer dir.close_quiet()
         let cfg = GatewayConfig {}
         let h1: Map<str, str> = Map.new()
@@ -340,7 +340,7 @@ test "list_connections groups multi-account integrations and masks secrets on re
             account: .Some("Work")
             transport: .Http { url: "https://mcp.linear.app/mcp/" }
         })
-        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        let cfg_path = "${dir.path()}/linetap.toml"
         save_config(cfg_path, cfg)?
         let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
         defer eng.release()
@@ -397,10 +397,10 @@ test "list_connections groups multi-account integrations and masks secrets on re
 
 test "add_server, delete_server, toggle_server, repair_server_command, and multi-step undo" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-crud")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-ctrl-crud")?
         defer dir.close_quiet()
         let cfg = GatewayConfig {}
-        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        let cfg_path = "${dir.path()}/linetap.toml"
         save_config(cfg_path, cfg)?
         let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
         defer eng.release()
@@ -492,10 +492,10 @@ test "add_server, delete_server, toggle_server, repair_server_command, and multi
 
 test "probe_url derives catalog metadata and test_server_connection classifies missing stdio command without saving" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-probe")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-ctrl-probe")?
         defer dir.close_quiet()
         let cfg = GatewayConfig {}
-        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        let cfg_path = "${dir.path()}/linetap.toml"
         save_config(cfg_path, cfg)?
         let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
         defer eng.release()
@@ -515,7 +515,7 @@ test "probe_url derives catalog metadata and test_server_connection classifies m
             eng,
             rt,
             "test_server_connection",
-            r#"{"name":"Ghost","transport":{"kind":"stdio","command":"/definitely/does/not/exist/hemo-ghost-bin","args":[]}}"#
+            r#"{"name":"Ghost","transport":{"kind":"stdio","command":"/definitely/does/not/exist/linetap-ghost-bin","args":[]}}"#
         )
         let test_doc = std.json.Doc.parse(test_raw)?
         assert jget(test_doc.root(), "ok")?.as_bool() == .Some(true)
@@ -532,7 +532,7 @@ test "probe_url derives catalog metadata and test_server_connection classifies m
 
 test "list_clients, preview_client_sync, connect_client, disconnect_client, and restore_client_backup" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-cli")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-ctrl-cli")?
         defer dir.close_quiet()
         let rt = test_make_runtime(dir.path())
         std.sys.Fs.make_dir_all("${rt.home_dir}/.cursor")?
@@ -542,7 +542,7 @@ test "list_clients, preview_client_sync, connect_client, disconnect_client, and 
         std.sys.write_text(cursor_file, orig_json)?
 
         let cfg = GatewayConfig {}
-        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        let cfg_path = "${dir.path()}/linetap.toml"
         save_config(cfg_path, cfg)?
         let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
         defer eng.release()
@@ -558,7 +558,7 @@ test "list_clients, preview_client_sync, connect_client, disconnect_client, and 
             if jget(c, "slug")?.as_str() == .Some("cursor") {
                 saw_cursor = true
                 assert jget(c, "status")?.as_str() == .Some("standalone")
-                assert (jget(c, "manual_snippet")?.as_str() ?? "").contains("hemogoblin")
+                assert (jget(c, "manual_snippet")?.as_str() ?? "").contains("linetap")
                 assert jget(c, "files")?.len() >= 1u64
             }
         }
@@ -577,7 +577,7 @@ test "list_clients, preview_client_sync, connect_client, disconnect_client, and 
         assert jget(pres, "migrated_server_ids")?.len() == 1u64
         assert std.sys.Fs.read_text(cursor_file)? == orig_json
 
-        // 3. connect_client updates Cursor config, creates backup, and stages migrated server into Hemogoblin.
+        // 3. connect_client updates Cursor config, creates backup, and stages migrated server into Linetap.
         let conn_raw = test_ctrl_raw(
             eng,
             rt,
@@ -591,13 +591,13 @@ test "list_clients, preview_client_sync, connect_client, disconnect_client, and 
         assert !backup_path.is_empty()
         assert std.sys.Fs.exists(backup_path)?
         assert jget(cres, "staged_added")?.len() == 1u64
-        assert std.sys.Fs.read_text(cursor_file)?.contains("hemogoblin")
+        assert std.sys.Fs.read_text(cursor_file)?.contains("linetap")
 
-        // 4. disconnect_client removes Hemogoblin entry.
+        // 4. disconnect_client removes Linetap entry.
         let disc_raw = test_ctrl_raw(eng, rt, "disconnect_client", r#"{"client_slug":"cursor"}"#)
         let disc_doc = std.json.Doc.parse(disc_raw)?
         assert jget(disc_doc.root(), "ok")?.as_bool() == .Some(true)
-        assert !std.sys.Fs.read_text(cursor_file)?.contains("hemogoblin")
+        assert !std.sys.Fs.read_text(cursor_file)?.contains("linetap")
 
         // 5. restore_client_backup restores the original Cursor JSON verbatim.
         let rest_raw = test_ctrl_raw(
@@ -614,14 +614,14 @@ test "list_clients, preview_client_sync, connect_client, disconnect_client, and 
 
 test "Codex recovery RPC surfaces warning in list_clients, previews, restores config, prunes gateway, and records undo" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-codex-rec")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-ctrl-codex-rec")?
         defer dir.close_quiet()
         let rt = test_make_runtime(dir.path())
         std.sys.Fs.make_dir_all("${rt.home_dir}/.codex")?
         std.sys.Fs.make_dir_all(rt.backup_dir)?
 
         let codex_cfg = "${rt.home_dir}/.codex/config.toml"
-        std.sys.write_text(codex_cfg, "[mcp_servers.hemogoblin]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
+        std.sys.write_text(codex_cfg, "[mcp_servers.linetap]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
         let bak_path = "${rt.backup_dir}/codex-20261231T055132-000000000Z.bak"
         std.sys.write_text(bak_path, r#"[mcp_servers.codex_app]
 command = "/Users/alice/.codex/plugins/cache/openai-bundled/codex-app-tools/1.0/scripts/launch_codex_app_tools_mcp"
@@ -641,7 +641,7 @@ enabled = false
                 ProfileConfig { name: "restricted", display_name: "Restricted", mode: .Explicit, servers: ["codex_app"] },
             ]
         }
-        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        let cfg_path = "${dir.path()}/linetap.toml"
         save_config(cfg_path, cfg)?
         let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
         defer eng.release()
@@ -684,7 +684,7 @@ enabled = false
         assert jget(rres, "removed_gateway_server_ids")?.len() == 1u64
         assert std.sys.Fs.read_text(codex_cfg)?.contains("[mcp_servers.codex_app]")
         assert std.sys.Fs.read_text(codex_cfg)?.contains("enabled = false")
-        assert std.sys.Fs.read_text(codex_cfg)?.contains("[mcp_servers.hemogoblin]")
+        assert std.sys.Fs.read_text(codex_cfg)?.contains("[mcp_servers.linetap]")
 
         let remaining = std.sync.Shared.with_mutex(eng.state) { mut st => st.config.servers.len() }
         assert remaining == 1u64
@@ -715,7 +715,7 @@ enabled = false
         let custom_codex = "${dir.path()}/custom-codex"
         std.sys.Fs.make_dir_all(custom_codex)?
         let custom_cfg = "$custom_codex/config.toml"
-        std.sys.write_text(custom_cfg, "[mcp_servers.hemogoblin]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
+        std.sys.write_text(custom_cfg, "[mcp_servers.linetap]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
         let custom_bak = "${rt.backup_dir}/codex-20261231T060000-000000000Z.bak"
         std.sys.write_text(custom_bak, "[mcp_servers.codex_app]\ncommand = \"launch_codex_app_tools_mcp\"\nenabled = false\n")?
         std.sys.write_text(
@@ -788,7 +788,7 @@ enabled = false
         )?
         std.sys.write_text(
             custom_cfg,
-            "[mcp_servers.hemogoblin]\nurl = \"http://127.0.0.1:7420/mcp\"\n\n[mcp_servers.custom_only_srv]\ncommand = \"cust-mcp\"\n",
+            "[mcp_servers.linetap]\nurl = \"http://127.0.0.1:7420/mcp\"\n\n[mcp_servers.custom_only_srv]\ncommand = \"cust-mcp\"\n",
         )?
         let imp_raw = test_ctrl_raw(eng, rt_custom_isolated, "import_client_servers", "{\"client_slug\":\"codex\"}")
         let imp_doc = std.json.Doc.parse(imp_raw)?
@@ -810,7 +810,7 @@ enabled = false
         std.sys.Fs.make_dir_all("$ws_dir/.codex")?
         let ws_cfg = "$ws_dir/.codex/config.toml"
         std.sys.write_text(ws_cfg, "[mcp_servers.repo_tool]\ncommand = \"repo-mcp\"\n")?
-        std.sys.write_text(custom_cfg, "[mcp_servers.hemogoblin]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
+        std.sys.write_text(custom_cfg, "[mcp_servers.linetap]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
         let wlist_raw = test_ctrl_raw(eng, rt_custom, "list_clients", "{\"workspace_dir\":\"$ws_dir\"}")
         let wlist_doc = std.json.Doc.parse(wlist_raw)?
         let wclients = jget(jget(wlist_doc.root(), "result")?, "clients")?
@@ -858,7 +858,7 @@ enabled = false
 
 test "list_tools, bulk presets, rug-pull schema approval, and Cursor 40-tool cap warnings" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-tools")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-ctrl-tools")?
         defer dir.close_quiet()
         let cfg = GatewayConfig {}
         cfg.servers.push(ServerConfig {
@@ -866,7 +866,7 @@ test "list_tools, bulk presets, rug-pull schema approval, and Cursor 40-tool cap
             name: "Linear"
             transport: .Http { url: "https://mcp.linear.app/mcp" }
         })
-        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        let cfg_path = "${dir.path()}/linetap.toml"
         save_config(cfg_path, cfg)?
         let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
         defer eng.release()
@@ -965,7 +965,7 @@ test "list_tools, bulk presets, rug-pull schema approval, and Cursor 40-tool cap
 }
 
 // ============================================================================
-// 6. Profiles & Dynamic Tool Discovery (hemo_search_tools + hemo_call_tool + /mcp/<profile>)
+// 6. Profiles & Dynamic Tool Discovery (linetap_search_tools + linetap_call_tool + /mcp/<profile>)
 // ============================================================================
 
 test "profiles CRUD, /mcp/<profile> path parsing, and dynamic mode meta-tools" {
@@ -976,7 +976,7 @@ test "profiles CRUD, /mcp/<profile> path parsing, and dynamic mode meta-tools" {
         assert parse_mcp_profile_path("/mcp", "/mcp/a/b") == .None
         assert parse_mcp_profile_path("/mcp", "/health") == .None
 
-        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-prof")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-ctrl-prof")?
         defer dir.close_quiet()
         let cfg = GatewayConfig {}
         cfg.servers.push(ServerConfig {
@@ -989,7 +989,7 @@ test "profiles CRUD, /mcp/<profile> path parsing, and dynamic mode meta-tools" {
             name: "GitHub"
             transport: .Http { url: "https://api.githubcopilot.com/mcp/" }
         })
-        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        let cfg_path = "${dir.path()}/linetap.toml"
         save_config(cfg_path, cfg)?
         let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
         defer eng.release()
@@ -1054,7 +1054,7 @@ test "profiles CRUD, /mcp/<profile> path parsing, and dynamic mode meta-tools" {
         let dyn_caps = jget(jget(dyn_tools_doc.root(), "result")?, "client_cap_warnings")?
         assert jget(jat(dyn_caps, 0u64)?, "severity")?.as_str() == .Some("healthy")
 
-        // 4. Execute hemo_search_tools through profile dispatcher: finds linear_list_issues, NEVER leaks github_list_prs!
+        // 4. Execute linetap_search_tools through profile dispatcher: finds linear_list_issues, NEVER leaks github_list_prs!
         let search_res = eng.dispatch_profile_tool_call_checked(
             .Http,
             .Some("compact"),
@@ -1067,7 +1067,7 @@ test "profiles CRUD, /mcp/<profile> path parsing, and dynamic mode meta-tools" {
         assert search_text.contains("linear__list_issues")
         assert !search_text.contains("github__list_prs")
 
-        // 5. Execute hemo_call_tool targeting a server OUTSIDE the "compact" profile -> blocked!
+        // 5. Execute linetap_call_tool targeting a server OUTSIDE the "compact" profile -> blocked!
         let blocked_try = try eng.dispatch_profile_tool_call_checked(
             .Http,
             .Some("compact"),
@@ -1098,7 +1098,7 @@ test "profiles CRUD, /mcp/<profile> path parsing, and dynamic mode meta-tools" {
 
 test "list_activity filters, searches, builds push delta, and clears" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-act")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-ctrl-act")?
         defer dir.close_quiet()
         let cfg = GatewayConfig {}
         let eng = GatewayEngine.new(cfg, .None)?
@@ -1182,10 +1182,10 @@ test "list_activity filters, searches, builds push delta, and clears" {
 
 test "update_settings saves valid per-field patches and rejects invalid values without corrupting config" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-set")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-ctrl-set")?
         defer dir.close_quiet()
         let cfg = GatewayConfig {}
-        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        let cfg_path = "${dir.path()}/linetap.toml"
         save_config(cfg_path, cfg)?
         let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
         defer eng.release()
@@ -1294,10 +1294,10 @@ test "web control security enforces 256-bit ephemeral token, Host, Origin, and S
 
 test "native helper RPCs validate URL schemes, create CLI symlinks safely, and handle reload_config" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-sys")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-ctrl-sys")?
         defer dir.close_quiet()
         let cfg = GatewayConfig {}
-        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        let cfg_path = "${dir.path()}/linetap.toml"
         save_config(cfg_path, cfg)?
         let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
         defer eng.release()
@@ -1311,12 +1311,12 @@ test "native helper RPCs validate URL schemes, create CLI symlinks safely, and h
         let bad_file = std.json.Doc.parse(bad_file_raw)?
         assert jget(bad_file.root(), "ok")?.as_bool() == .Some(false)
 
-        // install_cli_symlink creates symlink under isolated runtime.home_dir/.local/bin/hemogoblin
+        // install_cli_symlink creates symlink under isolated runtime.home_dir/.local/bin/linetap
         std.sys.Fs.make_dir_all("${rt.home_dir}/.local/bin")?
         let sym_raw = test_ctrl_raw(eng, rt, "install_cli_symlink", "{}")
         let sym_doc = std.json.Doc.parse(sym_raw)?
         assert jget(sym_doc.root(), "ok")?.as_bool() == .Some(true)
-        assert std.sys.Fs.exists("${rt.home_dir}/.local/bin/hemogoblin")?
+        assert std.sys.Fs.exists("${rt.home_dir}/.local/bin/linetap")?
 
         // pick_folder returns cancelled:true and move_to_applications returns moved:false when native_ui == false
         let pf_raw = test_ctrl_raw(eng, rt, "pick_folder", "{}")
@@ -1345,7 +1345,7 @@ test "native helper RPCs validate URL schemes, create CLI symlinks safely, and h
 
 test "implicit default profile, status labels, attention titles, cap badges, and web dist lookup" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-wave4")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-ctrl-wave4")?
         defer dir.close_quiet()
 
         // Config with [profiles.compact] and NO [profiles.default].
@@ -1382,7 +1382,7 @@ test "implicit default profile, status labels, attention titles, cap badges, and
             mode: .Dynamic
             servers: ["notes"]
         })
-        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        let cfg_path = "${dir.path()}/linetap.toml"
         save_config(cfg_path, cfg)?
         let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
         defer eng.release()
@@ -1462,31 +1462,31 @@ test "implicit default profile, status labels, attention titles, cap badges, and
         assert saw_stopped && saw_paused
 
         // 4. resolve_web_dist_dir checks <exe_dir>/../Resources/web then <exe_dir>/web/dist.
-        let app_macos = "${dir.path()}/Hemogoblin.app/Contents/MacOS"
-        let app_web = "${dir.path()}/Hemogoblin.app/Contents/Resources/web"
+        let app_macos = "${dir.path()}/Linetap.app/Contents/MacOS"
+        let app_web = "${dir.path()}/Linetap.app/Contents/Resources/web"
         std.sys.Fs.make_dir_all(app_macos)?
         std.sys.Fs.make_dir_all(app_web)?
-        std.sys.write_text("$app_macos/hemogoblin", "stub")?
+        std.sys.write_text("$app_macos/linetap", "stub")?
         std.sys.write_text("$app_web/index.html", "<html>bundle</html>")?
-        let resolved_bundle = resolve_web_dist_dir("$app_macos/hemogoblin")
+        let resolved_bundle = resolve_web_dist_dir("$app_macos/linetap")
         assert resolved_bundle.ends_with("/Contents/Resources/web")
 
         let sib_bin = "${dir.path()}/standalone"
         let sib_web = "${dir.path()}/standalone/web/dist"
         std.sys.Fs.make_dir_all(sib_web)?
-        std.sys.write_text("$sib_bin/hemogoblin", "stub")?
+        std.sys.write_text("$sib_bin/linetap", "stub")?
         std.sys.write_text("$sib_web/index.html", "<html>sibling</html>")?
-        let resolved_sib = resolve_web_dist_dir("$sib_bin/hemogoblin")
+        let resolved_sib = resolve_web_dist_dir("$sib_bin/linetap")
         assert resolved_sib.ends_with("/standalone/web/dist")
     }
 }
 
 test "restore_client_backup RPC blocks out-of-root backups, symlink backups, and arbitrary target paths" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-restore-sec")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-ctrl-restore-sec")?
         defer dir.close_quiet()
         let cfg = GatewayConfig {}
-        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        let cfg_path = "${dir.path()}/linetap.toml"
         save_config(cfg_path, cfg)?
         let eng = GatewayEngine.new(cfg, .Some(cfg_path))?
         defer eng.release()
@@ -1554,19 +1554,19 @@ test "restore_client_backup RPC blocks out-of-root backups, symlink backups, and
 
 test "list_clients suppresses gateway self-loop warnings and treats dangling symlinks as not_found" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
-        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-clients-warn")?
+        let dir = std.r#test.TempDir.with_prefix("linetap-ctrl-clients-warn")?
         defer dir.close_quiet()
         let cfg = GatewayConfig {}
-        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        let cfg_path = "${dir.path()}/linetap.toml"
         save_config(cfg_path, cfg)?
         let eng = GatewayEngine.new(cfg, .Some(cfg_path))?
         defer eng.release()
         let rt = test_make_runtime(dir.path())
 
-        // OpenCode config pointing back at Hemogoblin gateway.
+        // OpenCode config pointing back at Linetap gateway.
         let oc_dir = "${rt.home_dir}/.config/opencode"
         std.sys.Fs.make_dir_all(oc_dir)?
-        let oc_json = "{\n  \"mcp\": {\n    \"hemogoblin\": { \"type\": \"remote\", \"url\": \"http://127.0.0.1:7420/mcp\" }\n  }\n}\n"
+        let oc_json = "{\n  \"mcp\": {\n    \"linetap\": { \"type\": \"remote\", \"url\": \"http://127.0.0.1:7420/mcp\" }\n  }\n}\n"
         std.sys.write_text("$oc_dir/opencode.json", oc_json)?
 
         // Zed config as a dangling symlink to a missing file.

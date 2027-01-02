@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 priv fn perf_test_make_engine_with_tools() -> GatewayEngine needs { std.sys.Clock } fails { mcp.Error } {
     let cfg = GatewayConfig {}
@@ -196,7 +196,7 @@ test "client session register/remove bump ui_state_revision and bearer_env scale
             name: "Token Server"
             transport: .Http {
                 url: "http://127.0.0.1:1/mcp"
-                bearer_env: .Some("HEMO_TEST_TOKEN")
+                bearer_env: .Some("LINETAP_TEST_TOKEN")
             }
         })
         let eng = GatewayEngine.new(cfg, .None)?

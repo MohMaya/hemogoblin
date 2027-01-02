@@ -35,7 +35,7 @@ export function AppTooltip(props: AppTooltipProps) {
               borderColor: 'var(--tooltip-border)',
               boxShadow: 'var(--shadow-popover)',
             }}
-            className="hemo-tooltip inline-flex items-center gap-1.5 rounded-[7px] border px-2 py-1 type-meta font-medium select-none"
+            className="linetap-tooltip inline-flex items-center gap-1.5 rounded-[7px] border px-2 py-1 type-meta font-medium select-none"
           >
             <span>{props.label}</span>
             {props.shortcut && <KbdShortcut shortcut={props.shortcut} variant="tooltip" />}

@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 struct DiscoveryFailure {
     message: str
@@ -202,7 +202,7 @@ pub fn GatewayEngine.connect_server_with_env(
             .None
         } else {
             st.tool_hashes_loaded = true
-            let env_p: Option<str> = match parent_env.get_view("HEMOGOBLIN_TOOL_HASHES_FILE") {
+            let env_p: Option<str> = match parent_env.get_view("LINETAP_TOOL_HASHES_FILE") {
                 .Some(p) if !p.trim().is_empty() => .Some(p.trim().clone())
                 _ => .None
             }

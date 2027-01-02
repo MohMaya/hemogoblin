@@ -1,8 +1,8 @@
 # /// script
 # requires-python = ">=3.11,<3.14"
-# dependencies = ["dmgbuild==1.6.7", "ds-store==1.3.4", "mac-alias==2.2.4"]
+# dependencies = ["dmgbuild==2.0.0", "ds-store==1.3.4", "mac-alias==2.2.4"]
 # ///
-"""Pack an existing Hemogoblin.app. Never rebuild, re-sign, install or submit it."""
+"""Pack an existing Linetap.app. Never rebuild, re-sign, install or submit it."""
 import argparse
 import hashlib
 import os
@@ -15,7 +15,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / "target/Hemogoblin.app"
+APP = ROOT / "target/Linetap.app"
 POLICY = {"submission": "notary-submission", "distribution": "distribution"}
 
 
@@ -42,8 +42,8 @@ def verify(app, version, stage):
     with (contents / "Info.plist").open("rb") as stream:
         info = plistlib.load(stream)
     for key, expected in {
-        "CFBundleIdentifier": "io.hemogoblin.app",
-        "CFBundleExecutable": "hemogoblin",
+        "CFBundleIdentifier": "io.linetap.app",
+        "CFBundleExecutable": "linetap",
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": version,
         "CFBundleVersion": version,
@@ -54,7 +54,7 @@ def verify(app, version, stage):
             raise ValueError(f"{key} should be {expected}, got {info.get(key)}")
     if not (contents / "Resources/AppIcon.icns").stat().st_size:
         raise ValueError("Empty application icon")
-    binary = contents / "MacOS/hemogoblin"
+    binary = contents / "MacOS/linetap"
     run("lipo", binary, "-verify_arch", "arm64")
     commands = output("otool", "-arch", "arm64", "-l", binary)
     if not re.search(r"^\s*minos 15\.0(?:\.0)?$", commands, re.M):
@@ -65,25 +65,48 @@ def verify(app, version, stage):
     return binary
 
 
-POSITIONS = {"Hemogoblin.app": (144, 149), "Applications": (416, 149)}
+# Matches scripts/installer-background.swift (660x400 canvas + 28pt Finder title bar).
+POSITIONS = {"Linetap.app": (185, 214), "Applications": (475, 214)}
 
 
 def build_image(package, staging):
     import dmgbuild
 
     run("swift", ROOT / "scripts/installer-background.swift", staging)
-    dmgbuild.build_dmg(str(package), "Hemogoblin", settings={
+    dmgbuild.build_dmg(str(package), "Linetap", settings={
         "format": "UDZO",
         "filesystem": "HFS+",
         "files": [str(APP)],
         "symlinks": {"Applications": "/Applications"},
         "icon": str(APP / "Contents/Resources/AppIcon.icns"),
         "background": str(staging / "install.png"),
-        "window_rect": ((200, 160), (560, 324)),
+        "default_view": "icon-view",
+        "show_status_bar": False,
+        "show_tab_view": False,
+        "show_toolbar": False,
+        "show_pathbar": False,
+        "show_sidebar": False,
+        "arrange_by": None,
+        "window_rect": ((200, 140), (660, 428)),
         "icon_locations": POSITIONS,
-        "icon_size": 112,
+        "icon_size": 120,
         "text_size": 13,
     })
+
+
+def attach_readonly(package, mount):
+    # Prefer diskutil image on macOS 26/27+; fall back to hdiutil on older macOS 15 runners.
+    try:
+        run("diskutil", "image", "attach", "--readOnly", "--mountOptions", "nobrowse", "--mountPoint", mount, package)
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, package)
+
+
+def detach_image(mount):
+    try:
+        run("diskutil", "eject", mount)
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        run("hdiutil", "detach", mount)
 
 
 def copy_from_image(package, staging, extracted):
@@ -92,12 +115,12 @@ def copy_from_image(package, staging, extracted):
     run("hdiutil", "verify", "-quiet", package)
     mount = staging / "Mounted installer"
     mount.mkdir()
-    run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, package)
+    attach_readonly(package, mount)
     try:
         if os.readlink(mount / "Applications") != "/Applications":
             raise ValueError("Invalid Applications shortcut")
-        if not (mount / ".background.tiff").is_file():
-            raise ValueError("Missing Retina background")
+        if not (mount / ".background.tiff").is_file() and not (mount / ".background.png").is_file():
+            raise ValueError("Missing DMG background image")
         with DSStore.open(str(mount / ".DS_Store"), "r") as layout:
             for item, expected in POSITIONS.items():
                 if tuple(layout[item]["Iloc"]) != expected:
@@ -108,7 +131,7 @@ def copy_from_image(package, staging, extracted):
             "-framework", "AppKit", "-framework", "ServiceManagement", "-o", probe)
         run(probe, mount / APP.name, extracted / APP.name)
     finally:
-        run("hdiutil", "detach", mount)
+        detach_image(mount)
 
 
 def output_dir(target, stage, version):
@@ -155,10 +178,10 @@ def archive(stage):
     final = stage == "verify"
     if final:
         stage = "distribution"
-    name = "Hemogoblin-submission.zip" if stage == "submission" else "Hemogoblin.dmg"
+    name = "Linetap-submission.zip" if stage == "submission" else "Linetap.dmg"
     if not final:
         if not APP.is_dir():
-            raise ValueError("Missing target/Hemogoblin.app. Run make app first.")
+            raise ValueError("Missing target/Linetap.app. Run make app first.")
         verify(APP, version, stage)
         destination.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="archive test ", dir=target) as tmp:
@@ -182,7 +205,7 @@ def archive(stage):
         home = staging / "Test home"
         home.mkdir()
         env = {"HOME": str(home), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
-        if output(binary, "--version", cwd=home, env=env) != f"hemogoblin {version}":
+        if output(binary, "--version", cwd=home, env=env) != f"linetap {version}":
             raise ValueError("Packaged CLI and package.blood versions differ")
         for script in ("smoke.py", "smoke_oauth.py", "smoke_reconnect.py"):
             run(sys.executable, "-B", ROOT / "scripts" / script, binary, cwd=home, env=env)
@@ -199,7 +222,6 @@ def archive(stage):
         print("Sign, notarize and staple this disk image, then run make verify-dmg.")
     elif stage != "distribution":
         print("For local checks or submission only. Do not distribute this archive.")
-
 
 
 if __name__ == "__main__":

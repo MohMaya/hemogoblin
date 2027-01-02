@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 pub fn work_connectors() -> Vec<CatalogConnector> {
     [
@@ -165,7 +165,7 @@ pub fn work_connectors() -> Vec<CatalogConnector> {
             transport_kind: "http"
             default_url: .Some("https://mcp.excalidraw.com/mcp")
             auth_hint: "none"
-            setup_hint: .Some("Rendering needs an MCP Apps viewer. Through Hemogoblin, a successful call may only return a checkpoint. Use Excalidraw+ for workspace drawings.")
+            setup_hint: .Some("Rendering needs an MCP Apps viewer. Through Linetap, a successful call may only return a checkpoint. Use Excalidraw+ for workspace drawings.")
             docs_url: "https://github.com/excalidraw/excalidraw-mcp"
         },
         CatalogConnector {

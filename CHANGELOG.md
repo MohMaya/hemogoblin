@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2027-01-02
+
+### Changed
+- **Renamed project from Hemogoblin to Linetap:** Updated CLI binary (`linetap`), macOS app (`Linetap.app`, `io.linetap.app`), DMG installer (`Linetap.dmg`), custom URL scheme (`linetap://app/`), dynamic discovery tools (`linetap_search_tools` / `linetap_call_tool`), environment prefix (`LINETAP_*`), config filename (`linetap.toml`), Homebrew Cask (`packaging/homebrew/linetap.rb`), docs, and brand mark. Existing client configs using `hemogoblin` / `hemogoblin-dev` are automatically detected as self-entries and migrated to `linetap`.
+- **Redesigned macOS DMG installer cover:** Switched `archive-macos.py` to `dmgbuild==2.0.0` (`diskutil`-backed for macOS 27), resized `window_rect` to account for Finder's title bar, and rebuilt `scripts/installer-background.swift` with a dark branded header and light drop stage for legible Finder labels in Light and Dark Mode.
+- **Added macOS-only CI/CD and release workflow:** Added SHA-pinned `.github/workflows/ci.yml` (`macos-15`) and tag-triggered `.github/workflows/release.yml` (dual-mode Developer ID + notarization or verified ad-hoc `Linetap.dmg` + `.sha256`).
+- **Added `blood-resource.json` (spec v1.2.0):** Documents capabilities, platforms, screenshots, and safety notes for Blood ecosystem registries.
+
+### Removed
+- Removed deprecated spike and smoke helper scripts (`scripts/smoke_accessibility.{m,py}`, `scripts/smoke_opencode.py`, `scripts/smoke_account.py`, `scripts/spike_webview.m`, `scripts/bench_webview_spike.py`, `docs/assets/ui-provider-logos.png`).
+
 ## [Unreleased]
 
 ### Added

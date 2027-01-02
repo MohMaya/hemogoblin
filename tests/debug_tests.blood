@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 test "DebugSpan and DebugRing are no-ops when disabled" {
     let sp = DebugSpan.begin(false)
@@ -91,7 +91,7 @@ test "DebugRing redacts secrets, bounds capacity, sorts hottest ops, drains, and
 
 test "GatewayEngine debug mode records spans, writes NDJSON log, and builds valid profile JSON" {
     provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-dbg-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-dbg-")?
         defer { let _ = try tmp.close() }
         let log_path = tmp.join("trace/debug.jsonl")?
 
@@ -151,13 +151,13 @@ test "GatewayEngine debug mode records spans, writes NDJSON log, and builds vali
 
 test "classify_watch_batch ignores debug log path to prevent feedback loops" {
     let dbg_only: [str; 1] = ["/repo/target/debug-trace.jsonl"]
-    assert classify_watch_batch(dbg_only, "/repo/hemogoblin.toml", .Some("/repo/target/debug-trace.jsonl")) == (false, 0u64)
+    assert classify_watch_batch(dbg_only, "/repo/linetap.toml", .Some("/repo/target/debug-trace.jsonl")) == (false, 0u64)
 
     let mixed_other: [str; 2] = ["/repo/target/debug-trace.jsonl", "/repo/README.md"]
-    assert classify_watch_batch(mixed_other, "/repo/hemogoblin.toml", .Some("/repo/target/debug-trace.jsonl")) == (false, 1u64)
+    assert classify_watch_batch(mixed_other, "/repo/linetap.toml", .Some("/repo/target/debug-trace.jsonl")) == (false, 1u64)
 
-    let mixed_cfg: [str; 2] = ["/repo/target/debug-trace.jsonl", "/repo/hemogoblin.toml"]
-    assert classify_watch_batch(mixed_cfg, "/repo/hemogoblin.toml", .Some("/repo/target/debug-trace.jsonl")) == (true, 1u64)
+    let mixed_cfg: [str; 2] = ["/repo/target/debug-trace.jsonl", "/repo/linetap.toml"]
+    assert classify_watch_batch(mixed_cfg, "/repo/linetap.toml", .Some("/repo/target/debug-trace.jsonl")) == (true, 1u64)
 }
 
 test "Debug sink drains pending events once across resize and rollover" {

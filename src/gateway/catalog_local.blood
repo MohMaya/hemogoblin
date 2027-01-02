@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 /// Local stdio connectors with explicit launch options and setup requirements.
 pub fn local_connectors() -> Vec<CatalogConnector> {

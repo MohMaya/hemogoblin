@@ -285,7 +285,7 @@ export function buildCommandPaletteItems(input: {
       id: 'act:reload',
       group: 'Actions',
       label: 'Reload configuration from disk',
-      detail: 'Re-read hemogoblin.toml immediately',
+      detail: 'Re-read linetap.toml immediately',
       keywords: ['toml', 'refresh', 'sync'],
       action: { kind: 'reload_config' },
     },

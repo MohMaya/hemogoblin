@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 /// Socket and route settings are fixed when the HTTP server starts. A disk
 /// reload can switch the tool catalog without moving the running listener.
@@ -461,7 +461,7 @@ priv fn eng_set_diagnostic(mut st: GatewayState, server_id: str, cause: Diagnost
     let fix = if cause == .AuthExpired && st.auth.get_view(server_id) is .Some(auth) && auth.kind == .HeaderKey {
         "Replace the rejected credential in the connection’s Settings, then retry."
     } else if cause == .AuthExpired && st.auth.get_view(server_id) is .Some(auth) && auth.kind == .BearerEnv {
-        "Update the bearer token environment variable and restart Hemogoblin."
+        "Update the bearer token environment variable and restart Linetap."
     } else {
         cause.suggested_fix()
     }
