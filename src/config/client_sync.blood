@@ -1626,6 +1626,10 @@ pub fn preview_client_sync(
                     migrated_server_ids.push(srv.id.clone())
                     migrated_servers.push(srv.clone_val())
                 }
+                for managed_id in parsed.client_managed_ids {
+                    skipped_server_ids.push(managed_id.clone())
+                    warnings.push("Kept '$managed_id' in '$target_path' because it requires the ${opts.client.label()} host runtime and cannot run in Hemogoblin.")
+                }
             }
         }
     } else if opts.mode == .Disconnect {

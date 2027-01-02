@@ -198,6 +198,62 @@ test "Codex TOML patcher preserves comments, unrelated tables, subtable cleanup,
     assert client_connection_status(.Codex, disconnected, "config.toml") == .Empty
 }
 
+test "Codex migration preserves host-managed node_repl and reports Connected cleanly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemo_codex_cua_")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        std.sys.Fs.make_dir_all("$home/.codex")?
+        let cfg_path = "$home/.codex/config.toml"
+        let original = r#"[mcp_servers]
+  [mcp_servers.node_repl]
+    args = []
+    command = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
+    env_vars = ["BROWSER_USE_ACCESS_EXECUTOR_ID", "CODEX_APP_RUNTIME_CLI_PATH"]
+    [mcp_servers.node_repl.env]
+      NODE_REPL_NODE_PATH = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node"
+      SKY_CUA_SERVICE_PATH = "/Users/alice/.codex/computer-use/Codex Computer Use.app"
+
+  [mcp_servers.github]
+    command = "gh-mcp"
+    args = ["--readonly"]
+"#
+        std.sys.write_text(cfg_path, original)?
+
+        let opts = ClientSyncOptions {
+            client: .Codex
+            mode: .ConnectAndMigrate
+        }
+        let plan = preview_client_sync(opts, home)?
+        assert plan.status == .Standalone
+        assert plan.migrated_server_ids == ["github"]
+        assert plan.skipped_server_ids == ["node_repl"]
+        assert plan.warnings.len() == 1
+        assert plan.warnings[0].contains("node_repl")
+        assert plan.warnings[0].contains("Codex host runtime")
+        assert plan.patched_text.contains("[mcp_servers.node_repl]")
+        assert plan.patched_text.contains("[mcp_servers.node_repl.env]")
+        assert plan.patched_text.contains("SKY_CUA_SERVICE_PATH")
+        assert !plan.patched_text.contains("mcp_servers.github")
+        assert plan.patched_text.contains("mcp_servers.hemogoblin")
+        assert client_connection_status(.Codex, plan.patched_text, cfg_path) == .Connected
+
+        // Second preview against the patched file is a clean no-op with Connected status.
+        std.sys.write_text(cfg_path, plan.patched_text)?
+        let second = preview_client_sync(opts, home)?
+        assert second.status == .Connected
+        assert !second.changed
+        assert second.migrated_server_ids.is_empty()
+        assert second.skipped_server_ids == ["node_repl"]
+
+        // Disconnect removes only hemogoblin and leaves node_repl intact.
+        let disc = preview_client_sync(ClientSyncOptions { client: .Codex, mode: .Disconnect }, home)?
+        assert !disc.patched_text.contains("mcp_servers.hemogoblin")
+        assert disc.patched_text.contains("[mcp_servers.node_repl]")
+        assert disc.patched_text.contains("SKY_CUA_SERVICE_PATH")
+    }
+}
+
 test "Compact single-line JSON, empty objects, and CRLF line endings patch cleanly without corruption" {
     // Compact single-line strict JSON
     let compact = r#"{"mcpServers":{"a":{"command":"cmd-a"},"b":{"command":"cmd-b"}}}"#

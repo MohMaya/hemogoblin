@@ -82,7 +82,7 @@ if ! command -v blood >/dev/null 2>&1; then
 fi
 
 VERSION="$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([^"]+)".*/\1/p' package.blood | head -n 1)"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.1.1}"
 YEAR="$(date +%Y)"
 
 echo "==> Hemogoblin v${VERSION} (${OS_NAME} ${ARCH_NAME})"

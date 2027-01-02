@@ -1,8 +1,77 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+static pthread_mutex_t g_hemo_kc_lock = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    int locked;
+    Boolean was_allowed;
+} HemoKeychainGuard;
+
+static void hemo_kc_leave_noninteractive(HemoKeychainGuard *guard) {
+    if (!guard || !guard->locked) {
+        return;
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (guard->was_allowed) {
+        (void)SecKeychainSetUserInteractionAllowed(true);
+    }
+#pragma clang diagnostic pop
+    guard->locked = 0;
+    guard->was_allowed = false;
+    pthread_mutex_unlock(&g_hemo_kc_lock);
+}
+
+// Disables process-wide file-based Keychain UI under a mutex and confirms an
+// unlocked default keychain exists so fake-HOME, CI, and headless processes
+// never pop up macOS "Keychain Not Found" or "Unlock Keychain" dialogs.
+// Returns 1 when entered (caller must call hemo_kc_leave_noninteractive), 0 to fall back.
+static int hemo_kc_enter_noninteractive(HemoKeychainGuard *guard) {
+    guard->locked = 0;
+    guard->was_allowed = false;
+    if (pthread_mutex_lock(&g_hemo_kc_lock) != 0) {
+        return 0;
+    }
+    guard->locked = 1;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    Boolean allowed = false;
+    if (SecKeychainGetUserInteractionAllowed(&allowed) != errSecSuccess) {
+        hemo_kc_leave_noninteractive(guard);
+        return 0;
+    }
+    guard->was_allowed = allowed;
+    if (allowed && SecKeychainSetUserInteractionAllowed(false) != errSecSuccess) {
+        guard->was_allowed = false;
+        hemo_kc_leave_noninteractive(guard);
+        return 0;
+    }
+
+    SecKeychainRef defaultKc = NULL;
+    OSStatus defStatus = SecKeychainCopyDefault(&defaultKc);
+    if (defStatus != errSecSuccess || defaultKc == NULL) {
+        if (defaultKc != NULL) {
+            CFRelease(defaultKc);
+        }
+        hemo_kc_leave_noninteractive(guard);
+        return 0;
+    }
+    SecKeychainStatus kcStatus = 0;
+    OSStatus st = SecKeychainGetStatus(defaultKc, &kcStatus);
+    CFRelease(defaultKc);
+    if (st != errSecSuccess || (kcStatus & kSecUnlockStateStatus) == 0) {
+        hemo_kc_leave_noninteractive(guard);
+        return 0;
+    }
+#pragma clang diagnostic pop
+    return 1;
+}
 
 // Returns 1 ONLY when the running binary has a genuine non-ad-hoc Apple/Developer ID
 // code signature with a Team Identifier and signing certificate chain.
@@ -76,6 +145,11 @@ int32_t hemo_keychain_set(
             ? [NSData dataWithBytes:secret length:secret_len]
             : [NSData data];
 
+        HemoKeychainGuard guard;
+        if (!hemo_kc_enter_noninteractive(&guard)) {
+            return -2;
+        }
+
         NSDictionary *query = @{
             (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
             (__bridge id)kSecAttrService: svc,
@@ -92,6 +166,7 @@ int32_t hemo_keychain_set(
             [addQuery addEntriesFromDictionary:attrs];
             st = SecItemAdd((__bridge CFDictionaryRef)addQuery, NULL);
         }
+        hemo_kc_leave_noninteractive(&guard);
         return (st == errSecSuccess) ? 0 : -1;
     }
 }
@@ -115,15 +190,23 @@ int64_t hemo_keychain_get(
         if (!svc || !acc || !out || out_cap == 0) {
             return -1;
         }
+
+        HemoKeychainGuard guard;
+        if (!hemo_kc_enter_noninteractive(&guard)) {
+            return -2;
+        }
+
         NSDictionary *query = @{
             (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
             (__bridge id)kSecAttrService: svc,
             (__bridge id)kSecAttrAccount: acc,
             (__bridge id)kSecReturnData: @YES,
             (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+            (__bridge id)kSecUseAuthenticationUI: (__bridge id)kSecUseAuthenticationUIFail,
         };
         CFTypeRef resultRef = NULL;
         OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)query, &resultRef);
+        hemo_kc_leave_noninteractive(&guard);
         if (st == errSecItemNotFound) {
             return -3;
         }
@@ -161,12 +244,19 @@ int32_t hemo_keychain_delete(
         if (!svc || !acc) {
             return -1;
         }
+
+        HemoKeychainGuard guard;
+        if (!hemo_kc_enter_noninteractive(&guard)) {
+            return -2;
+        }
+
         NSDictionary *query = @{
             (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
             (__bridge id)kSecAttrService: svc,
             (__bridge id)kSecAttrAccount: acc,
         };
         OSStatus st = SecItemDelete((__bridge CFDictionaryRef)query);
+        hemo_kc_leave_noninteractive(&guard);
         return (st == errSecSuccess || st == errSecItemNotFound) ? 0 : -1;
     }
 }
