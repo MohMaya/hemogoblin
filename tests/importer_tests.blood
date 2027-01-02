@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 test "parse_opencode_json handles local and remote servers" {
     let raw = r#"{
@@ -237,16 +237,16 @@ test "generate_client_snippet emits pretty valid JSON for all legacy clients and
             assert http_snip.contains("\"servers\"")
             assert !http_snip.contains("\"mcpServers\"")
         }
-        let local = generate_client_snippet(src, "127.0.0.1", 7420u16, "/mcp", true, "/Applications/Hemo App/bin", .Some("/tmp/work \"two\".toml"))
+        let local = generate_client_snippet(src, "127.0.0.1", 7420u16, "/mcp", true, "/Applications/Linetap App/bin", .Some("/tmp/work \"two\".toml"))
         assert (try std.json.Doc.parse(local)).is_ok()
         assert local.contains("\n  ")
-        assert local.contains("/Applications/Hemo App/bin") && local.contains("--config")
+        assert local.contains("/Applications/Linetap App/bin") && local.contains("--config")
         if src == .VsCode {
             assert local.contains("\"servers\"") && !local.contains("\"mcpServers\"")
         }
         let stdio_snip = generate_client_snippet(src, "127.0.0.1", 7420u16, "/mcp", true)
         assert (try std.json.Doc.parse(stdio_snip)).is_ok()
-        assert stdio_snip.contains("hemogoblin")
+        assert stdio_snip.contains("linetap")
     }
 }
 
@@ -258,7 +258,7 @@ test "generate_snippet_for_client covers all 9 clients with profile and bearer_t
             7420u16,
             "/mcp",
             false,
-            "/usr/local/bin/hemogoblin",
+            "/usr/local/bin/linetap",
             .None,
             .Some("work"),
             .Some("tok-secret-123"),
@@ -269,14 +269,14 @@ test "generate_snippet_for_client covers all 9 clients with profile and bearer_t
             7420u16,
             "/mcp",
             true,
-            "/usr/local/bin/hemogoblin",
-            .Some("/tmp/hemo.toml"),
+            "/usr/local/bin/linetap",
+            .Some("/tmp/linetap.toml"),
             .Some("work"),
             .None,
         )
         if client == .Codex {
             assert (try toml.parse(http_snip)).is_ok()
-            assert http_snip.contains("[mcp_servers.hemogoblin]")
+            assert http_snip.contains("[mcp_servers.linetap]")
             assert http_snip.contains("http://127.0.0.1:7420/mcp/work")
             assert http_snip.contains("Bearer tok-secret-123")
             assert (try toml.parse(stdio_snip)).is_ok()
@@ -299,10 +299,10 @@ test "generate_snippet_for_client covers all 9 clients with profile and bearer_t
         // Round-trip invariant: every generated snippet across all 9 clients is caught by the self-loop guard!
         let p_http = parse_client_config(client, http_snip, "snippet")
         assert p_http.servers.is_empty()
-        assert p_http.hemogoblin_ids == ["hemogoblin"]
+        assert p_http.linetap_ids == ["linetap"]
         let p_stdio = parse_client_config(client, stdio_snip, "snippet")
         assert p_stdio.servers.is_empty()
-        assert p_stdio.hemogoblin_ids == ["hemogoblin"]
+        assert p_stdio.linetap_ids == ["linetap"]
     }
 }
 
@@ -323,7 +323,7 @@ test "Import skips the gateway's own client entries across all setup formats" {
     let sources: [ImportSource; 5] = [.OpenCode, .ClaudeDesktop, .Cursor, .VsCode, .Antigravity]
     for source in sources {
         for local in [true, false] {
-            let snippet = generate_client_snippet(source, "127.0.0.1", 7420u16, "/mcp", local, "/Applications/Hemogoblin.app/Contents/MacOS/hemogoblin", .Some("/tmp/config.toml"))
+            let snippet = generate_client_snippet(source, "127.0.0.1", 7420u16, "/mcp", local, "/Applications/Linetap.app/Contents/MacOS/linetap", .Some("/tmp/config.toml"))
             let preview = parse_import_json(source, snippet, "fixture.json")
             assert preview.servers.is_empty()
             assert preview.warnings.len() == 1
@@ -345,12 +345,12 @@ test "Self-loop guard rejects custom IDs targeting loopback listener and stdio a
       "url": "http://[::1]:7420/mcp"
     },
     "flagged_stdio": {
-      "command": "/usr/local/bin/hemogoblin",
-      "args": ["--config", "/tmp/hemo.toml", "stdio"]
+      "command": "/usr/local/bin/linetap",
+      "args": ["--config", "/tmp/linetap.toml", "stdio"]
     },
     "env_wrapped_stdio": {
       "command": "/usr/bin/env",
-      "args": ["hemogoblin", "--profile", "work", "stdio"]
+      "args": ["linetap", "--profile", "work", "stdio"]
     },
     "legit_local_dev": {
       "url": "http://127.0.0.1:3000/mcp"
@@ -360,12 +360,12 @@ test "Self-loop guard rejects custom IDs targeting loopback listener and stdio a
     let res = parse_client_config(.Cursor, raw, ".cursor/mcp.json")
     assert res.servers.len() == 1
     assert res.servers[0].id == "legit_local_dev"
-    assert res.hemogoblin_ids.len() == 5
-    assert res.hemogoblin_ids.contains("my_custom_gateway")
-    assert res.hemogoblin_ids.contains("work_profile_gw")
-    assert res.hemogoblin_ids.contains("v6_gw")
-    assert res.hemogoblin_ids.contains("flagged_stdio")
-    assert res.hemogoblin_ids.contains("env_wrapped_stdio")
+    assert res.linetap_ids.len() == 5
+    assert res.linetap_ids.contains("my_custom_gateway")
+    assert res.linetap_ids.contains("work_profile_gw")
+    assert res.linetap_ids.contains("v6_gw")
+    assert res.linetap_ids.contains("flagged_stdio")
+    assert res.linetap_ids.contains("env_wrapped_stdio")
 
     // Also works on Codex TOML with custom port/endpoint!
     let toml_raw = r#"
@@ -373,7 +373,7 @@ test "Self-loop guard rejects custom IDs targeting loopback listener and stdio a
 url = "http://127.0.0.1:9420/gw/team"
 
 [mcp_servers.cli_gw]
-command = "hemogoblin"
+command = "linetap"
 args = ["--config", "/tmp/c.toml", "stdio"]
 
 [mcp_servers.other_local]
@@ -382,13 +382,49 @@ url = "http://127.0.0.1:7420/mcp"
     let cres = parse_client_config(.Codex, toml_raw, "config.toml", .Global, "127.0.0.1", 9420u16, "/gw")
     assert cres.servers.len() == 1
     assert cres.servers[0].id == "other_local"
-    assert cres.hemogoblin_ids == ["custom_gw", "cli_gw"]
+    assert cres.linetap_ids == ["custom_gw", "cli_gw"]
 }
 
 test "Import keeps unrelated local tools beside the gateway in a Copilot config" {
-    let preview = parse_import_json(.VsCode, r#"{"mcpServers":{"hemogoblin":{"type":"http","url":"http://localhost:7420/mcp"},"docs":{"type":"stdio","command":"docs"}}}"#, ".mcp.json")
+    let preview = parse_import_json(.VsCode, r#"{"mcpServers":{"linetap":{"type":"http","url":"http://localhost:7420/mcp"},"docs":{"type":"stdio","command":"docs"}}}"#, ".mcp.json")
     assert preview.servers.len() == 1 && preview.servers[0].id == "docs"
     assert preview.warnings.len() == 1
+}
+
+test "Legacy hemogoblin entries are detected as self-entries for clean migration to linetap" {
+    let raw = r#"{
+  "mcpServers": {
+    "hemogoblin": {
+      "command": "/Users/alice/.local/bin/hemogoblin",
+      "args": ["stdio"]
+    },
+    "legacy_http": {
+      "url": "http://127.0.0.1:7420/mcp"
+    },
+    "github": {
+      "command": "gh-mcp"
+    }
+  }
+}"#
+    let res = parse_client_config(.Cursor, raw, ".cursor/mcp.json")
+    assert res.servers.len() == 1 && res.servers[0].id == "github"
+    assert res.linetap_ids.len() == 2
+    assert res.linetap_ids.contains("hemogoblin")
+    assert res.linetap_ids.contains("legacy_http")
+
+    // ConnectAndMigrate replaces legacy `hemogoblin` entry with canonical `linetap`.
+    let opts = ClientSyncOptions {
+        client: .Cursor
+        mode: .ConnectOnly
+        launcher_path: "/Users/alice/.local/bin/linetap"
+    }
+    let patched = patch_client_config_text(.Cursor, raw, ".cursor/mcp.json", res.linetap_ids.view_of(), opts)?
+    assert !patched.contains("\"hemogoblin\"")
+    assert !patched.contains("\"legacy_http\"")
+    assert patched.contains("\"linetap\"")
+    let reparsed = parse_client_config(.Cursor, patched, ".cursor/mcp.json")
+    assert reparsed.linetap_ids == ["linetap"]
+    assert reparsed.servers.len() == 1 && reparsed.servers[0].id == "github"
 }
 
 test "OpenCode translates {env:VAR} to ${VAR} and warns on {file:...}" {
@@ -688,7 +724,7 @@ enabled = false
 
 test "discover_all_clients honors explicit custom codex_home override" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("hemo_imp_custom_codex_")?
+        let dir = std.r#test.TempDir.with_prefix("linetap_imp_custom_codex_")?
         defer dir.close_quiet()
         let home = "${dir.path()}/home"
         let custom_codex = "${dir.path()}/custom-codex"
@@ -740,7 +776,7 @@ test "discover_all_clients honors explicit custom codex_home override" {
 
 test "discover_all_clients discovers arbitrary openai-bundled Codex plugins while keeping openai-curated third-party servers importable" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("hemo_codex_bundled_")?
+        let dir = std.r#test.TempDir.with_prefix("linetap_codex_bundled_")?
         defer dir.close_quiet()
         let home = "${dir.path()}/home"
         let codex_home = "$home/.codex"
@@ -778,7 +814,7 @@ url = "https://mcp.linear.app/mcp"
 
 test "discover_all_clients merges all candidate paths across all 9 clients and theme-only opencode.jsonc does not hide opencode.json" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("hemo_imp_all9")?
+        let dir = std.r#test.TempDir.with_prefix("linetap_imp_all9")?
         defer dir.close_quiet()
         let home = "${dir.path()}/home"
         let ws = "${dir.path()}/repo"

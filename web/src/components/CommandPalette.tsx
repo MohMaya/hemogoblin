@@ -205,11 +205,11 @@ export function CommandPalette() {
   return (
     <Dialog.Root open={commandPaletteOpen} onOpenChange={setCommandPaletteOpen}>
       <Dialog.Portal>
-        <Dialog.Backdrop className="hemo-backdrop fixed inset-0 z-50 bg-black/50" />
+        <Dialog.Backdrop className="linetap-backdrop fixed inset-0 z-50 bg-black/50" />
         <Dialog.Viewport className="fixed inset-0 z-50 flex items-start justify-center px-4 pt-[14vh]">
           <Dialog.Popup
             finalFocus={() => !suppressFinalFocusRef.current}
-            className="hemo-palette w-full max-w-[560px] overflow-hidden rounded-[12px] border border-line bg-elevated text-ink outline-none"
+            className="linetap-palette w-full max-w-[560px] overflow-hidden rounded-[12px] border border-line bg-elevated text-ink outline-none"
             style={{ boxShadow: 'var(--shadow-modal)' }}
           >
             <Dialog.Title className="sr-only">Command palette</Dialog.Title>

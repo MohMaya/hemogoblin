@@ -37,16 +37,16 @@
 // Signal handling
 // ============================================================================
 
-static volatile sig_atomic_t g_hemo_stop_signal = 0;
+static volatile sig_atomic_t g_linetap_stop_signal = 0;
 
-static void hemo_on_stop_signal(int sig) {
-    g_hemo_stop_signal = (sig_atomic_t)(sig != 0 ? sig : 1);
+static void linetap_on_stop_signal(int sig) {
+    g_linetap_stop_signal = (sig_atomic_t)(sig != 0 ? sig : 1);
 }
 
-void hemo_ipc_install_signal_handlers(void) {
+void linetap_ipc_install_signal_handlers(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = hemo_on_stop_signal;
+    sa.sa_handler = linetap_on_stop_signal;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0; // Do not set SA_RESTART so blocking polls wake immediately.
     (void)sigaction(SIGINT, &sa, NULL);
@@ -59,19 +59,19 @@ void hemo_ipc_install_signal_handlers(void) {
     (void)sigaction(SIGPIPE, &sp, NULL);
 }
 
-int32_t hemo_ipc_stop_signal_received(void) {
-    return (int32_t)g_hemo_stop_signal;
+int32_t linetap_ipc_stop_signal_received(void) {
+    return (int32_t)g_linetap_stop_signal;
 }
 
-void hemo_ipc_reset_stop_signal(void) {
-    g_hemo_stop_signal = 0;
+void linetap_ipc_reset_stop_signal(void) {
+    g_linetap_stop_signal = 0;
 }
 
 // ============================================================================
 // Self-contained SHA-256 (for long config_dir socket-path hashing)
 // ============================================================================
 
-static const uint32_t HEMO_SHA256_K[64] = {
+static const uint32_t LINETAP_SHA256_K[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
     0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
     0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
@@ -82,11 +82,11 @@ static const uint32_t HEMO_SHA256_K[64] = {
     0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffaU, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
 };
 
-static inline uint32_t hemo_rotr32(uint32_t x, uint32_t n) {
+static inline uint32_t linetap_rotr32(uint32_t x, uint32_t n) {
     return (x >> n) | (x << (32u - n));
 }
 
-static void hemo_sha256_compress(uint32_t state[8], const uint8_t block[64]) {
+static void linetap_sha256_compress(uint32_t state[8], const uint8_t block[64]) {
     uint32_t w[64];
     for (int i = 0; i < 16; i++) {
         w[i] = ((uint32_t)block[i * 4] << 24)
@@ -95,17 +95,17 @@ static void hemo_sha256_compress(uint32_t state[8], const uint8_t block[64]) {
              | (uint32_t)block[i * 4 + 3];
     }
     for (int i = 16; i < 64; i++) {
-        uint32_t s0 = hemo_rotr32(w[i - 15], 7) ^ hemo_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        uint32_t s1 = hemo_rotr32(w[i - 2], 17) ^ hemo_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        uint32_t s0 = linetap_rotr32(w[i - 15], 7) ^ linetap_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = linetap_rotr32(w[i - 2], 17) ^ linetap_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
         w[i] = w[i - 16] + s0 + w[i - 7] + s1;
     }
     uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
     uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
     for (int i = 0; i < 64; i++) {
-        uint32_t S1 = hemo_rotr32(e, 6) ^ hemo_rotr32(e, 11) ^ hemo_rotr32(e, 25);
+        uint32_t S1 = linetap_rotr32(e, 6) ^ linetap_rotr32(e, 11) ^ linetap_rotr32(e, 25);
         uint32_t ch = (e & f) ^ ((~e) & g);
-        uint32_t temp1 = h + S1 + ch + HEMO_SHA256_K[i] + w[i];
-        uint32_t S0 = hemo_rotr32(a, 2) ^ hemo_rotr32(a, 13) ^ hemo_rotr32(a, 22);
+        uint32_t temp1 = h + S1 + ch + LINETAP_SHA256_K[i] + w[i];
+        uint32_t S0 = linetap_rotr32(a, 2) ^ linetap_rotr32(a, 13) ^ linetap_rotr32(a, 22);
         uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
         uint32_t temp2 = S0 + maj;
         h = g; g = f; f = e; e = d + temp1;
@@ -115,14 +115,14 @@ static void hemo_sha256_compress(uint32_t state[8], const uint8_t block[64]) {
     state[4] += e; state[5] += f; state[6] += g; state[7] += h;
 }
 
-static void hemo_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
+static void linetap_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
     uint32_t state[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
     };
     size_t pos = 0;
     while (pos + 64 <= len) {
-        hemo_sha256_compress(state, data + pos);
+        linetap_sha256_compress(state, data + pos);
         pos += 64;
     }
     uint8_t tail[128];
@@ -138,9 +138,9 @@ static void hemo_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
     for (int i = 0; i < 8; i++) {
         tail[len_off + (size_t)i] = (uint8_t)((bit_len >> (56 - i * 8)) & 0xffu);
     }
-    hemo_sha256_compress(state, tail);
+    linetap_sha256_compress(state, tail);
     if (total_blocks == 2) {
-        hemo_sha256_compress(state, tail + 64);
+        linetap_sha256_compress(state, tail + 64);
     }
     for (int i = 0; i < 8; i++) {
         out[i * 4]     = (uint8_t)((state[i] >> 24) & 0xffu);
@@ -154,7 +154,7 @@ static void hemo_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
 // Internal filesystem helpers
 // ============================================================================
 
-static int hemo_mkdir_parents_private(const char *path) {
+static int linetap_mkdir_parents_private(const char *path) {
     char buf[PATH_MAX];
     const char *slash = strrchr(path, '/');
     if (!slash || slash == path) return 0;
@@ -174,7 +174,7 @@ static int hemo_mkdir_parents_private(const char *path) {
     return 0;
 }
 
-static int hemo_ensure_owned_dir_0700(const char *dir_path) {
+static int linetap_ensure_owned_dir_0700(const char *dir_path) {
     if (mkdir(dir_path, (mode_t)0700) != 0 && errno != EEXIST) {
         return -1;
     }
@@ -193,7 +193,7 @@ static int hemo_ensure_owned_dir_0700(const char *dir_path) {
     return 0;
 }
 
-static void hemo_set_cloexec_nosigpipe(int fd) {
+static void linetap_set_cloexec_nosigpipe(int fd) {
     (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 #ifdef SO_NOSIGPIPE
     int one = 1;
@@ -205,7 +205,7 @@ static void hemo_set_cloexec_nosigpipe(int fd) {
 // Single-instance lock (`<config_dir>/daemon.lock`)
 // ============================================================================
 
-int32_t hemo_ipc_try_acquire_lock(const uint8_t *lock_path, size_t lock_path_len) {
+int32_t linetap_ipc_try_acquire_lock(const uint8_t *lock_path, size_t lock_path_len) {
     if (!lock_path || lock_path_len == 0 || lock_path_len >= PATH_MAX || memchr(lock_path, '\0', lock_path_len)) {
         return -1;
     }
@@ -213,7 +213,7 @@ int32_t hemo_ipc_try_acquire_lock(const uint8_t *lock_path, size_t lock_path_len
     memcpy(path, lock_path, lock_path_len);
     path[lock_path_len] = '\0';
 
-    if (hemo_mkdir_parents_private(path) != 0) {
+    if (linetap_mkdir_parents_private(path) != 0) {
         return -1;
     }
 
@@ -251,7 +251,7 @@ int32_t hemo_ipc_try_acquire_lock(const uint8_t *lock_path, size_t lock_path_len
     return fd;
 }
 
-int32_t hemo_ipc_read_lock_pid(const uint8_t *lock_path, size_t lock_path_len) {
+int32_t linetap_ipc_read_lock_pid(const uint8_t *lock_path, size_t lock_path_len) {
     if (!lock_path || lock_path_len == 0 || lock_path_len >= PATH_MAX || memchr(lock_path, '\0', lock_path_len)) {
         return 0;
     }
@@ -296,7 +296,7 @@ int32_t hemo_ipc_read_lock_pid(const uint8_t *lock_path, size_t lock_path_len) {
     return (int32_t)pid;
 }
 
-void hemo_ipc_release_lock(int32_t fd) {
+void linetap_ipc_release_lock(int32_t fd) {
     if (fd >= 0) {
         (void)flock(fd, LOCK_UN);
         close(fd);
@@ -307,7 +307,7 @@ void hemo_ipc_release_lock(int32_t fd) {
 // AF_UNIX Socket Path Resolution & Server/Client
 // ============================================================================
 
-uint64_t hemo_ipc_resolve_socket_path(
+uint64_t linetap_ipc_resolve_socket_path(
     const uint8_t *config_dir,
     size_t config_dir_len,
     uint8_t *out,
@@ -332,7 +332,7 @@ uint64_t hemo_ipc_resolve_socket_path(
         return (uint64_t)(dlen + leaf_len);
     }
 
-    // Fallback for long config_dir paths: hash canonical config_dir into `$TMPDIR/hemo-<uid>/hemo-<sha256_16>.sock`.
+    // Fallback for long config_dir paths: hash canonical config_dir into `$TMPDIR/linetap-<uid>/linetap-<sha256_16>.sock`.
     char canon_buf[PATH_MAX];
     const uint8_t *hash_input = config_dir;
     size_t hash_len = dlen;
@@ -347,7 +347,7 @@ uint64_t hemo_ipc_resolve_socket_path(
     }
 
     uint8_t digest[32];
-    hemo_sha256(hash_input, hash_len, digest);
+    linetap_sha256(hash_input, hash_len, digest);
     static const char HEX[] = "0123456789abcdef";
     char hex16[17];
     for (int i = 0; i < 8; i++) {
@@ -366,11 +366,11 @@ uint64_t hemo_ipc_resolve_socket_path(
         while (tlen > 1 && tmp[tlen - 1] == '/') {
             tlen--;
         }
-        int bn = snprintf(base_dir, sizeof(base_dir), "%.*s/hemo-%lu", (int)tlen, tmp, (unsigned long)geteuid());
+        int bn = snprintf(base_dir, sizeof(base_dir), "%.*s/linetap-%lu", (int)tlen, tmp, (unsigned long)geteuid());
         if (bn > 0 && (size_t)bn < sizeof(base_dir)) {
-            int sn = snprintf(sock_buf, sizeof(sock_buf), "%s/hemo-%s.sock", base_dir, hex16);
+            int sn = snprintf(sock_buf, sizeof(sock_buf), "%s/linetap-%s.sock", base_dir, hex16);
             if (sn > 0 && (size_t)sn <= 100 && (uint64_t)sn <= out_cap) {
-                if (hemo_ensure_owned_dir_0700(base_dir) == 0) {
+                if (linetap_ensure_owned_dir_0700(base_dir) == 0) {
                     memcpy(out, sock_buf, (size_t)sn);
                     return (uint64_t)sn;
                 }
@@ -380,10 +380,10 @@ uint64_t hemo_ipc_resolve_socket_path(
     }
 
     if (!ok) {
-        int bn = snprintf(base_dir, sizeof(base_dir), "/tmp/hemo-%lu", (unsigned long)geteuid());
+        int bn = snprintf(base_dir, sizeof(base_dir), "/tmp/linetap-%lu", (unsigned long)geteuid());
         if (bn <= 0 || (size_t)bn >= sizeof(base_dir)) return 0;
-        if (hemo_ensure_owned_dir_0700(base_dir) != 0) return 0;
-        int sn = snprintf(sock_buf, sizeof(sock_buf), "%s/hemo-%s.sock", base_dir, hex16);
+        if (linetap_ensure_owned_dir_0700(base_dir) != 0) return 0;
+        int sn = snprintf(sock_buf, sizeof(sock_buf), "%s/linetap-%s.sock", base_dir, hex16);
         if (sn <= 0 || (size_t)sn > 100 || (uint64_t)sn > out_cap) return 0;
         memcpy(out, sock_buf, (size_t)sn);
         return (uint64_t)sn;
@@ -391,9 +391,9 @@ uint64_t hemo_ipc_resolve_socket_path(
     return 0;
 }
 
-static pthread_mutex_t g_hemo_umask_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_linetap_umask_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static bool hemo_is_private_socket_parent(const char *parent_dir) {
+static bool linetap_is_private_socket_parent(const char *parent_dir) {
     if (!parent_dir || parent_dir[0] == '\0') {
         return false;
     }
@@ -403,12 +403,12 @@ static bool hemo_is_private_socket_parent(const char *parent_dir) {
     }
     const char *base = strrchr(parent_dir, '/');
     base = (base != NULL) ? base + 1 : parent_dir;
-    return strcmp(base, "hemogoblin") == 0
-        || strcmp(base, "Hemogoblin") == 0
-        || strncmp(base, "hemo-", 5) == 0;
+    return strcmp(base, "linetap") == 0
+        || strcmp(base, "Linetap") == 0
+        || strncmp(base, "linetap-", 5) == 0;
 }
 
-int32_t hemo_ipc_listen(const uint8_t *sock_path, size_t sock_path_len) {
+int32_t linetap_ipc_listen(const uint8_t *sock_path, size_t sock_path_len) {
     struct sockaddr_un addr;
     if (!sock_path || sock_path_len == 0 || sock_path_len >= sizeof(addr.sun_path) || memchr(sock_path, '\0', sock_path_len)) {
         return -1;
@@ -418,19 +418,19 @@ int32_t hemo_ipc_listen(const uint8_t *sock_path, size_t sock_path_len) {
     memcpy(path, sock_path, sock_path_len);
     path[sock_path_len] = '\0';
 
-    if (hemo_mkdir_parents_private(path) != 0) {
+    if (linetap_mkdir_parents_private(path) != 0) {
         return -1;
     }
 
-    // Enforce 0700 only on dedicated Hemogoblin/temp socket directories owned by geteuid()
-    // so `--config ~/hemogoblin.toml` or project dirs never get silently tightened.
+    // Enforce 0700 only on dedicated Linetap/temp socket directories owned by geteuid()
+    // so `--config ~/linetap.toml` or project dirs never get silently tightened.
     const char *slash = strrchr(path, '/');
     if (slash && slash > path) {
         char parent_dir[sizeof(addr.sun_path)];
         size_t plen = (size_t)(slash - path);
         memcpy(parent_dir, path, plen);
         parent_dir[plen] = '\0';
-        if (hemo_is_private_socket_parent(parent_dir)) {
+        if (linetap_is_private_socket_parent(parent_dir)) {
             struct stat pst;
             if (lstat(parent_dir, &pst) == 0 && S_ISDIR(pst.st_mode) && pst.st_uid == geteuid()) {
                 if ((pst.st_mode & 0777) != 0700) {
@@ -456,19 +456,19 @@ int32_t hemo_ipc_listen(const uint8_t *sock_path, size_t sock_path_len) {
     if (fd < 0) {
         return -1;
     }
-    hemo_set_cloexec_nosigpipe(fd);
+    linetap_set_cloexec_nosigpipe(fd);
 
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     memcpy(addr.sun_path, path, sock_path_len + 1);
 
     // Tighten umask(0077) around bind() so daemon.sock is never exposed with looser permissions.
-    pthread_mutex_lock(&g_hemo_umask_mu);
+    pthread_mutex_lock(&g_linetap_umask_mu);
     mode_t prev_umask = umask((mode_t)0077);
     int bind_rc = bind(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr));
     int bind_errno = errno;
     (void)umask(prev_umask);
-    pthread_mutex_unlock(&g_hemo_umask_mu);
+    pthread_mutex_unlock(&g_linetap_umask_mu);
 
     if (bind_rc != 0) {
         errno = bind_errno;
@@ -493,7 +493,7 @@ int32_t hemo_ipc_listen(const uint8_t *sock_path, size_t sock_path_len) {
     return fd;
 }
 
-static bool hemo_verify_peer_euid(int client_fd) {
+static bool linetap_verify_peer_euid(int client_fd) {
     uid_t my_uid = geteuid();
 #ifdef __APPLE__
     uid_t peer_uid = (uid_t)-1;
@@ -516,7 +516,7 @@ static bool hemo_verify_peer_euid(int client_fd) {
 #endif
 }
 
-int32_t hemo_ipc_accept(int32_t listen_fd, int32_t timeout_ms) {
+int32_t linetap_ipc_accept(int32_t listen_fd, int32_t timeout_ms) {
     if (listen_fd < 0) return -1;
     struct pollfd pfd;
     pfd.fd = listen_fd;
@@ -541,15 +541,15 @@ int32_t hemo_ipc_accept(int32_t listen_fd, int32_t timeout_ms) {
         }
         return -1;
     }
-    hemo_set_cloexec_nosigpipe(cfd);
-    if (!hemo_verify_peer_euid(cfd)) {
+    linetap_set_cloexec_nosigpipe(cfd);
+    if (!linetap_verify_peer_euid(cfd)) {
         close(cfd);
         return -2;
     }
     return cfd;
 }
 
-int32_t hemo_ipc_connect(const uint8_t *sock_path, size_t sock_path_len) {
+int32_t linetap_ipc_connect(const uint8_t *sock_path, size_t sock_path_len) {
     struct sockaddr_un addr;
     if (!sock_path || sock_path_len == 0 || sock_path_len >= sizeof(addr.sun_path) || memchr(sock_path, '\0', sock_path_len)) {
         return -1;
@@ -559,7 +559,7 @@ int32_t hemo_ipc_connect(const uint8_t *sock_path, size_t sock_path_len) {
     if (fd < 0) {
         return -1;
     }
-    hemo_set_cloexec_nosigpipe(fd);
+    linetap_set_cloexec_nosigpipe(fd);
 
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
@@ -573,7 +573,7 @@ int32_t hemo_ipc_connect(const uint8_t *sock_path, size_t sock_path_len) {
     return fd;
 }
 
-int64_t hemo_ipc_read_line(int32_t fd, uint8_t *buf, uint64_t cap, int32_t timeout_ms) {
+int64_t linetap_ipc_read_line(int32_t fd, uint8_t *buf, uint64_t cap, int32_t timeout_ms) {
     if (fd < 0 || !buf || cap == 0) return -1;
     size_t total = 0;
 
@@ -626,7 +626,7 @@ int64_t hemo_ipc_read_line(int32_t fd, uint8_t *buf, uint64_t cap, int32_t timeo
     return -3; // Line exceeded buffer capacity.
 }
 
-static int32_t hemo_write_fd_all(int fd, const uint8_t *data, size_t len, bool is_socket) {
+static int32_t linetap_write_fd_all(int fd, const uint8_t *data, size_t len, bool is_socket) {
     size_t sent = 0;
     while (sent < len) {
         ssize_t w;
@@ -657,25 +657,25 @@ static int32_t hemo_write_fd_all(int fd, const uint8_t *data, size_t len, bool i
     return 0;
 }
 
-int32_t hemo_ipc_write_all(int32_t fd, const uint8_t *data, size_t len) {
+int32_t linetap_ipc_write_all(int32_t fd, const uint8_t *data, size_t len) {
     if (fd < 0) return -1;
     if (len > 0 && !data) return -1;
-    return hemo_write_fd_all(fd, data, len, true);
+    return linetap_write_fd_all(fd, data, len, true);
 }
 
-void hemo_ipc_shutdown_write(int32_t fd) {
+void linetap_ipc_shutdown_write(int32_t fd) {
     if (fd >= 0) {
         (void)shutdown(fd, SHUT_WR);
     }
 }
 
-void hemo_ipc_close(int32_t fd) {
+void linetap_ipc_close(int32_t fd) {
     if (fd >= 0) {
         close(fd);
     }
 }
 
-void hemo_ipc_unlink_socket(const uint8_t *sock_path, size_t sock_path_len) {
+void linetap_ipc_unlink_socket(const uint8_t *sock_path, size_t sock_path_len) {
     if (!sock_path || sock_path_len == 0 || sock_path_len >= PATH_MAX || memchr(sock_path, '\0', sock_path_len)) {
         return;
     }
@@ -692,7 +692,7 @@ void hemo_ipc_unlink_socket(const uint8_t *sock_path, size_t sock_path_len) {
 // Detached daemon spawner (`setsid` + double-fork + exec-status pipe)
 // ============================================================================
 
-int32_t hemo_ipc_spawn_detached(
+int32_t linetap_ipc_spawn_detached(
     const uint8_t *exe,
     size_t exe_len,
     const uint8_t *argv_nul,
@@ -787,7 +787,7 @@ int32_t hemo_ipc_spawn_detached(
             if (devnull > STDERR_FILENO) close(devnull);
         }
         if (has_log) {
-            (void)hemo_mkdir_parents_private(log_buf);
+            (void)linetap_mkdir_parents_private(log_buf);
             int lfd = open(log_buf, O_CREAT | O_APPEND | O_WRONLY, (mode_t)0600);
             if (lfd >= 0) {
                 (void)fchmod(lfd, (mode_t)0600);
@@ -821,15 +821,15 @@ int32_t hemo_ipc_spawn_detached(
 // Raw bidirectional STDIN/STDOUT <-> daemon.sock bridge
 // ============================================================================
 
-int32_t hemo_ipc_bridge_stdio(int32_t sock_fd) {
+int32_t linetap_ipc_bridge_stdio(int32_t sock_fd) {
     if (sock_fd < 0) return 1;
-    hemo_ipc_install_signal_handlers();
+    linetap_ipc_install_signal_handlers();
 
     uint8_t buf[65536];
     bool stdin_open = true;
     bool stdout_broken = false;
 
-    while (!hemo_ipc_stop_signal_received()) {
+    while (!linetap_ipc_stop_signal_received()) {
         struct pollfd pfds[2];
         nfds_t nfds = 0;
 
@@ -867,11 +867,11 @@ int32_t hemo_ipc_bridge_stdio(int32_t sock_fd) {
                 // Daemon closed socket cleanly.
                 return 0;
             } else if (!stdout_broken) {
-                if (hemo_write_fd_all(STDOUT_FILENO, buf, (size_t)n, false) != 0) {
+                if (linetap_write_fd_all(STDOUT_FILENO, buf, (size_t)n, false) != 0) {
                     // Downstream stdout pipe closed (e.g. client exited while holding stdin).
                     stdout_broken = true;
                     stdin_open = false;
-                    hemo_ipc_shutdown_write(sock_fd);
+                    linetap_ipc_shutdown_write(sock_fd);
                 }
             }
         }
@@ -883,34 +883,34 @@ int32_t hemo_ipc_bridge_stdio(int32_t sock_fd) {
                     // continue
                 } else {
                     stdin_open = false;
-                    hemo_ipc_shutdown_write(sock_fd);
+                    linetap_ipc_shutdown_write(sock_fd);
                 }
             } else if (n == 0) {
                 // Clean stdin EOF: half-close socket write side and drain remaining responses + clean daemon EOF.
                 stdin_open = false;
-                hemo_ipc_shutdown_write(sock_fd);
+                linetap_ipc_shutdown_write(sock_fd);
             } else {
-                if (hemo_write_fd_all(sock_fd, buf, (size_t)n, true) != 0) {
+                if (linetap_write_fd_all(sock_fd, buf, (size_t)n, true) != 0) {
                     return 0;
                 }
             }
         }
     }
 
-    hemo_ipc_shutdown_write(sock_fd);
+    linetap_ipc_shutdown_write(sock_fd);
     return 0;
 }
 
 // ============================================================================
-// Process signaling helpers (`hemogoblin restart`)
+// Process signaling helpers (`linetap restart`)
 // ============================================================================
 
-int32_t hemo_ipc_kill_term(int32_t pid) {
+int32_t linetap_ipc_kill_term(int32_t pid) {
     if (pid <= 1) return -1;
     return kill((pid_t)pid, SIGTERM) == 0 ? 0 : -1;
 }
 
-int32_t hemo_ipc_pid_alive(int32_t pid) {
+int32_t linetap_ipc_pid_alive(int32_t pid) {
     if (pid <= 1) return 0;
     if (kill((pid_t)pid, 0) == 0) return 1;
     return (errno == EPERM) ? 1 : 0;
@@ -920,33 +920,33 @@ int32_t hemo_ipc_pid_alive(int32_t pid) {
 // In-process self-write suppression ring (watcher.blood)
 // ============================================================================
 
-#define HEMO_SELF_WRITE_SLOTS 16
+#define LINETAP_SELF_WRITE_SLOTS 16
 
 typedef struct {
     char path[PATH_MAX];
     uint64_t hash;
     uint64_t ts_ms;
     bool used;
-} HemoSelfWriteEntry;
+} LinetapSelfWriteEntry;
 
 static pthread_mutex_t g_self_write_mu = PTHREAD_MUTEX_INITIALIZER;
-static HemoSelfWriteEntry g_self_writes[HEMO_SELF_WRITE_SLOTS];
+static LinetapSelfWriteEntry g_self_writes[LINETAP_SELF_WRITE_SLOTS];
 static size_t g_self_write_next = 0;
 
-static uint64_t hemo_ipc_now_ms(void) {
+static uint64_t linetap_ipc_now_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000u);
 }
 
-void hemo_ipc_note_self_write(const uint8_t *path, size_t path_len, uint64_t content_hash) {
+void linetap_ipc_note_self_write(const uint8_t *path, size_t path_len, uint64_t content_hash) {
     if (!path || path_len == 0 || path_len >= PATH_MAX || memchr(path, '\0', path_len)) {
         return;
     }
-    uint64_t now = hemo_ipc_now_ms();
+    uint64_t now = linetap_ipc_now_ms();
     pthread_mutex_lock(&g_self_write_mu);
-    HemoSelfWriteEntry *slot = &g_self_writes[g_self_write_next % HEMO_SELF_WRITE_SLOTS];
-    g_self_write_next = (g_self_write_next + 1) % HEMO_SELF_WRITE_SLOTS;
+    LinetapSelfWriteEntry *slot = &g_self_writes[g_self_write_next % LINETAP_SELF_WRITE_SLOTS];
+    g_self_write_next = (g_self_write_next + 1) % LINETAP_SELF_WRITE_SLOTS;
     memcpy(slot->path, path, path_len);
     slot->path[path_len] = '\0';
     slot->hash = content_hash;
@@ -955,7 +955,7 @@ void hemo_ipc_note_self_write(const uint8_t *path, size_t path_len, uint64_t con
     pthread_mutex_unlock(&g_self_write_mu);
 }
 
-int32_t hemo_ipc_consume_self_write(
+int32_t linetap_ipc_consume_self_write(
     const uint8_t *path,
     size_t path_len,
     uint64_t content_hash,
@@ -968,11 +968,11 @@ int32_t hemo_ipc_consume_self_write(
     memcpy(target, path, path_len);
     target[path_len] = '\0';
 
-    uint64_t now = hemo_ipc_now_ms();
+    uint64_t now = linetap_ipc_now_ms();
     int32_t matched = 0;
     pthread_mutex_lock(&g_self_write_mu);
-    for (size_t i = 0; i < HEMO_SELF_WRITE_SLOTS; i++) {
-        HemoSelfWriteEntry *slot = &g_self_writes[i];
+    for (size_t i = 0; i < LINETAP_SELF_WRITE_SLOTS; i++) {
+        LinetapSelfWriteEntry *slot = &g_self_writes[i];
         if (!slot->used) continue;
         if (now >= slot->ts_ms && (now - slot->ts_ms) > max_age_ms) {
             slot->used = false;

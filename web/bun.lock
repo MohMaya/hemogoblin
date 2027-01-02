@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "hemogoblin-web",
+      "name": "linetap-web",
       "dependencies": {
         "@base-ui/react": "^1.10.0",
         "@fontsource-variable/geist-mono": "^6.0.2",

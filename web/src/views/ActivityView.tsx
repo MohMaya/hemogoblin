@@ -196,10 +196,10 @@ export function ActivityView() {
   return (
     <div className="flex h-full flex-col overflow-hidden bg-app">
       <header
-        data-hemo-drag="true"
-        className="hemo-drag-region flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line-subtle px-6"
+        data-linetap-drag="true"
+        className="linetap-drag-region flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line-subtle px-6"
       >
-        <div className="hemo-no-drag flex items-baseline gap-2.5">
+        <div className="linetap-no-drag flex items-baseline gap-2.5">
           <h1 className="type-section text-ink">Activity</h1>
           <span className="type-meta text-ink-muted tabular-nums">
             {pluralize(activityEntries.length, 'call')}
@@ -207,7 +207,7 @@ export function ActivityView() {
           </span>
         </div>
 
-        <div className="hemo-no-drag flex items-center gap-2">
+        <div className="linetap-no-drag flex items-center gap-2">
           <div
             role="tablist"
             aria-label="Filter activity by status"
@@ -357,7 +357,7 @@ export function ActivityView() {
 
         {/* RIGHT DETAIL PANE */}
         {selectedEntry ? (
-          <div className="hemo-dot-canvas flex-1 overflow-y-auto px-6 py-5">
+          <div className="linetap-dot-canvas flex-1 overflow-y-auto px-6 py-5">
             <div className="mx-auto max-w-[780px] space-y-4">
               {/* Top call summary + actions */}
               <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line-subtle pb-4">

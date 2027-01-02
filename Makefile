@@ -2,16 +2,16 @@ PATH := $(HOME)/.blood/bin:$(PATH)
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
-.PHONY: help check lint test build dev app run serve inspect debug debug-serve debug-profile debug-events bench profile web-build web-test web-typecheck web-lint smoke smoke-accessibility smoke-opencode test-login dmg candidate submission-archive release-archive verify-dmg distribution-check clean
+.PHONY: help check lint test build dev app run serve inspect debug debug-serve debug-profile debug-events bench profile web-build web-test web-typecheck web-lint smoke test-login dmg candidate submission-archive release-archive verify-dmg distribution-check clean
 
 help:
-	@echo "Hemogoblin targets (primary: Apple Silicon macOS arm64):"
+	@echo "Linetap targets (primary: Apple Silicon macOS arm64):"
 	@echo "  make check          Type-check with Blood"
 	@echo "  make lint           Run Blood linter"
 	@echo "  make test           Run full test suite"
-	@echo "  make build          Build release binary (target/hemogoblin)"
-	@echo "  make dev            Build fast dev binary (target/hemogoblin-dev)"
-	@echo "  make app            Build release binary + target/Hemogoblin.app (macOS)"
+	@echo "  make build          Build release binary (target/linetap)"
+	@echo "  make dev            Build fast dev binary (target/linetap-dev)"
+	@echo "  make app            Build release binary + target/Linetap.app (macOS)"
 	@echo "  make run            Build and launch desktop UI + HTTP gateway"
 	@echo "  make serve          Build and run headless Streamable HTTP gateway"
 	@echo "  make inspect        Show configured servers and RSS offline"
@@ -25,10 +25,8 @@ help:
 	@echo "  make web-test       Run web/ frontend unit & contrast tests"
 	@echo "  make web-typecheck  Type-check web/ frontend with TypeScript"
 	@echo "  make web-lint       Run web/ typecheck and design-system lint gate"
-	@echo "  make smoke-opencode       [deprecated] Legacy Blood UI OpenCode clipboard check"
-	@echo "  make smoke-accessibility  [deprecated] Legacy Blood UI accessibility check (replaced by make web-test & make smoke)"
 	@echo "  make smoke          Test local stdio, HTTP, and OAuth account flows"
-	@echo "  make dmg            Build and test target/local/Hemogoblin.dmg"
+	@echo "  make dmg            Build and test target/local/Linetap.dmg"
 	@echo "  make verify-dmg     Verify a signed, stapled disk image and write its checksum"
 	@echo "  make candidate      Package the existing app as a local disk image"
 	@echo "  make submission-archive  Check and package a Developer ID app without uploading"
@@ -50,7 +48,7 @@ ifeq ($(UNAME_S) $(UNAME_M),Darwin arm64)
 	./scripts/build-macos.sh --skip-tests --no-app
 else
 	mkdir -p target
-	blood build --release -o target/hemogoblin
+	blood build --release -o target/linetap
 endif
 
 dev:
@@ -61,28 +59,28 @@ app:
 
 ifeq ($(UNAME_S) $(UNAME_M),Darwin arm64)
 run: app
-	./target/Hemogoblin.app/Contents/MacOS/hemogoblin
+	./target/Linetap.app/Contents/MacOS/linetap
 else
 run: build
-	./target/hemogoblin
+	./target/linetap
 endif
 
 serve: build
-	./target/hemogoblin serve
+	./target/linetap serve
 
 inspect: build
-	./target/hemogoblin inspect
+	./target/linetap inspect
 
 ifeq ($(UNAME_S) $(UNAME_M),Darwin arm64)
 debug: app
-	./target/Hemogoblin.app/Contents/MacOS/hemogoblin --debug --debug-log target/debug-trace.jsonl
+	./target/Linetap.app/Contents/MacOS/linetap --debug --debug-log target/debug-trace.jsonl
 else
 debug: build
-	./target/hemogoblin --debug --debug-log target/debug-trace.jsonl
+	./target/linetap --debug --debug-log target/debug-trace.jsonl
 endif
 
 debug-serve: build
-	./target/hemogoblin serve --debug --debug-log target/debug-trace.jsonl
+	./target/linetap serve --debug --debug-log target/debug-trace.jsonl
 
 debug-profile:
 	curl -fsS http://127.0.0.1:7420/api/debug/profile | python3 -m json.tool
@@ -94,7 +92,7 @@ bench:
 	blood bench
 
 profile:
-	blood profile hemogoblin.main --alloc --lines -- --help
+	blood profile linetap.main --alloc --lines -- --help
 
 web-build:
 	cd web && bun install --frozen-lockfile && bun run build
@@ -109,20 +107,14 @@ web-lint:
 	cd web && bun run lint
 
 smoke: build
-	python3 scripts/smoke.py target/hemogoblin
-	python3 scripts/smoke_oauth.py target/hemogoblin
-	python3 scripts/smoke_reconnect.py target/hemogoblin
+	python3 scripts/smoke.py target/linetap
+	python3 scripts/smoke_oauth.py target/linetap
+	python3 scripts/smoke_reconnect.py target/linetap
 
 test-login:
 	mkdir -p target
 	clang -fobjc-arc -std=c23 scripts/test_macos_login.m -framework AppKit -framework ServiceManagement -o target/test-login
 	./target/test-login
-
-smoke-opencode: test-login
-	python3 -B scripts/smoke_accessibility.py --opencode
-
-smoke-accessibility: test-login
-	python3 -B scripts/smoke_accessibility.py
 
 dmg: app
 	$(MAKE) candidate
@@ -141,8 +133,8 @@ verify-dmg:
 	uv run --script scripts/archive-macos.py verify
 
 distribution-check:
-	codesign --verify --strict --deep target/Hemogoblin.app
-	syspolicy_check distribution target/Hemogoblin.app
+	codesign --verify --strict --deep target/Linetap.app
+	syspolicy_check distribution target/Linetap.app
 
 clean:
 	rm -rf target

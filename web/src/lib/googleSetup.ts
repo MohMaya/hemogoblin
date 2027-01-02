@@ -7,7 +7,7 @@ export interface GoogleSetup {
 
 export const emptyGoogleSetup: GoogleSetup = {
   clientId: '',
-  secretEnv: 'HEMOGOBLIN_GOOGLE_CLIENT_SECRET',
+  secretEnv: 'LINETAP_GOOGLE_CLIENT_SECRET',
   project: '',
 };
 

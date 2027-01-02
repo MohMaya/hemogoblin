@@ -23,7 +23,7 @@ describe('design system: TextField, Tooltip, unified radii, and Sidebar header r
     expect(src).toContain("from '@base-ui/react/tooltip'");
     expect(src).toContain('export function TooltipProvider');
     expect(src).toContain('export function AppTooltip');
-    expect(src).toContain('hemo-tooltip');
+    expect(src).toContain('linetap-tooltip');
   });
 
   test('Button unifies corner radius to rounded-[7px] across all sizes', () => {
@@ -35,7 +35,7 @@ describe('design system: TextField, Tooltip, unified radii, and Sidebar header r
 
   test('Sidebar uses dedicated traffic-light spacer, compact identity quick-actions, and AppTooltip without native title=', () => {
     const src = readSrc('components/Sidebar.tsx');
-    expect(src).toContain('hemo-sidebar-traffic-spacer');
+    expect(src).toContain('linetap-sidebar-traffic-spacer');
     expect(src).toContain('aria-label="Open command palette"');
     expect(src).toContain('shortcut="⌘K"');
     expect(src).toContain('aria-label="Add connection"');
@@ -44,8 +44,8 @@ describe('design system: TextField, Tooltip, unified radii, and Sidebar header r
     expect(src).not.toContain('title=');
 
     const tokens = readSrc('styles/tokens.css');
-    expect(tokens).toContain('.hemo-sidebar-traffic-spacer');
-    expect(tokens).toContain('html.hemo-native .hemo-sidebar-traffic-spacer');
+    expect(tokens).toContain('.linetap-sidebar-traffic-spacer');
+    expect(tokens).toContain('html.linetap-native .linetap-sidebar-traffic-spacer');
   });
 
   test('App wraps workspace in TooltipProvider and views use SearchField instead of (/) placeholders', () => {

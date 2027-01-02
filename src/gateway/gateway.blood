@@ -1,6 +1,6 @@
-namespace hemogoblin
+namespace linetap
 
-// Gateway implementation modules (all share `namespace hemogoblin` — Blood
+// Gateway implementation modules (all share `namespace linetap` — Blood
 // resolves definitions across sibling files in the same package and namespace
 // directly, so callers keep compiling with zero import churn):
 // - engine.blood        — state structs, GatewayEngine lifecycle, snapshots, RSS & debug helpers

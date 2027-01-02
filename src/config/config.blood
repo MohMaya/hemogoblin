@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 /// Field associated with a configuration error, when it can be corrected in the setup form.
 @derive(Copy, Eq, Show)
@@ -10,7 +10,7 @@ pub enum ConfigField {
     Prefix
 }
 
-/// Error returned when parsing, validating, loading, or saving Hemogoblin configuration.
+/// Error returned when parsing, validating, loading, or saving Linetap configuration.
 @derive(Eq, Show)
 pub struct ConfigError {
     pub message: str
@@ -142,39 +142,39 @@ pub struct ConfigDiff {
 
 /// Native daemon IPC, single-instance lock, signal, login-shell PATH, symlink, and macOS Keychain FFI seam.
 pub shareable extern service DaemonIpcSys {
-    fn ensure_dir_0700(path: [u8]) -> i32 = "hemo_ensure_dir_0700"
-    fn ensure_file_0600(path: [u8]) -> i32 = "hemo_ensure_file_0600"
-    fn resolve_login_shell_path(mut out: [u8], timeout_ms: u32) -> u64 = "hemo_resolve_login_shell_path"
-    fn install_cli_symlink(target: [u8], link_path: [u8], force: i32) -> i32 = "hemo_install_cli_symlink"
-    fn install_signal_handlers() = "hemo_ipc_install_signal_handlers"
-    fn stop_signal_received() -> i32 = "hemo_ipc_stop_signal_received"
-    fn reset_stop_signal() = "hemo_ipc_reset_stop_signal"
-    fn try_acquire_lock(lock_path: [u8]) -> i32 = "hemo_ipc_try_acquire_lock"
-    fn read_lock_pid(lock_path: [u8]) -> i32 = "hemo_ipc_read_lock_pid"
-    fn release_lock(fd: i32) = "hemo_ipc_release_lock"
-    fn resolve_socket_path(config_dir: [u8], mut out: [u8]) -> u64 = "hemo_ipc_resolve_socket_path"
-    fn listen_unix(sock_path: [u8]) -> i32 = "hemo_ipc_listen"
-    fn accept_unix(listen_fd: i32, timeout_ms: i32) -> i32 = "hemo_ipc_accept"
-    fn connect_unix(sock_path: [u8]) -> i32 = "hemo_ipc_connect"
-    fn read_line(fd: i32, mut buf: [u8], timeout_ms: i32) -> i64 = "hemo_ipc_read_line"
-    fn write_all(fd: i32, data: [u8]) -> i32 = "hemo_ipc_write_all"
-    fn shutdown_write(fd: i32) = "hemo_ipc_shutdown_write"
-    fn close_fd(fd: i32) = "hemo_ipc_close"
-    fn unlink_socket(sock_path: [u8]) = "hemo_ipc_unlink_socket"
-    fn spawn_detached(exe: [u8], argv_nul: [u8], log_path: [u8]) -> i32 = "hemo_ipc_spawn_detached"
-    fn bridge_stdio(sock_fd: i32) -> i32 = "hemo_ipc_bridge_stdio"
-    fn kill_term(pid: i32) -> i32 = "hemo_ipc_kill_term"
-    fn pid_alive(pid: i32) -> i32 = "hemo_ipc_pid_alive"
-    fn note_self_write(path: [u8], content_hash: u64) = "hemo_ipc_note_self_write"
-    fn consume_self_write(path: [u8], content_hash: u64, max_age_ms: u64) -> i32 = "hemo_ipc_consume_self_write"
+    fn ensure_dir_0700(path: [u8]) -> i32 = "linetap_ensure_dir_0700"
+    fn ensure_file_0600(path: [u8]) -> i32 = "linetap_ensure_file_0600"
+    fn resolve_login_shell_path(mut out: [u8], timeout_ms: u32) -> u64 = "linetap_resolve_login_shell_path"
+    fn install_cli_symlink(target: [u8], link_path: [u8], force: i32) -> i32 = "linetap_install_cli_symlink"
+    fn install_signal_handlers() = "linetap_ipc_install_signal_handlers"
+    fn stop_signal_received() -> i32 = "linetap_ipc_stop_signal_received"
+    fn reset_stop_signal() = "linetap_ipc_reset_stop_signal"
+    fn try_acquire_lock(lock_path: [u8]) -> i32 = "linetap_ipc_try_acquire_lock"
+    fn read_lock_pid(lock_path: [u8]) -> i32 = "linetap_ipc_read_lock_pid"
+    fn release_lock(fd: i32) = "linetap_ipc_release_lock"
+    fn resolve_socket_path(config_dir: [u8], mut out: [u8]) -> u64 = "linetap_ipc_resolve_socket_path"
+    fn listen_unix(sock_path: [u8]) -> i32 = "linetap_ipc_listen"
+    fn accept_unix(listen_fd: i32, timeout_ms: i32) -> i32 = "linetap_ipc_accept"
+    fn connect_unix(sock_path: [u8]) -> i32 = "linetap_ipc_connect"
+    fn read_line(fd: i32, mut buf: [u8], timeout_ms: i32) -> i64 = "linetap_ipc_read_line"
+    fn write_all(fd: i32, data: [u8]) -> i32 = "linetap_ipc_write_all"
+    fn shutdown_write(fd: i32) = "linetap_ipc_shutdown_write"
+    fn close_fd(fd: i32) = "linetap_ipc_close"
+    fn unlink_socket(sock_path: [u8]) = "linetap_ipc_unlink_socket"
+    fn spawn_detached(exe: [u8], argv_nul: [u8], log_path: [u8]) -> i32 = "linetap_ipc_spawn_detached"
+    fn bridge_stdio(sock_fd: i32) -> i32 = "linetap_ipc_bridge_stdio"
+    fn kill_term(pid: i32) -> i32 = "linetap_ipc_kill_term"
+    fn pid_alive(pid: i32) -> i32 = "linetap_ipc_pid_alive"
+    fn note_self_write(path: [u8], content_hash: u64) = "linetap_ipc_note_self_write"
+    fn consume_self_write(path: [u8], content_hash: u64, max_age_ms: u64) -> i32 = "linetap_ipc_consume_self_write"
     @target(os: "macos")
-    fn keychain_is_signed_release() -> i32 = "hemo_keychain_is_signed_release"
+    fn keychain_is_signed_release() -> i32 = "linetap_keychain_is_signed_release"
     @target(os: "macos")
-    fn keychain_set(service: [u8], account: [u8], secret: [u8]) -> i32 = "hemo_keychain_set"
+    fn keychain_set(service: [u8], account: [u8], secret: [u8]) -> i32 = "linetap_keychain_set"
     @target(os: "macos")
-    fn keychain_get(service: [u8], account: [u8], mut out: [u8]) -> i64 = "hemo_keychain_get"
+    fn keychain_get(service: [u8], account: [u8], mut out: [u8]) -> i64 = "linetap_keychain_get"
     @target(os: "macos")
-    fn keychain_delete(service: [u8], account: [u8]) -> i32 = "hemo_keychain_delete"
+    fn keychain_delete(service: [u8], account: [u8]) -> i32 = "linetap_keychain_delete"
 }
 
 /// Resolves the user's login-shell `PATH` (bounded by `timeout_ms`; `0` skips shell probe)
@@ -190,7 +190,7 @@ pub fn resolve_login_shell_path(timeout_ms: u32 = 2000u32) -> str needs { Daemon
     }
 }
 
-/// Atomically installs `~/.local/bin/hemogoblin` (or `link_path_override`) as a symlink pointing to `target_exe`.
+/// Atomically installs `~/.local/bin/linetap` (or `link_path_override`) as a symlink pointing to `target_exe`.
 pub fn install_cli_symlink(
     target_exe: str,
     link_path_override: Option<str> = .None,
@@ -207,7 +207,7 @@ pub fn install_cli_symlink(
             if home.is_empty() {
                 return .Err("HOME environment variable is not set")
             }
-            "$home/.local/bin/hemogoblin"
+            "$home/.local/bin/linetap"
         }
     }
     let tb: [u8] = tgt
@@ -1393,7 +1393,7 @@ priv fn cfg_has_any_filter(f: FilterConfig) -> bool {
 /// Encodes a `GatewayConfig` as readable, deterministic TOML without expanding `${VAR}` placeholders.
 pub fn encode_toml(cfg: GatewayConfig) -> str {
     let out = ""
-    out.push("# Hemogoblin MCP Gateway configuration\n")
+    out.push("# Linetap MCP Gateway configuration\n")
     out.push("schema_version = ${cfg.schema_version}\n")
     if cfg.default_profile is .Some(dp) {
         out.push("default_profile = \"${escape_toml_str(dp)}\"\n")
@@ -2055,7 +2055,7 @@ pub fn save_config(path: str, cfg: GatewayConfig) needs { std.sys.Fs } fails { C
 }
 
 /// Atomically writes a `GatewayConfig` to disk strictly with `0600` permissions via
-/// `hemo_write_private_file_0600` (enforcing `0600` even when replacing an existing wider-mode file),
+/// `linetap_write_private_file_0600` (enforcing `0600` even when replacing an existing wider-mode file),
 /// under an exclusive `0600` lockfile and preserving a `0600` `.bak` backup of the previous file.
 pub fn save_config_private(
     path: str,
@@ -2103,10 +2103,10 @@ pub fn save_config_private_tracked(
     save_config_private(path, cfg)?
 }
 
-/// Returns a commented starter `hemogoblin.toml` configuration.
+/// Returns a commented starter `linetap.toml` configuration.
 pub fn starter_toml() -> str {
-    r#"# Hemogoblin — One gateway for all your AI tools.
-# Edit this file while Hemogoblin is running; changes hot-reload automatically.
+    r#"# Linetap — One gateway for all your AI tools.
+# Edit this file while Linetap is running; changes hot-reload automatically.
 schema_version = 1
 
 [gateway]

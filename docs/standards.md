@@ -5,7 +5,7 @@ Every standard below is enforced by automated checks or review gates before merg
 ## 1. Blood Backend (`src/`, `tests/`)
 
 - **Cryptography & TLS:** Wire `crypto.awslc` and `tls.awslc` (AWS-LC) explicitly. Never fall back to unaudited crypto or cleartext remote HTTP.
-- **Pure `stdio` framing:** `hemogoblin stdio` keeps `stdout` strictly pure JSON-RPC. Logs, warnings, and `--debug` traces go exclusively to `stderr` or `--debug-log`.
+- **Pure `stdio` framing:** `linetap stdio` keeps `stdout` strictly pure JSON-RPC. Logs, warnings, and `--debug` traces go exclusively to `stderr` or `--debug-log`.
 - **Fail-closed network & storage:**
   - All outbound HTTP flows use `SafePooledHttpClient` or `SafeHttpClientFetch*` with host blocking, DNS-pinning for local/LAN, and 3xx redirect validation.
   - Sensitive files, backups, locks, and `daemon.sock` use atomic `0600`/`0700` permissions (`native/private_file.c`).
@@ -33,7 +33,7 @@ Run `cd web && bun run lint && bun test && bun run build` (enforced in CI and vi
   - Use `@base-ui/react/tooltip` (`AppTooltip`) with crisp grouping — **zero native HTML `title=` tooltips**.
 - **Surfaces & Contrast (`surfaceCraft.test.ts`, `contrast.test.ts`):**
   - Every rounded `divide-y` card clips child row fills (`overflow-hidden`).
-  - Primary detail/content canvases apply `.hemo-dot-canvas` with theme-calibrated `--dot-grid`.
+  - Primary detail/content canvases apply `.linetap-dot-canvas` with theme-calibrated `--dot-grid`.
   - Every Dark and Light token pair meets **WCAG AA >= 4.5:1** contrast.
 - **Motion & Layout Stability (`motionCraft.test.ts`):**
   - Wrap the workspace in `MotionConfig reducedMotion="user"`.
@@ -60,4 +60,4 @@ Run `cd web && bun run lint && bun test && bun run build` (enforced in CI and vi
 - Work on feature branches (`sc/<description>`); never push directly to `main`.
 - Keep PRs focused and verify every claim against live command output or screenshots.
 - Every PR requires an independent `cold-reader` review of the final commit SHA (plus fresh re-review after fixes).
-- Never commit `target/`, `.blood/`, `web/dist/`, `hemogoblin.toml`, `oauth-tokens.json`, `docs/work/`, or real credentials/private payloads.
+- Never commit `target/`, `.blood/`, `web/dist/`, `linetap.toml`, `oauth-tokens.json`, `docs/work/`, or real credentials/private payloads.

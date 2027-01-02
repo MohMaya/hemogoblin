@@ -13,7 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static void hemo_fsync_parent_dir(const char *dest_path) {
+static void linetap_fsync_parent_dir(const char *dest_path) {
     const char *slash = strrchr(dest_path, '/');
     char dir_buf[PATH_MAX];
     const char *dir_path = ".";
@@ -47,7 +47,7 @@ static void hemo_fsync_parent_dir(const char *dest_path) {
 // Uses `mkstemp` (O_CREAT | O_EXCL, mode 0600) plus `fchmod` before writing any secret bytes,
 // `fsync` on the file, atomic `rename`, and best-effort `fsync` on the parent directory.
 // Returns 0 on success, -1 on failure.
-int32_t hemo_write_private_file_0600(
+int32_t linetap_write_private_file_0600(
     const uint8_t *path,
     size_t path_len,
     const uint8_t *data,
@@ -133,7 +133,7 @@ int32_t hemo_write_private_file_0600(
         return -1;
     }
 
-    hemo_fsync_parent_dir(dest);
+    linetap_fsync_parent_dir(dest);
 
     free(tmp);
     free(dest);
@@ -143,7 +143,7 @@ int32_t hemo_write_private_file_0600(
 // Ensures `path` exists as a directory and enforces `0700` on the leaf directory (when owned by
 // the current user and not a symlink). Creates missing intermediate directories as needed.
 // Returns 0 on success, -1 on failure.
-int32_t hemo_ensure_dir_0700(const uint8_t *path, size_t path_len) {
+int32_t linetap_ensure_dir_0700(const uint8_t *path, size_t path_len) {
     if (path == NULL || path_len == 0 || path_len >= PATH_MAX) {
         return -1;
     }
@@ -192,7 +192,7 @@ int32_t hemo_ensure_dir_0700(const uint8_t *path, size_t path_len) {
 // Ensures `path` exists as a regular file (never following symlinks) with owner-only `0600` mode.
 // Useful for lockfiles such as `oauth-tokens.json.lock` and `daemon.lock`.
 // Returns 0 on success, -1 on failure.
-int32_t hemo_ensure_file_0600(const uint8_t *path, size_t path_len) {
+int32_t linetap_ensure_file_0600(const uint8_t *path, size_t path_len) {
     if (path == NULL || path_len == 0 || path_len >= PATH_MAX) {
         return -1;
     }

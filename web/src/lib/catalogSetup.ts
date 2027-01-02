@@ -102,7 +102,7 @@ const redirectPort = Number(new URL(clientMetadata.redirect_uris[0] ?? '').port)
 export function signInPreviewHint(connector: CatalogConnector) {
   if (needsGoogleClient(connector.slug)) return 'Use a Google OAuth client you control.';
   if (metadataClients.has(connector.slug)) return 'Finish other sign-ins first. This connection needs a dedicated local callback port.';
-  return `${connector.name} may decline Hemogoblin’s registration.`;
+  return `${connector.name} may decline Linetap’s registration.`;
 }
 
 export interface CatalogSetupOptions {

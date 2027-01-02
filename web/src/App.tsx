@@ -24,12 +24,12 @@ function Shell() {
   if (loading) {
     return (
       <div
-        data-hemo-drag="true"
+        data-linetap-drag="true"
         className="flex h-full w-full items-center justify-center bg-app text-ink-muted"
       >
         <div className="type-label flex items-center gap-2.5 font-normal">
           <BrandMark size={20} />
-          <span>Connecting to Hemogoblin…</span>
+          <span>Connecting to Linetap…</span>
         </div>
       </div>
     );

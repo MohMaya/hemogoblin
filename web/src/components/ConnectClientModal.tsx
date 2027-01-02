@@ -392,7 +392,7 @@ export function ConnectClientModal() {
                   )}
                   {codexRecovery.stale_gateway_server_ids.length > 0 && (
                     <p className="mt-0.5 text-ink-secondary">
-                      Remove from Hemogoblin: {codexRecovery.stale_gateway_server_ids.join(', ')}
+                      Remove from Linetap: {codexRecovery.stale_gateway_server_ids.join(', ')}
                     </p>
                   )}
                 </div>

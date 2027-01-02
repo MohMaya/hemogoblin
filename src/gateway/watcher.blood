@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 priv fn watch_path_basename(path: str) -> str {
     let bytes: [u8] = path
@@ -34,9 +34,9 @@ priv fn watch_paths_match_exact(norm_event_path: str, norm_target: str) -> bool 
     if norm_event_path == norm_target {
         return true
     }
-    // If target is a relative path (e.g. "hemogoblin.toml" or "sub/hemogoblin.toml")
+    // If target is a relative path (e.g. "linetap.toml" or "sub/linetap.toml")
     // and the watcher emits an absolute path, require a path-separator boundary before it
-    // so "foo-hemogoblin.toml" NEVER false-matches "hemogoblin.toml".
+    // so "foo-linetap.toml" NEVER false-matches "linetap.toml".
     if !norm_target.starts_with("/") && norm_event_path.len() > norm_target.len() {
         let prefix_len = norm_event_path.len() - norm_target.len()
         if norm_event_path.ends_with(norm_target) && norm_event_path.byte(prefix_len - 1u64) == '/' {
@@ -47,7 +47,7 @@ priv fn watch_paths_match_exact(norm_event_path: str, norm_target: str) -> bool 
 }
 
 /// Classifies a batch of watched file paths against `config_path`, ignoring `debug_log_path`
-/// and Hemogoblin's own internal runtime files (`oauth-tokens.json`, `gateway-token`,
+/// and Linetap's own internal runtime files (`oauth-tokens.json`, `gateway-token`,
 /// `daemon.sock`, `daemon.lock`, `.lock`, `.bak`, `.tmp.*`) so internal writes never trigger
 /// feedback loops or redundant reloads.
 /// Returns `(config_matched, non_ignored_event_count)`.

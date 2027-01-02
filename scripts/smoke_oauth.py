@@ -141,7 +141,7 @@ url = "{server.origin}/mcp"
 oauth_client_id = "fixture"
 account = "{name}"
 ''' for name in ("work", "personal")))
-    env = {"HOME": str(root), "PATH": os.environ["PATH"], "HEMOGOBLIN_TOKEN_FILE": str(root / "accounts.json")}
+    env = {"HOME": str(root), "PATH": os.environ["PATH"], "LINETAP_TOKEN_FILE": str(root / "accounts.json")}
 
     def run(*args, pipe=False):
         cmd = [binary, *args, "--config", str(cfg)]
@@ -198,7 +198,7 @@ account = "{name}"
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Use Python with assertions enabled")
-    with tempfile.TemporaryDirectory(prefix="hemo-oauth-") as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+    with tempfile.TemporaryDirectory(prefix="linetap-oauth-") as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         server.origin = f"http://127.0.0.1:{server.server_port}"
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

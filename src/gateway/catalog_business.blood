@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 pub fn business_connectors() -> Vec<CatalogConnector> {
     [

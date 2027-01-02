@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 @derive(Eq, Show, std.Json)
 pub struct CatalogEndpoint {
@@ -19,7 +19,7 @@ pub struct CatalogConnector {
     pub default_command: Option<str> = .None
     pub default_args: Vec<str> = []
     pub auth_hint: str
-    // Set only after a completed sign-in through Hemogoblin, never from discovery alone.
+    // Set only after a completed sign-in through Linetap, never from discovery alone.
     pub sign_in_verified: bool = false
     pub auth_env_hint: Option<str> = .None
     pub auth_header: Option<str> = .None

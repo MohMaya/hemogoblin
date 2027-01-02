@@ -101,7 +101,7 @@ def run(binary, root, server, transport, method, params, replace=True):
         pending.replace(config)
 
     configure("first")
-    env = {"HOME": str(root), "PATH": os.environ["PATH"], "HEMOGOBLIN_TOKEN_FILE": str(root / "accounts.json")}
+    env = {"HOME": str(root), "PATH": os.environ["PATH"], "LINETAP_TOKEN_FILE": str(root / "accounts.json")}
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
     headers = {"MCP-Protocol-Version": VERSION, "Content-Type": "application/json",
                "Accept": "application/json, text/event-stream"}

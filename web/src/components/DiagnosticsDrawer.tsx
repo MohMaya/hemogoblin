@@ -50,9 +50,9 @@ export function DiagnosticsDrawer() {
   return (
     <Dialog.Root open={diagnosticsOpen} onOpenChange={setDiagnosticsOpen}>
       <Dialog.Portal>
-        <Dialog.Backdrop className="hemo-backdrop fixed inset-0 z-50 bg-black/45" />
+        <Dialog.Backdrop className="linetap-backdrop fixed inset-0 z-50 bg-black/45" />
         <Dialog.Popup
-          className="hemo-drawer fixed top-0 right-0 bottom-0 z-50 flex w-full max-w-[460px] flex-col border-l border-line bg-elevated text-ink outline-none"
+          className="linetap-drawer fixed top-0 right-0 bottom-0 z-50 flex w-full max-w-[460px] flex-col border-l border-line bg-elevated text-ink outline-none"
           style={{ boxShadow: 'var(--shadow-modal)' }}
         >
           <div className="flex items-center justify-between border-b border-line-subtle px-5 py-3.5">

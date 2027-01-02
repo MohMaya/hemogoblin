@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 /// Fixed per-operation latency ring size for debug profiling histograms.
 pub const DEBUG_SAMPLE_CAP: u64 = 64u64
@@ -179,7 +179,7 @@ pub fn OpProfileStats.p95_us(s: OpProfileStats) -> u64 {
     s.percentile_us(95u64)
 }
 
-/// Bounded ring buffer and per-op profiler for Hemogoblin debug mode.
+/// Bounded ring buffer and per-op profiler for Linetap debug mode.
 pub struct DebugRing {
     pub enabled: bool = false
     pub log_path: Option<str> = .None
@@ -562,8 +562,8 @@ pub fn append_debug_lines_to_file(path: str, lines: [str]) needs { std.sys.Fs } 
     }
 }
 
-/// Emits debug events to `stderr` (`[hemo:debug] <json>`) and/or appends raw NDJSON to `log_path`.
-/// Never writes to `stdout`, keeping `hemogoblin stdio` framing strictly clean.
+/// Emits debug events to `stderr` (`[linetap:debug] <json>`) and/or appends raw NDJSON to `log_path`.
+/// Never writes to `stdout`, keeping `linetap stdio` framing strictly clean.
 pub fn emit_debug_events(
     events: [DebugEvent],
     log_path: Option<str>,
@@ -576,7 +576,7 @@ pub fn emit_debug_events(
     for ev in events {
         let json = encode_debug_event_json(ev)
         if to_stderr {
-            std.sys.Stdio.eprintln("[hemo:debug] $json")
+            std.sys.Stdio.eprintln("[linetap:debug] $json")
         }
         if log_path.is_some() {
             lines.push(json)

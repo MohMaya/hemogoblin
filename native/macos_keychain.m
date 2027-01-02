@@ -5,14 +5,14 @@
 #include <stdint.h>
 #include <string.h>
 
-static pthread_mutex_t g_hemo_kc_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_linetap_kc_lock = PTHREAD_MUTEX_INITIALIZER;
 
 typedef struct {
     int locked;
     Boolean was_allowed;
-} HemoKeychainGuard;
+} LinetapKeychainGuard;
 
-static void hemo_kc_leave_noninteractive(HemoKeychainGuard *guard) {
+static void linetap_kc_leave_noninteractive(LinetapKeychainGuard *guard) {
     if (!guard || !guard->locked) {
         return;
     }
@@ -24,17 +24,17 @@ static void hemo_kc_leave_noninteractive(HemoKeychainGuard *guard) {
 #pragma clang diagnostic pop
     guard->locked = 0;
     guard->was_allowed = false;
-    pthread_mutex_unlock(&g_hemo_kc_lock);
+    pthread_mutex_unlock(&g_linetap_kc_lock);
 }
 
 // Disables process-wide file-based Keychain UI under a mutex and confirms an
 // unlocked default keychain exists so fake-HOME, CI, and headless processes
 // never pop up macOS "Keychain Not Found" or "Unlock Keychain" dialogs.
-// Returns 1 when entered (caller must call hemo_kc_leave_noninteractive), 0 to fall back.
-static int hemo_kc_enter_noninteractive(HemoKeychainGuard *guard) {
+// Returns 1 when entered (caller must call linetap_kc_leave_noninteractive), 0 to fall back.
+static int linetap_kc_enter_noninteractive(LinetapKeychainGuard *guard) {
     guard->locked = 0;
     guard->was_allowed = false;
-    if (pthread_mutex_lock(&g_hemo_kc_lock) != 0) {
+    if (pthread_mutex_lock(&g_linetap_kc_lock) != 0) {
         return 0;
     }
     guard->locked = 1;
@@ -43,13 +43,13 @@ static int hemo_kc_enter_noninteractive(HemoKeychainGuard *guard) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     Boolean allowed = false;
     if (SecKeychainGetUserInteractionAllowed(&allowed) != errSecSuccess) {
-        hemo_kc_leave_noninteractive(guard);
+        linetap_kc_leave_noninteractive(guard);
         return 0;
     }
     guard->was_allowed = allowed;
     if (allowed && SecKeychainSetUserInteractionAllowed(false) != errSecSuccess) {
         guard->was_allowed = false;
-        hemo_kc_leave_noninteractive(guard);
+        linetap_kc_leave_noninteractive(guard);
         return 0;
     }
 
@@ -59,14 +59,14 @@ static int hemo_kc_enter_noninteractive(HemoKeychainGuard *guard) {
         if (defaultKc != NULL) {
             CFRelease(defaultKc);
         }
-        hemo_kc_leave_noninteractive(guard);
+        linetap_kc_leave_noninteractive(guard);
         return 0;
     }
     SecKeychainStatus kcStatus = 0;
     OSStatus st = SecKeychainGetStatus(defaultKc, &kcStatus);
     CFRelease(defaultKc);
     if (st != errSecSuccess || (kcStatus & kSecUnlockStateStatus) == 0) {
-        hemo_kc_leave_noninteractive(guard);
+        linetap_kc_leave_noninteractive(guard);
         return 0;
     }
 #pragma clang diagnostic pop
@@ -77,7 +77,7 @@ static int hemo_kc_enter_noninteractive(HemoKeychainGuard *guard) {
 // code signature with a Team Identifier and signing certificate chain.
 // Returns 0 on unsigned, ad-hoc signed, or local dev builds so macOS never triggers
 // interactive Keychain password dialogs during development or automated tests.
-int32_t hemo_keychain_is_signed_release(void) {
+int32_t linetap_keychain_is_signed_release(void) {
     @autoreleasepool {
         SecCodeRef selfCode = NULL;
         if (SecCodeCopySelf(kSecCSDefaultFlags, &selfCode) != errSecSuccess || selfCode == NULL) {
@@ -117,14 +117,14 @@ int32_t hemo_keychain_is_signed_release(void) {
     }
 }
 
-static NSString *hemo_kc_utf8_string(const uint8_t *bytes, size_t len) {
+static NSString *linetap_kc_utf8_string(const uint8_t *bytes, size_t len) {
     if (!bytes || len == 0) return nil;
     return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
 }
 
 // Stores or updates a secret in the macOS Keychain when running as a signed release.
 // Returns 0 on success, -2 when Keychain is disabled (caller should fall back to 0600 file), -1 on error.
-int32_t hemo_keychain_set(
+int32_t linetap_keychain_set(
     const uint8_t *service,
     size_t service_len,
     const uint8_t *account,
@@ -132,12 +132,12 @@ int32_t hemo_keychain_set(
     const uint8_t *secret,
     size_t secret_len
 ) {
-    if (!hemo_keychain_is_signed_release()) {
+    if (!linetap_keychain_is_signed_release()) {
         return -2;
     }
     @autoreleasepool {
-        NSString *svc = hemo_kc_utf8_string(service, service_len);
-        NSString *acc = hemo_kc_utf8_string(account, account_len);
+        NSString *svc = linetap_kc_utf8_string(service, service_len);
+        NSString *acc = linetap_kc_utf8_string(account, account_len);
         if (!svc || !acc || (secret_len > 0 && !secret)) {
             return -1;
         }
@@ -145,8 +145,8 @@ int32_t hemo_keychain_set(
             ? [NSData dataWithBytes:secret length:secret_len]
             : [NSData data];
 
-        HemoKeychainGuard guard;
-        if (!hemo_kc_enter_noninteractive(&guard)) {
+        LinetapKeychainGuard guard;
+        if (!linetap_kc_enter_noninteractive(&guard)) {
             return -2;
         }
 
@@ -166,14 +166,14 @@ int32_t hemo_keychain_set(
             [addQuery addEntriesFromDictionary:attrs];
             st = SecItemAdd((__bridge CFDictionaryRef)addQuery, NULL);
         }
-        hemo_kc_leave_noninteractive(&guard);
+        linetap_kc_leave_noninteractive(&guard);
         return (st == errSecSuccess) ? 0 : -1;
     }
 }
 
 // Reads a secret from the macOS Keychain when running as a signed release.
 // Returns bytes written (>= 0), -2 when Keychain is disabled, -3 if not found, -1 on error.
-int64_t hemo_keychain_get(
+int64_t linetap_keychain_get(
     const uint8_t *service,
     size_t service_len,
     const uint8_t *account,
@@ -181,18 +181,18 @@ int64_t hemo_keychain_get(
     uint8_t *out,
     uint64_t out_cap
 ) {
-    if (!hemo_keychain_is_signed_release()) {
+    if (!linetap_keychain_is_signed_release()) {
         return -2;
     }
     @autoreleasepool {
-        NSString *svc = hemo_kc_utf8_string(service, service_len);
-        NSString *acc = hemo_kc_utf8_string(account, account_len);
+        NSString *svc = linetap_kc_utf8_string(service, service_len);
+        NSString *acc = linetap_kc_utf8_string(account, account_len);
         if (!svc || !acc || !out || out_cap == 0) {
             return -1;
         }
 
-        HemoKeychainGuard guard;
-        if (!hemo_kc_enter_noninteractive(&guard)) {
+        LinetapKeychainGuard guard;
+        if (!linetap_kc_enter_noninteractive(&guard)) {
             return -2;
         }
 
@@ -206,7 +206,7 @@ int64_t hemo_keychain_get(
         };
         CFTypeRef resultRef = NULL;
         OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)query, &resultRef);
-        hemo_kc_leave_noninteractive(&guard);
+        linetap_kc_leave_noninteractive(&guard);
         if (st == errSecItemNotFound) {
             return -3;
         }
@@ -229,24 +229,24 @@ int64_t hemo_keychain_get(
 
 // Deletes a secret from the macOS Keychain when running as a signed release.
 // Returns 0 on success (including not found), -2 when Keychain is disabled, -1 on error.
-int32_t hemo_keychain_delete(
+int32_t linetap_keychain_delete(
     const uint8_t *service,
     size_t service_len,
     const uint8_t *account,
     size_t account_len
 ) {
-    if (!hemo_keychain_is_signed_release()) {
+    if (!linetap_keychain_is_signed_release()) {
         return -2;
     }
     @autoreleasepool {
-        NSString *svc = hemo_kc_utf8_string(service, service_len);
-        NSString *acc = hemo_kc_utf8_string(account, account_len);
+        NSString *svc = linetap_kc_utf8_string(service, service_len);
+        NSString *acc = linetap_kc_utf8_string(account, account_len);
         if (!svc || !acc) {
             return -1;
         }
 
-        HemoKeychainGuard guard;
-        if (!hemo_kc_enter_noninteractive(&guard)) {
+        LinetapKeychainGuard guard;
+        if (!linetap_kc_enter_noninteractive(&guard)) {
             return -2;
         }
 
@@ -256,7 +256,7 @@ int32_t hemo_keychain_delete(
             (__bridge id)kSecAttrAccount: acc,
         };
         OSStatus st = SecItemDelete((__bridge CFDictionaryRef)query);
-        hemo_kc_leave_noninteractive(&guard);
+        linetap_kc_leave_noninteractive(&guard);
         return (st == errSecSuccess || st == errSecItemNotFound) ? 0 : -1;
     }
 }

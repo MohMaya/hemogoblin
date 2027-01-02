@@ -25,11 +25,11 @@ describe('overlay positioning and motion contracts', () => {
     }
 
     for (const cls of [
-      '.hemo-backdrop',
-      '.hemo-dialog',
-      '.hemo-palette',
-      '.hemo-drawer',
-      '.hemo-menu',
+      '.linetap-backdrop',
+      '.linetap-dialog',
+      '.linetap-palette',
+      '.linetap-drawer',
+      '.linetap-menu',
     ]) {
       expect(src).toContain(`${cls}[data-starting-style]`);
       expect(src).toContain(`${cls}[data-ending-style]`);
@@ -45,11 +45,11 @@ describe('overlay positioning and motion contracts', () => {
     expect(reducedSlice).toContain('transform: none !important');
   });
 
-  test('CommandPalette uses Base UI Dialog.Root, Dialog.Viewport, and .hemo-palette without backdrop-blur', () => {
+  test('CommandPalette uses Base UI Dialog.Root, Dialog.Viewport, and .linetap-palette without backdrop-blur', () => {
     const src = readSrc('components/CommandPalette.tsx');
     expect(src).toContain('Dialog.Root');
     expect(src).toContain('Dialog.Viewport');
-    expect(src).toContain('hemo-palette');
+    expect(src).toContain('linetap-palette');
     expect(src).not.toContain('backdrop-blur');
     expect(src).not.toContain('if (!commandPaletteOpen) return null;');
   });

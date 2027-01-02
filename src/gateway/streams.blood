@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 // Keep discovery below a five-second client timeout, including a reactor tick.
 // Never delay a tool call. Only small catalog queries are retained.

@@ -1,6 +1,6 @@
 # Architecture
 
-Hemogoblin is a single-daemon MCP gateway built in [Blood](https://github.com/anomalyco/blood) (`v0.0.28`), paired with a native macOS `WKWebView`/`NSPopover` shell and a Strict TypeScript + React 19 control plane.
+Linetap is a native macOS desktop app and CLI MCP gateway built in [Blood](https://github.com/anomalyco/blood) (`v0.0.28`), with a `WKWebView`/`NSPopover` shell and a Strict TypeScript + React 19 UI.
 
 ```mermaid
 flowchart LR
@@ -30,7 +30,7 @@ flowchart LR
   end
 
   HTTPClients -->|"POST /mcp or /mcp/<profile>"| HTTP
-  StdioClients -->|"hemogoblin stdio --profile"| SOCK
+  StdioClients -->|"linetap stdio --profile"| SOCK
   HTTP --> CACHE
   SOCK --> CACHE
   CACHE --> POOL
@@ -69,7 +69,7 @@ flowchart LR
 | | `src/gateway/telemetry.blood` | Bounded redacted `TrafficRing`, zero-clone error/seq queries, `p50`/`p95` histograms, and Darwin/Linux RSS readers. |
 | | `src/gateway/debug.blood` | Pure `@intrinsic` `DebugSpan` counters, redacted NDJSON trace ring, and `/api/debug/*` JSON builders. |
 | | `src/gateway/watcher.blood` | `pkg/watch` hot reload with self-write suppression. |
-| Native Shell & C23 | `native/macos_webview.{h,m}` | `WKWebView`, `hemo://app/` scheme, `WKScriptMessageHandlerWithReply`, and `NSPopover` menu bar. |
+| Native Shell & C23 | `native/macos_webview.{h,m}` | `WKWebView`, `linetap://app/` scheme, `WKScriptMessageHandlerWithReply`, and `NSPopover` menu bar. |
 | | `native/macos_menu.m` | AppKit menus, login-item helpers, and URL opening. |
 | | `native/macos_icon.m` | CoreGraphics vector renderer for `AppIcon.icns` and runtime icon. |
 | | `native/macos_keychain.m` | Developer-ID-gated macOS Keychain storage. |
@@ -78,13 +78,13 @@ flowchart LR
 | | `native/private_file.c` | Atomic `0600`/`0700` private file and directory writes. |
 | Control UI | `web/src/` | Strict TypeScript + React 19 + Vite 8 + Tailwind CSS v4 frontend (Clients, Connections, Tools, Activity, Settings, `⌘K` Command Palette, `⌘N` Add Connection modal), runtime RPC decoders (`decoders.ts`), coalesced event store (`store.tsx`). |
 
-The web mock reads a snapshot of `list_catalog` with an empty configuration. After changing a provider or the RPC output, regenerate it with `HEMO_UPDATE_CATALOG=1 blood test -k 'catalog fixture'` and commit `web/src/lib/catalog.json`. The same test checks for drift during normal runs.
+The web mock reads a snapshot of `list_catalog` with an empty configuration. After changing a provider or the RPC output, regenerate it with `LINETAP_UPDATE_CATALOG=1 blood test -k 'catalog fixture'` and commit `web/src/lib/catalog.json`. The same test checks for drift during normal runs.
 
 ## Key Runtime Designs
 
 ### Derived Profile Caching & Revision Split
 
-Hemogoblin separates three monotonic counters on `GatewayState` so read-heavy paths never rebuild catalogs or trigger UI storms:
+Linetap separates three monotonic counters on `GatewayState` so read-heavy paths never rebuild catalogs or trigger UI storms:
 
 - **`catalog_revision`** — bumps only when config, tool inventories, filters, or approved schema hashes change (`publish_catalog`). Clears `st.profile_cache` so the next lookup rebuilds a `CachedProfileView` once per `(catalog_revision, profile_name)` with pre-lowercased search keys and pre-encoded JSON fragments.
 - **`event_revision`** — bumps on every observable event including ordinary `.Ok` tool calls. Feeds incremental `activity_appended` SSE/WKWebView deltas to the Activity Inspector.
@@ -104,6 +104,6 @@ Hemogoblin separates three monotonic counters on `GatewayState` so read-heavy pa
 
 ### Single-Daemon IPC & Control-Plane Isolation
 
-- On macOS, `hemogoblin` runs its control plane strictly in-process via `WKScriptMessageHandlerWithReply` against bundled `hemo://app/` assets — zero TCP control-plane mutation endpoints are opened.
-- `hemogoblin stdio` bridges stdin/stdout over the private `0600` `AF_UNIX` socket `daemon.sock` (auto-starting the daemon if needed) so all HTTP and `stdio` clients share pooled connections, OAuth tokens, and hot reloads.
+- On macOS, `linetap` runs its control plane strictly in-process via `WKScriptMessageHandlerWithReply` against bundled `linetap://app/` assets — zero TCP control-plane mutation endpoints are opened.
+- `linetap stdio` bridges stdin/stdout over the private `0600` `AF_UNIX` socket `daemon.sock` (auto-starting the daemon if needed) so all HTTP and `stdio` clients share pooled connections, OAuth tokens, and hot reloads.
 - Closing the macOS window tears down the WebView while keeping the daemon live in the menu-bar `NSPopover`.

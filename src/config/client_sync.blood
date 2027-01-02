@@ -1,15 +1,15 @@
-namespace hemogoblin
+namespace linetap
 
-/// High-level connection state of a client configuration file relative to Hemogoblin.
+/// High-level connection state of a client configuration file relative to Linetap.
 @derive(Copy, Eq, Show)
 pub enum ClientConnectionStatus {
     /// Target config file does not exist yet.
     NotFound
-    /// Connected to Hemogoblin with no duplicate standalone upstream servers left in the client file.
+    /// Connected to Linetap with no duplicate standalone upstream servers left in the client file.
     Connected
-    /// Has standalone upstream MCP servers configured and no Hemogoblin entry yet.
+    /// Has standalone upstream MCP servers configured and no Linetap entry yet.
     Standalone
-    /// Connected to Hemogoblin AND still contains standalone MCP servers (risk of double-running servers).
+    /// Connected to Linetap AND still contains standalone MCP servers (risk of double-running servers).
     Mixed
     /// Config file exists (e.g. theme or editor settings) with no MCP servers configured yet.
     Empty
@@ -18,11 +18,11 @@ pub enum ClientConnectionStatus {
 /// Desired operation when syncing a client config file.
 @derive(Copy, Eq, Show)
 pub enum SyncMode {
-    /// Inject/update Hemogoblin AND migrate (remove) eligible standalone upstream servers out of the client file.
+    /// Inject/update Linetap AND migrate (remove) eligible standalone upstream servers out of the client file.
     ConnectAndMigrate
-    /// Only inject/update the Hemogoblin entry while keeping existing servers in the client file.
+    /// Only inject/update the Linetap entry while keeping existing servers in the client file.
     ConnectOnly
-    /// Remove Hemogoblin entries from the client file while keeping all other entries untouched.
+    /// Remove Linetap entries from the client file while keeping all other entries untouched.
     Disconnect
 }
 
@@ -66,8 +66,8 @@ pub struct ClientSyncOptions {
     pub bearer_token: Option<str> = .None
     /// Force stdio transport even on HTTP-capable clients (Claude Desktop always uses stdio).
     pub use_stdio: bool = false
-    /// Stable path to the `hemogoblin` executable for stdio clients.
-    pub launcher_path: str = "hemogoblin"
+    /// Stable path to the `linetap` executable for stdio clients.
+    pub launcher_path: str = "linetap"
     /// Optional `--config <path>` passed to stdio clients.
     pub config_path: Option<str> = .None
     /// Optional subset of server IDs to migrate; `.None` migrates all eligible non-gateway servers.
@@ -90,7 +90,7 @@ pub struct ClientSyncPlan {
     pub diff: str
     pub original_text: str
     pub patched_text: str
-    /// Server IDs scheduled for removal from the client config and import into Hemogoblin.
+    /// Server IDs scheduled for removal from the client config and import into Linetap.
     pub migrated_server_ids: Vec<str> = []
     /// Migrated `ServerConfig` values ready to stage (disabled) into `GatewayConfig`.
     pub migrated_servers: Vec<ServerConfig> = []
@@ -1182,40 +1182,40 @@ priv fn patch_codex_toml_text(
 ) -> str fails { ClientSyncError } {
     let ops: Vec<toml.EditOp> = []
     for id in remove_ids {
-        if opts.mode != .Disconnect && id == "hemogoblin" {
+        if opts.mode != .Disconnect && id == "linetap" {
             continue
         }
         ops.push(.Del { path: "mcp_servers.${toml_seg(id)}", if_exists: true })
     }
 
     if opts.mode == .Disconnect {
-        ops.push(.Del { path: "mcp_servers.hemogoblin", if_exists: true })
+        ops.push(.Del { path: "mcp_servers.linetap", if_exists: true })
     } else if opts.use_stdio {
-        ops.push(.Del { path: "mcp_servers.hemogoblin.url", if_exists: true })
-        ops.push(.Del { path: "mcp_servers.hemogoblin.http_headers", if_exists: true })
-        ops.push(.Del { path: "mcp_servers.hemogoblin.headers", if_exists: true })
-        ops.push(.Del { path: "mcp_servers.hemogoblin.bearer_token_env_var", if_exists: true })
-        ops.push(.Del { path: "mcp_servers.hemogoblin.env_http_headers", if_exists: true })
-        ops.push(.Set { path: "mcp_servers.hemogoblin.command", raw_value: opts.launcher_path.clone(), as_string: true })
+        ops.push(.Del { path: "mcp_servers.linetap.url", if_exists: true })
+        ops.push(.Del { path: "mcp_servers.linetap.http_headers", if_exists: true })
+        ops.push(.Del { path: "mcp_servers.linetap.headers", if_exists: true })
+        ops.push(.Del { path: "mcp_servers.linetap.bearer_token_env_var", if_exists: true })
+        ops.push(.Del { path: "mcp_servers.linetap.env_http_headers", if_exists: true })
+        ops.push(.Set { path: "mcp_servers.linetap.command", raw_value: opts.launcher_path.clone(), as_string: true })
         let args = build_stdio_launcher_args(opts.config_path, opts.profile)
-        ops.push(.Set { path: "mcp_servers.hemogoblin.args", raw_value: toml_str_array_literal(args.view_of()), as_string: false })
+        ops.push(.Set { path: "mcp_servers.linetap.args", raw_value: toml_str_array_literal(args.view_of()), as_string: false })
     } else {
-        ops.push(.Del { path: "mcp_servers.hemogoblin.command", if_exists: true })
-        ops.push(.Del { path: "mcp_servers.hemogoblin.args", if_exists: true })
-        ops.push(.Del { path: "mcp_servers.hemogoblin.cwd", if_exists: true })
-        ops.push(.Del { path: "mcp_servers.hemogoblin.env", if_exists: true })
+        ops.push(.Del { path: "mcp_servers.linetap.command", if_exists: true })
+        ops.push(.Del { path: "mcp_servers.linetap.args", if_exists: true })
+        ops.push(.Del { path: "mcp_servers.linetap.cwd", if_exists: true })
+        ops.push(.Del { path: "mcp_servers.linetap.env", if_exists: true })
         let url = effective_gateway_url(opts.gateway_host, opts.gateway_port, opts.gateway_endpoint, opts.profile)
-        ops.push(.Set { path: "mcp_servers.hemogoblin.url", raw_value: move url, as_string: true })
+        ops.push(.Set { path: "mcp_servers.linetap.url", raw_value: move url, as_string: true })
         match opts.bearer_token {
             .Some(tok) if !tok.trim().is_empty() => {
                 ops.push(.Set {
-                    path: "mcp_servers.hemogoblin.http_headers.Authorization"
+                    path: "mcp_servers.linetap.http_headers.Authorization"
                     raw_value: "Bearer ${tok.trim()}"
                     as_string: true
                 })
             }
             _ => {
-                ops.push(.Del { path: "mcp_servers.hemogoblin.http_headers.Authorization", if_exists: true })
+                ops.push(.Del { path: "mcp_servers.linetap.http_headers.Authorization", if_exists: true })
             }
         }
     }
@@ -1224,7 +1224,7 @@ priv fn patch_codex_toml_text(
         e => fail sync_err("failed to patch Codex TOML: $e")
     }
 
-    // If disconnecting or clearing Authorization left an empty `[mcp_servers.hemogoblin.http_headers]`, prune it.
+    // If disconnecting or clearing Authorization left an empty `[mcp_servers.linetap.http_headers]`, prune it.
     if opts.mode != .Disconnect && !opts.use_stdio {
         let has_token = match opts.bearer_token {
             .Some(t) if !t.trim().is_empty() => true
@@ -1233,12 +1233,12 @@ priv fn patch_codex_toml_text(
         if !has_token {
             if (try toml.parse(patched)) is .Ok(doc) {
                 if doc.get_table("mcp_servers") is .Some(ms)
-                    && ms.get_table("hemogoblin") is .Some(hg)
+                    && ms.get_table("linetap") is .Some(hg)
                     && hg.get_table("http_headers") is .Some(.Table { entries })
                     && entries.is_empty()
                 {
                     patched = try {
-                        toml.delete_path_with(patched, "mcp_servers.hemogoblin.http_headers", true, .V1_1)?
+                        toml.delete_path_with(patched, "mcp_servers.linetap.http_headers", true, .V1_1)?
                     } catch {
                         e => fail sync_err("failed to prune empty http_headers table in Codex TOML: $e")
                     }
@@ -1319,7 +1319,7 @@ pub fn patch_client_config_text(
             opts.profile,
             opts.bearer_token,
         )
-        .Some(("hemogoblin", move entry_body))
+        .Some(("linetap", move entry_body))
     }
     patch_jsonc_container(raw_text, container.view_of(), remove_ids, upsert)?
 }
@@ -1468,11 +1468,11 @@ pub fn client_connection_status(
         gateway_endpoint,
         extra_managed_ids,
     )
-    let has_hemo = !parsed.hemogoblin_ids.is_empty()
+    let has_linetap = !parsed.linetap_ids.is_empty()
     let has_other = !parsed.servers.is_empty()
-    if has_hemo && has_other {
+    if has_linetap && has_other {
         .Mixed
-    } else if has_hemo {
+    } else if has_linetap {
         .Connected
     } else if has_other {
         .Standalone
@@ -1522,7 +1522,7 @@ pub fn preview_client_sync(
                         opts.gateway_endpoint,
                         cand_managed.view_of(),
                     )
-                    if (!p.servers.is_empty() || !p.hemogoblin_ids.is_empty() || !p.client_managed_ids.is_empty()) && !picked_with_mcp {
+                    if (!p.servers.is_empty() || !p.linetap_ids.is_empty() || !p.client_managed_ids.is_empty()) && !picked_with_mcp {
                         target_path = cand.path.clone()
                         scope = cand.scope
                         picked_with_mcp = true
@@ -1594,16 +1594,16 @@ pub fn preview_client_sync(
         }
 
         if opts.mode == .Disconnect {
-            for hid in parsed.hemogoblin_ids {
+            for hid in parsed.linetap_ids {
                 remove_ids.push(hid.clone())
             }
-            if !contains_str(remove_ids.view_of(), "hemogoblin") {
-                remove_ids.push("hemogoblin")
+            if !contains_str(remove_ids.view_of(), "linetap") {
+                remove_ids.push("linetap")
             }
         } else {
-            // Remove duplicate custom-named gateway entries pointing back to Hemogoblin so only canonical `hemogoblin` stays.
-            for hid in parsed.hemogoblin_ids {
-                if hid != "hemogoblin" {
+            // Remove duplicate custom-named gateway entries pointing back to Linetap so only canonical `linetap` stays.
+            for hid in parsed.linetap_ids {
+                if hid != "linetap" {
                     remove_ids.push(hid.clone())
                 }
             }
@@ -1654,7 +1654,7 @@ pub fn preview_client_sync(
                 }
                 for managed_id in parsed.client_managed_ids {
                     skipped_server_ids.push(managed_id.clone())
-                    warnings.push("Kept '$managed_id' in '$target_path' because it requires the ${opts.client.label()} host runtime and cannot run in Hemogoblin.")
+                    warnings.push("Kept '$managed_id' in '$target_path' because it requires the ${opts.client.label()} host runtime and cannot run in Linetap.")
                 }
             }
         }
@@ -1731,9 +1731,9 @@ pub fn preview_client_sync_from_env(
 pub fn default_client_backup_dir(home_dir: str) -> str {
     let clean = trim_trailing_slash(home_dir)
     if std.os.target() is .MacOs {
-        "$clean/Library/Application Support/Hemogoblin/backups"
+        "$clean/Library/Application Support/Linetap/backups"
     } else {
-        "$clean/.config/hemogoblin/backups"
+        "$clean/.config/linetap/backups"
     }
 }
 
@@ -2219,7 +2219,7 @@ pub struct RecoveredCodexServer {
     pub lossless: bool
 }
 
-/// Dry-run plan to restore missing Codex-managed MCP servers and prune stale entries from Hemogoblin.
+/// Dry-run plan to restore missing Codex-managed MCP servers and prune stale entries from Linetap.
 pub struct CodexRecoveryPlan {
     pub target_path: str
     pub file_existed: bool
@@ -2592,7 +2592,7 @@ priv fn validate_codex_recovery_target(
 }
 
 /// Computes a surgical recovery plan that restores missing Codex-managed MCP servers from backups
-/// (or gateway config as a last resort) without disconnecting Hemogoblin or clobbering post-migration edits.
+/// (or gateway config as a last resort) without disconnecting Linetap or clobbering post-migration edits.
 /// Targets deleted `[mcp_servers.<id>]` tables from prior migrations.
 pub fn preview_codex_recovery(
     home_dir: str,
@@ -2634,7 +2634,7 @@ pub fn preview_codex_recovery(
     let seen_recovered: Map<str, bool> = Map.new()
     let warnings: Vec<str> = []
 
-    // Priority 1: Hemogoblin's own timestamped Codex backups (newest first, capped at 20).
+    // Priority 1: Linetap's own timestamped Codex backups (newest first, capped at 20).
     let canon_target = sync_canonical_path(target_path)
     let canon_default = sync_canonical_path(default_target)
     let is_default_global = match (canon_target, canon_default) {
@@ -2684,7 +2684,7 @@ pub fn preview_codex_recovery(
         )
     }
 
-    // Priority 3: Detect stale Codex-managed servers staged in `hemogoblin.toml`, and reconstruct
+    // Priority 3: Detect stale Codex-managed servers staged in `linetap.toml`, and reconstruct
     // missing ones from them only when no backup contained that server and we are targeting the
     // global Codex config (never write global built-ins into a workspace `.codex/config.toml`).
     let stale_gateway_server_ids: Vec<str> = []
@@ -2698,11 +2698,11 @@ pub fn preview_codex_recovery(
                     seen_recovered.insert(low_sid, true)
                     restorable.push(RecoveredCodexServer {
                         id: srv.id.clone()
-                        source: "hemogoblin.toml"
+                        source: "linetap.toml"
                         toml_snippet: snippet
                         lossless: false
                     })
-                    warnings.push("Reconstructed '${srv.id}' from hemogoblin.toml without a backup; Codex-only keys such as env_vars may be incomplete. Launch Codex Desktop once to refresh it.")
+                    warnings.push("Reconstructed '${srv.id}' from linetap.toml without a backup; Codex-only keys such as env_vars may be incomplete. Launch Codex Desktop once to refresh it.")
                 }
             }
         }

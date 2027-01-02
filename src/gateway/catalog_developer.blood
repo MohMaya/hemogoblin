@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 /// The catalog and the command approval policy must cover the same endpoints.
 pub fn google_cloud_endpoints() -> Vec<CatalogEndpoint> {
@@ -176,7 +176,7 @@ pub fn developer_connectors() -> Vec<CatalogConnector> {
             transport_kind: "http"
             default_url: .Some("https://mcp.vercel.com")
             auth_hint: "oauth"
-            setup_hint: .Some("Choose the team and projects to share with Hemogoblin when you sign in. Review deployment permissions before granting access.")
+            setup_hint: .Some("Choose the team and projects to share with Linetap when you sign in. Review deployment permissions before granting access.")
             docs_url: "https://vercel.com/docs/agent-resources/vercel-mcp"
         },
     ]

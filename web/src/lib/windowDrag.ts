@@ -1,6 +1,6 @@
-export const DRAG_REGION_SELECTOR = '[data-hemo-drag="true"]';
+export const DRAG_REGION_SELECTOR = '[data-linetap-drag="true"]';
 export const INTERACTIVE_EXCLUDE_SELECTOR =
-  'button, a, input, select, textarea, label, [role="button"], [role="switch"], [role="tab"], [role="menuitem"], [role="combobox"], [contenteditable="true"], [data-hemo-no-drag="true"]';
+  'button, a, input, select, textarea, label, [role="button"], [role="switch"], [role="tab"], [role="menuitem"], [role="combobox"], [contenteditable="true"], [data-linetap-no-drag="true"]';
 
 export interface ClosestCapable {
   closest(selector: string): unknown | null;
@@ -31,7 +31,7 @@ export function isWindowDragTarget(target: EventTarget | ClosestCapable | null):
 
 export function installNativeWindowDrag(): () => void {
   if (typeof window === 'undefined') return () => {};
-  const handler = window.webkit?.messageHandlers?.hemoWindow;
+  const handler = window.webkit?.messageHandlers?.linetapWindow;
   if (!handler || typeof handler.postMessage !== 'function') {
     return () => {};
   }

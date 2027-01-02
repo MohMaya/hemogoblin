@@ -56,7 +56,7 @@ static int32_t confirm(const uint8_t *text, size_t length) { return 0; }
 
 // Fail closed when there is no local dialog, another prompt is open, or
 // the command cannot fit in the review surface. Never approve a truncated preview.
-int32_t hemo_confirm_cloud_command(const uint8_t *text, uint64_t length) {
+int32_t linetap_confirm_cloud_command(const uint8_t *text, uint64_t length) {
     static atomic_flag showing = ATOMIC_FLAG_INIT;
     if (!text || !length || length > 1024 || memchr(text, 0, length)) return 0;
     if (atomic_flag_test_and_set(&showing)) return 0;

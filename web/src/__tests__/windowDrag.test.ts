@@ -11,7 +11,7 @@ function makeNode(opts: {
 }): { closest(selector: string): object | null } {
   return {
     closest(selector: string): object | null {
-      if (selector.includes('data-hemo-drag')) {
+      if (selector.includes('data-linetap-drag')) {
         return opts.inDragRegion ? {} : null;
       }
       if (opts.excludedSelector && selector.includes(opts.excludedSelector)) {
@@ -23,9 +23,9 @@ function makeNode(opts: {
 }
 
 describe('native macOS window dragging', () => {
-  test('macos_webview.m registers hemoWindow, captures left mouseDown, drags, and handles double-click', () => {
+  test('macos_webview.m registers linetapWindow, captures left mouseDown, drags, and handles double-click', () => {
     const src = readFileSync(resolve(REPO_ROOT, 'native/macos_webview.m'), 'utf8');
-    expect(src).toContain('name:@"hemoWindow"');
+    expect(src).toContain('name:@"linetapWindow"');
     expect(src).toContain('lastLeftMouseDownEvent');
     expect(src).toContain('- (void)sendEvent:(NSEvent *)event');
     expect(src).toContain('performWindowDragWithEvent:');
@@ -60,7 +60,7 @@ describe('native macOS window dragging', () => {
       '[role="menuitem"]',
       '[role="combobox"]',
       '[contenteditable="true"]',
-      '[data-hemo-no-drag="true"]',
+      '[data-linetap-no-drag="true"]',
     ];
     for (const sel of excluded) {
       expect(mod.isWindowDragTarget(makeNode({ inDragRegion: true, excludedSelector: sel }))).toBe(

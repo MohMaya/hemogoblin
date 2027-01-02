@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 /// Policy enforcing localhost DNS-rebinding protection, CSRF guards (`Host` + `Origin` + `Sec-Fetch-Site`),
 /// and per-user `0600` bearer token authentication across all HTTP routes.
@@ -129,7 +129,7 @@ pub fn validate_bind_security(
     if !loopback && clean_tok.is_none() {
         return .Err(mcp.Error {
             kind: .InvalidConfig
-            message: "Refusing to bind non-loopback host '$host' without a configured bearer token (set HEMOGOBLIN_AUTH_TOKEN or create gateway-token)"
+            message: "Refusing to bind non-loopback host '$host' without a configured bearer token (set LINETAP_AUTH_TOKEN or create gateway-token)"
         })
     }
     let require_auth = !loopback || require_auth_flag
@@ -277,7 +277,7 @@ pub fn validate_http_security(req: http.Request, policy: HttpSecurityPolicy) -> 
                 .with_header("Cache-Control", "no-store")
                 .with_header("X-Content-Type-Options", "nosniff")
             if status == 401u16 {
-                .Some(resp.with_header("WWW-Authenticate", "Bearer realm=\"hemogoblin\""))
+                .Some(resp.with_header("WWW-Authenticate", "Bearer realm=\"linetap\""))
             } else {
                 .Some(resp)
             }
@@ -349,7 +349,7 @@ pub fn map_mcp_http_error_response(err: mcp.http.Error) -> http.Response {
 /// Builds JSON status summary for `GET /health`.
 pub fn build_health_json(snap: GatewaySnapshot) -> str {
     let buf = std.bytes.Bytes.new()
-    buf.push_str("{\"status\":\"ok\",\"name\":\"hemogoblin\",\"version\":\"$VERSION\",\"port\":")
+    buf.push_str("{\"status\":\"ok\",\"name\":\"linetap\",\"version\":\"$VERSION\",\"port\":")
     buf.push_u64(snap.bound_port.to_u64())
     buf.push_str(",\"rss_kb\":")
     buf.push_u64(snap.gateway_rss_kb ?? 0u64)
@@ -370,7 +370,7 @@ pub fn build_health_json(snap: GatewaySnapshot) -> str {
 /// Builds JSON telemetry payload for `GET /api/status`.
 pub fn build_status_json(snap: GatewaySnapshot) -> str {
     let buf = std.bytes.Bytes.new()
-    buf.push_str("{\"name\":\"hemogoblin\",\"version\":\"$VERSION\",\"endpoint\":")
+    buf.push_str("{\"name\":\"linetap\",\"version\":\"$VERSION\",\"endpoint\":")
     std.json.push_str(mut buf, snap.client_url())
     buf.push_str(",\"restart_required\":")
     buf.push_str(if snap.restart_required() { "true" } else { "false" })
@@ -558,7 +558,7 @@ pub fn validate_web_control_request(
             http.Response.text(401u16, "{\"error\":\"Unauthorized: valid --web bearer token required\"}")
                 .with_content_type("application/json")
                 .with_header("Cache-Control", "no-store")
-                .with_header("WWW-Authenticate", "Bearer realm=\"hemogoblin-web\"")
+                .with_header("WWW-Authenticate", "Bearer realm=\"linetap-web\"")
         )
     }
     .None
@@ -627,9 +627,9 @@ pub struct HttpBridgeState {
     pub endpoint: str
 }
 
-/// Creates the `mcp.http.Server` config for Hemogoblin's downstream endpoint.
+/// Creates the `mcp.http.Server` config for Linetap's downstream endpoint.
 pub fn gateway_mcp_http_config(cfg: GatewayConfig, bound_port: u16 = 0u16) -> mcp.http.Server.Config {
-    let sess = mcp.Session.Config.new("hemogoblin", VERSION.clone())
+    let sess = mcp.Session.Config.new("linetap", VERSION.clone())
     sess.max_message_bytes = cfg.gateway.max_message_bytes
     sess.tool_changes = .Notify
     sess.resource_changes = .Notify
@@ -810,7 +810,7 @@ priv fn http_profile_endpoint(endpoint: str) -> str {
     if base == "/" { "/{profile}" } else { "$base/{profile}" }
 }
 
-/// Live `http.App` layer bridging Hemogoblin's HTTP endpoint (`/mcp` and `/mcp/{profile}`),
+/// Live `http.App` layer bridging Linetap's HTTP endpoint (`/mcp` and `/mcp/{profile}`),
 /// `/health`, and `/api/*`, enforcing strict `Host` + `Origin` + `Sec-Fetch-Site` + bearer auth middleware.
 /// Exposes ZERO TCP mutation endpoints by default (strict in-process security rule!).
 pub layer GatewayHttpApp(
@@ -871,7 +871,7 @@ pub layer GatewayHttpApp(
         if path_str == "/api/debug/profile" {
             if !dbg_on {
                 eng.release()
-                return http.Response.text(404u16, "{\"error\":\"debug mode not enabled (pass --debug or set HEMOGOBLIN_DEBUG=1)\"}").with_content_type("application/json")
+                return http.Response.text(404u16, "{\"error\":\"debug mode not enabled (pass --debug or set LINETAP_DEBUG=1)\"}").with_content_type("application/json")
             }
             let dsnap = eng.debug_snapshot()
             eng.release()
@@ -882,7 +882,7 @@ pub layer GatewayHttpApp(
         if path_str == "/api/debug/events" {
             if !dbg_on {
                 eng.release()
-                return http.Response.text(404u16, "{\"error\":\"debug mode not enabled (pass --debug or set HEMOGOBLIN_DEBUG=1)\"}").with_content_type("application/json")
+                return http.Response.text(404u16, "{\"error\":\"debug mode not enabled (pass --debug or set LINETAP_DEBUG=1)\"}").with_content_type("application/json")
             }
             let dsnap = eng.debug_snapshot()
             eng.release()
@@ -893,7 +893,7 @@ pub layer GatewayHttpApp(
         if path_str == "/api/debug/reset" {
             if !dbg_on {
                 eng.release()
-                return http.Response.text(404u16, "{\"error\":\"debug mode not enabled (pass --debug or set HEMOGOBLIN_DEBUG=1)\"}").with_content_type("application/json")
+                return http.Response.text(404u16, "{\"error\":\"debug mode not enabled (pass --debug or set LINETAP_DEBUG=1)\"}").with_content_type("application/json")
             }
             eng.reset_debug()
             eng.release()
@@ -1360,7 +1360,7 @@ pub fn serve_gateway_http_web(
     }
 
     let ui_host = gateway_client_host(cfg.gateway.host)
-    let _ = try std.sys.Stdio.write_out("Hemogoblin Web UI: http://$ui_host:$actual_port/?token=${web_control.token}\n")
+    let _ = try std.sys.Stdio.write_out("Linetap Web UI: http://$ui_host:$actual_port/?token=${web_control.token}\n")
 
     let bridge = std.sync.Shared.new_mutex(HttpBridgeState {
         mcp_server: move mcp_srv
@@ -1475,7 +1475,7 @@ pub fn run_http_worker(
             mcp.http.Error { message, .. } => Option.Some("MCP HTTP error: $message")
         }
         if err_msg is .Some(msg) && !eng.should_stop() {
-            std.sys.Stdio.eprintln("hemogoblin http worker: $msg")
+            std.sys.Stdio.eprintln("linetap http worker: $msg")
             eng.record_debug("http", "http.server_error", "bind", "error", DebugSample {}, msg)
             std.sync.Shared.with_mutex(eng.state) { mut st =>
                 st.listening = false

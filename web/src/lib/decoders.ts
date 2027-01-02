@@ -589,8 +589,8 @@ function decodeClientConfigFileInfo(value: unknown, path: string): ClientConfigF
   return {
     path: decodeString(obj.path, `${path}.path`),
     scope: decodeConfigScope(obj.scope, `${path}.scope`),
-    has_hemogoblin: decodeBoolean(obj.has_hemogoblin, `${path}.has_hemogoblin`),
-    hemogoblin_ids: decodeStringArray(obj.hemogoblin_ids, `${path}.hemogoblin_ids`),
+    has_linetap: decodeBoolean(obj.has_linetap, `${path}.has_linetap`),
+    linetap_ids: decodeStringArray(obj.linetap_ids, `${path}.linetap_ids`),
     server_count: decodeNumber(obj.server_count, `${path}.server_count`),
     server_ids: decodeStringArray(obj.server_ids, `${path}.server_ids`),
     workspace_scoped_server_ids: decodeStringArray(

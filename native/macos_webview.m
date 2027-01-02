@@ -16,7 +16,7 @@
 // Monotonic clock & atomic diagnostics
 // ============================================================================
 
-static double hemo_now_ms(void) {
+static double linetap_now_ms(void) {
     static mach_timebase_info_data_t info;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -45,10 +45,10 @@ static _Atomic int32_t g_hide_dock_when_closed = 0;
 static _Atomic int32_t g_appearance_mode = 1;
 
 // ============================================================================
-// Monochrome vector horned-droplet menu-bar template icon (docs/assets/logo.svg)
+// Monochrome vector Linetap menu-bar template icon (docs/assets/logo.svg)
 // ============================================================================
 
-static NSImage *hemo_create_menubar_template_icon(BOOL alertDot) {
+static NSImage *linetap_create_menubar_template_icon(BOOL alertDot) {
     NSImage *image = [NSImage imageWithSize:NSMakeSize(18.0, 18.0) flipped:YES drawingHandler:^BOOL(NSRect dstRect) {
         (void)dstRect;
         NSGraphicsContext *gc = [NSGraphicsContext currentContext];
@@ -65,65 +65,52 @@ static NSImage *hemo_create_menubar_template_icon(BOOL alertDot) {
         [[NSColor blackColor] setStroke];
         [[NSColor blackColor] setFill];
 
-        // 1. Left & right goblin horns (matching docs/assets/logo.svg)
-        CGContextSetLineWidth(ctx, 4.2);
-        CGContextSetLineJoin(ctx, kCGLineJoinMiter);
-        CGContextSetMiterLimit(ctx, 5.0);
+        // Main vertical trunk ("the Line")
+        CGContextSetLineWidth(ctx, 6.2);
         CGContextSetLineCap(ctx, kCGLineCapRound);
-
         CGContextBeginPath(ctx);
-        CGContextMoveToPoint(ctx, 23.8, 20.6);
-        CGContextAddLineToPoint(ctx, 18.0, 16.5);
-        CGContextAddLineToPoint(ctx, 15.5, 8.2);
-        CGContextAddLineToPoint(ctx, 12.6, 16.4);
-        CGContextAddLineToPoint(ctx, 14.8, 23.5);
-        CGContextAddLineToPoint(ctx, 19.0, 28.8);
-
-        CGContextMoveToPoint(ctx, 40.2, 20.6);
-        CGContextAddLineToPoint(ctx, 46.0, 16.5);
-        CGContextAddLineToPoint(ctx, 48.5, 8.2);
-        CGContextAddLineToPoint(ctx, 51.4, 16.4);
-        CGContextAddLineToPoint(ctx, 49.2, 23.5);
-        CGContextAddLineToPoint(ctx, 45.0, 28.8);
+        CGContextMoveToPoint(ctx, 18.0, 11.0);
+        CGContextAddLineToPoint(ctx, 18.0, 53.0);
         CGContextStrokePath(ctx);
 
-        // 2. Outer blood-drop outline
-        CGMutablePathRef outerDrop = CGPathCreateMutable();
-        CGPathMoveToPoint(outerDrop, NULL, 32.0, 6.8);
-        CGPathAddLineToPoint(outerDrop, NULL, 47.07, 32.30);
-        CGPathAddCurveToPoint(outerDrop, NULL, 48.65, 34.97, 49.5, 38.01, 49.5, 41.2);
-        CGPathAddCurveToPoint(outerDrop, NULL, 49.5, 50.865, 41.665, 58.7, 32.0, 58.7);
-        CGPathAddCurveToPoint(outerDrop, NULL, 22.335, 58.7, 14.5, 50.865, 14.5, 41.2);
-        CGPathAddCurveToPoint(outerDrop, NULL, 14.5, 38.01, 15.35, 34.97, 16.93, 32.30);
-        CGPathCloseSubpath(outerDrop);
-        CGContextAddPath(ctx, outerDrop);
-        CGContextSetLineWidth(ctx, 4.4);
+        // Three right-side tapped branches from (18, 32)
+        CGContextSetLineWidth(ctx, 4.6);
+        CGContextSetLineJoin(ctx, kCGLineJoinRound);
+        CGContextBeginPath(ctx);
+        CGContextMoveToPoint(ctx, 18.0, 32.0);
+        CGContextAddLineToPoint(ctx, 30.0, 32.0);
+        CGContextAddQuadCurveToPoint(ctx, 35.0, 32.0, 35.0, 27.0);
+        CGContextAddLineToPoint(ctx, 35.0, 20.0);
+        CGContextAddQuadCurveToPoint(ctx, 35.0, 16.0, 39.0, 16.0);
+        CGContextAddLineToPoint(ctx, 49.0, 16.0);
+        CGContextMoveToPoint(ctx, 18.0, 32.0);
+        CGContextAddLineToPoint(ctx, 49.0, 32.0);
+        CGContextMoveToPoint(ctx, 18.0, 32.0);
+        CGContextAddLineToPoint(ctx, 30.0, 32.0);
+        CGContextAddQuadCurveToPoint(ctx, 35.0, 32.0, 35.0, 37.0);
+        CGContextAddLineToPoint(ctx, 35.0, 44.0);
+        CGContextAddQuadCurveToPoint(ctx, 35.0, 48.0, 39.0, 48.0);
+        CGContextAddLineToPoint(ctx, 49.0, 48.0);
         CGContextStrokePath(ctx);
-        CGPathRelease(outerDrop);
 
-        // 3. Inner droplet body for crisp 18pt silhouette
-        CGMutablePathRef innerDrop = CGPathCreateMutable();
-        CGPathMoveToPoint(innerDrop, NULL, 32.0, 20.0);
-        CGPathAddLineToPoint(innerDrop, NULL, 40.5, 35.5);
-        CGPathAddCurveToPoint(innerDrop, NULL, 41.6, 37.5, 42.2, 39.4, 42.2, 41.4);
-        CGPathAddCurveToPoint(innerDrop, NULL, 42.2, 47.1, 37.6, 51.6, 32.0, 51.6);
-        CGPathAddCurveToPoint(innerDrop, NULL, 26.4, 51.6, 21.8, 47.1, 21.8, 41.4);
-        CGPathAddCurveToPoint(innerDrop, NULL, 21.8, 39.4, 22.4, 37.5, 23.5, 35.5);
-        CGPathCloseSubpath(innerDrop);
-        CGContextAddPath(ctx, innerDrop);
-        CGContextFillPath(ctx);
-        CGPathRelease(innerDrop);
+        // Central junction + branch terminal dots
+        CGContextFillEllipseInRect(ctx, CGRectMake(18.0 - 6.8, 32.0 - 6.8, 13.6, 13.6));
+        CGContextFillEllipseInRect(ctx, CGRectMake(49.0 - 4.8, 16.0 - 4.8, 9.6, 9.6));
+        CGContextFillEllipseInRect(ctx, CGRectMake(49.0 - 4.8, 32.0 - 4.8, 9.6, 9.6));
+        CGContextFillEllipseInRect(ctx, CGRectMake(49.0 - 4.8, 48.0 - 4.8, 9.6, 9.6));
 
         if (alertDot) {
-            CGContextAddEllipseInRect(ctx, CGRectMake(47.0, 44.0, 14.0, 14.0));
-            CGContextFillPath(ctx);
+            CGContextSetBlendMode(ctx, kCGBlendModeClear);
+            CGContextFillEllipseInRect(ctx, CGRectMake(46.0, 44.0, 17.0, 17.0));
+            CGContextSetBlendMode(ctx, kCGBlendModeNormal);
+            CGContextFillEllipseInRect(ctx, CGRectMake(48.5, 46.5, 12.0, 12.0));
         }
 
         CGContextRestoreGState(ctx);
         return YES;
     }];
     image.template = YES;
-    image.accessibilityDescription = alertDot ? @"Hemogoblin needs attention" : @"Hemogoblin";
+    image.accessibilityDescription = alertDot ? @"Linetap needs attention" : @"Linetap";
     return image;
 }
 
@@ -131,20 +118,20 @@ static NSImage *hemo_create_menubar_template_icon(BOOL alertDot) {
 // Embedded + Bundle/Dev Disk Asset Store (WKURLSchemeHandler)
 // ============================================================================
 
-typedef struct HemoAssetEntry {
+typedef struct LinetapAssetEntry {
     char *path; // normalized with leading '/'
     char *mime;
     uint8_t *body;
     size_t body_len;
-    struct HemoAssetEntry *next;
-} HemoAssetEntry;
+    struct LinetapAssetEntry *next;
+} LinetapAssetEntry;
 
 static pthread_mutex_t g_asset_mutex = PTHREAD_MUTEX_INITIALIZER;
-static HemoAssetEntry *g_assets_head = NULL;
+static LinetapAssetEntry *g_assets_head = NULL;
 static char *g_dev_url_override = NULL;
 static char *g_asset_root_override = NULL;
 
-static char *hemo_normalize_asset_path(const uint8_t *path, size_t len) {
+static char *linetap_normalize_asset_path(const uint8_t *path, size_t len) {
     if (path == NULL || len == 0) {
         return strdup("/index.html");
     }
@@ -194,7 +181,7 @@ static char *hemo_normalize_asset_path(const uint8_t *path, size_t len) {
     return out;
 }
 
-static NSString *hemo_mime_for_path(NSString *path) {
+static NSString *linetap_mime_for_path(NSString *path) {
     NSString *ext = path.pathExtension.lowercaseString;
     if ([ext isEqualToString:@"html"] || [ext isEqualToString:@"htm"]) return @"text/html; charset=utf-8";
     if ([ext isEqualToString:@"js"] || [ext isEqualToString:@"mjs"])   return @"application/javascript; charset=utf-8";
@@ -212,7 +199,7 @@ static NSString *hemo_mime_for_path(NSString *path) {
     return @"application/octet-stream";
 }
 
-static NSString *hemo_resolve_asset_root(void) {
+static NSString *linetap_resolve_asset_root(void) {
     NSString *overrideRoot = nil;
     pthread_mutex_lock(&g_asset_mutex);
     if (g_asset_root_override != NULL) {
@@ -258,7 +245,7 @@ static NSString *hemo_resolve_asset_root(void) {
     return nil;
 }
 
-static bool hemo_is_valid_loopback_dev_url(NSString *urlStr) {
+static bool linetap_is_valid_loopback_dev_url(NSString *urlStr) {
     if (urlStr.length == 0) return NO;
     NSURLComponents *comps = [NSURLComponents componentsWithString:urlStr];
     if (!comps) return NO;
@@ -272,7 +259,7 @@ static bool hemo_is_valid_loopback_dev_url(NSString *urlStr) {
            [host isEqualToString:@"::1"];
 }
 
-static NSString *hemo_resolve_dev_url(void) {
+static NSString *linetap_resolve_dev_url(void) {
     NSString *candidate = nil;
     pthread_mutex_lock(&g_asset_mutex);
     if (g_dev_url_override != NULL) {
@@ -280,21 +267,21 @@ static NSString *hemo_resolve_dev_url(void) {
     }
     pthread_mutex_unlock(&g_asset_mutex);
     if (candidate.length == 0) {
-        const char *env = getenv("HEMOGOBLIN_DEV_UI");
+        const char *env = getenv("LINETAP_DEV_UI");
         if (env != NULL && env[0] != '\0') {
             candidate = [NSString stringWithUTF8String:env];
         }
     }
     if (candidate.length == 0) return nil;
-    if (!hemo_is_valid_loopback_dev_url(candidate)) {
-        fprintf(stderr, "[hemo-webview] ignoring non-loopback HEMOGOBLIN_DEV_UI: %s\n",
+    if (!linetap_is_valid_loopback_dev_url(candidate)) {
+        fprintf(stderr, "[linetap-webview] ignoring non-loopback LINETAP_DEV_UI: %s\n",
                 candidate.UTF8String);
         return nil;
     }
     return candidate;
 }
 
-int32_t hemo_webview_set_asset_root(const uint8_t *dir, size_t dir_len) {
+int32_t linetap_webview_set_asset_root(const uint8_t *dir, size_t dir_len) {
     @autoreleasepool {
         if (dir == NULL || dir_len == 0) {
             pthread_mutex_lock(&g_asset_mutex);
@@ -315,7 +302,7 @@ int32_t hemo_webview_set_asset_root(const uint8_t *dir, size_t dir_len) {
     }
 }
 
-int32_t hemo_webview_register_asset(
+int32_t linetap_webview_register_asset(
     const uint8_t *path,
     size_t path_len,
     const uint8_t *mime,
@@ -326,7 +313,7 @@ int32_t hemo_webview_register_asset(
     if (mime == NULL || mime_len == 0 || (body == NULL && body_len > 0)) {
         return -1;
     }
-    char *norm = hemo_normalize_asset_path(path, path_len);
+    char *norm = linetap_normalize_asset_path(path, path_len);
     if (!norm) return -1;
 
     char *mime_copy = (char *)malloc(mime_len + 1);
@@ -344,7 +331,7 @@ int32_t hemo_webview_register_asset(
     }
 
     pthread_mutex_lock(&g_asset_mutex);
-    HemoAssetEntry *cur = g_assets_head;
+    LinetapAssetEntry *cur = g_assets_head;
     while (cur != NULL) {
         if (strcmp(cur->path, norm) == 0) {
             free(cur->mime);
@@ -358,7 +345,7 @@ int32_t hemo_webview_register_asset(
         }
         cur = cur->next;
     }
-    HemoAssetEntry *entry = (HemoAssetEntry *)calloc(1, sizeof(HemoAssetEntry));
+    LinetapAssetEntry *entry = (LinetapAssetEntry *)calloc(1, sizeof(LinetapAssetEntry));
     if (!entry) {
         pthread_mutex_unlock(&g_asset_mutex);
         free(norm);
@@ -376,13 +363,13 @@ int32_t hemo_webview_register_asset(
     return 0;
 }
 
-void hemo_webview_clear_assets(void) {
+void linetap_webview_clear_assets(void) {
     pthread_mutex_lock(&g_asset_mutex);
-    HemoAssetEntry *cur = g_assets_head;
+    LinetapAssetEntry *cur = g_assets_head;
     g_assets_head = NULL;
     pthread_mutex_unlock(&g_asset_mutex);
     while (cur != NULL) {
-        HemoAssetEntry *next = cur->next;
+        LinetapAssetEntry *next = cur->next;
         free(cur->path);
         free(cur->mime);
         free(cur->body);
@@ -391,7 +378,7 @@ void hemo_webview_clear_assets(void) {
     }
 }
 
-int32_t hemo_webview_set_dev_url(const uint8_t *url, size_t url_len) {
+int32_t linetap_webview_set_dev_url(const uint8_t *url, size_t url_len) {
     @autoreleasepool {
         if (url == NULL || url_len == 0) {
             pthread_mutex_lock(&g_asset_mutex);
@@ -401,7 +388,7 @@ int32_t hemo_webview_set_dev_url(const uint8_t *url, size_t url_len) {
             return 0;
         }
         NSString *s = [[NSString alloc] initWithBytes:url length:url_len encoding:NSUTF8StringEncoding];
-        if (!hemo_is_valid_loopback_dev_url(s)) {
+        if (!linetap_is_valid_loopback_dev_url(s)) {
             return -1;
         }
         char *copy = strdup(s.UTF8String);
@@ -418,38 +405,38 @@ int32_t hemo_webview_set_dev_url(const uint8_t *url, size_t url_len) {
 // Thread-safe C RPC queue (WKScriptMessageHandlerWithReply & Popover -> worker)
 // ============================================================================
 
-#define HEMO_RPC_QUEUE_MAX 4096
+#define LINETAP_RPC_QUEUE_MAX 4096
 
-typedef struct HemoRpcNode {
+typedef struct LinetapRpcNode {
     uint64_t req_id;
     uint8_t *payload;
     size_t len;
-    struct HemoRpcNode *next;
-} HemoRpcNode;
+    struct LinetapRpcNode *next;
+} LinetapRpcNode;
 
 static pthread_mutex_t g_rpc_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_rpc_cond = PTHREAD_COND_INITIALIZER;
-static HemoRpcNode *g_rpc_head = NULL;
-static HemoRpcNode *g_rpc_tail = NULL;
+static LinetapRpcNode *g_rpc_head = NULL;
+static LinetapRpcNode *g_rpc_tail = NULL;
 static size_t g_rpc_count = 0;
 static bool g_rpc_shutdown = false;
 static uint64_t g_next_req_id = 1;
 
-static uint64_t hemo_rpc_enqueue(const uint8_t *bytes, size_t len) {
+static uint64_t linetap_rpc_enqueue(const uint8_t *bytes, size_t len) {
     uint8_t *copy = NULL;
     if (len > 0) {
         copy = (uint8_t *)malloc(len);
         if (!copy) return 0;
         memcpy(copy, bytes, len);
     }
-    HemoRpcNode *node = (HemoRpcNode *)calloc(1, sizeof(HemoRpcNode));
+    LinetapRpcNode *node = (LinetapRpcNode *)calloc(1, sizeof(LinetapRpcNode));
     if (!node) {
         free(copy);
         return 0;
     }
 
     pthread_mutex_lock(&g_rpc_mutex);
-    if (g_rpc_shutdown || g_rpc_count >= HEMO_RPC_QUEUE_MAX) {
+    if (g_rpc_shutdown || g_rpc_count >= LINETAP_RPC_QUEUE_MAX) {
         pthread_mutex_unlock(&g_rpc_mutex);
         free(copy);
         free(node);
@@ -472,44 +459,44 @@ static uint64_t hemo_rpc_enqueue(const uint8_t *bytes, size_t len) {
     return req_id;
 }
 
-static void hemo_rpc_enqueue_json_object(NSDictionary *obj) {
+static void linetap_rpc_enqueue_json_object(NSDictionary *obj) {
     NSError *err = nil;
     NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:0 error:&err];
     if (!data || err != nil) return;
-    (void)hemo_rpc_enqueue((const uint8_t *)data.bytes, data.length);
+    (void)linetap_rpc_enqueue((const uint8_t *)data.bytes, data.length);
 }
 
-static void hemo_rpc_signal_shutdown(void) {
+static void linetap_rpc_signal_shutdown(void) {
     pthread_mutex_lock(&g_rpc_mutex);
     g_rpc_shutdown = true;
     pthread_cond_broadcast(&g_rpc_cond);
     pthread_mutex_unlock(&g_rpc_mutex);
 }
 
-static void hemo_rpc_reset_queue(void) {
+static void linetap_rpc_reset_queue(void) {
     pthread_mutex_lock(&g_rpc_mutex);
-    HemoRpcNode *cur = g_rpc_head;
+    LinetapRpcNode *cur = g_rpc_head;
     g_rpc_head = NULL;
     g_rpc_tail = NULL;
     g_rpc_count = 0;
     g_rpc_shutdown = false;
     pthread_mutex_unlock(&g_rpc_mutex);
     while (cur != NULL) {
-        HemoRpcNode *next = cur->next;
+        LinetapRpcNode *next = cur->next;
         free(cur->payload);
         free(cur);
         cur = next;
     }
 }
 
-int32_t hemo_webview_recv_rpc(
+int32_t linetap_webview_recv_rpc(
     uint64_t *out_req_id,
     uint8_t *out_buf,
     size_t out_cap,
     size_t *out_len,
     int32_t timeout_ms
 ) {
-    if (!out_req_id || !out_len) return HEMO_RPC_SHUTDOWN;
+    if (!out_req_id || !out_len) return LINETAP_RPC_SHUTDOWN;
     *out_req_id = 0;
     *out_len = 0;
 
@@ -539,15 +526,15 @@ int32_t hemo_webview_recv_rpc(
     if (g_rpc_head == NULL) {
         bool shut = g_rpc_shutdown;
         pthread_mutex_unlock(&g_rpc_mutex);
-        return shut ? HEMO_RPC_SHUTDOWN : HEMO_RPC_TIMEOUT;
+        return shut ? LINETAP_RPC_SHUTDOWN : LINETAP_RPC_TIMEOUT;
     }
 
-    HemoRpcNode *node = g_rpc_head;
+    LinetapRpcNode *node = g_rpc_head;
     if (node->len > out_cap || (node->len > 0 && out_buf == NULL)) {
         *out_req_id = node->req_id;
         *out_len = node->len;
         pthread_mutex_unlock(&g_rpc_mutex);
-        return HEMO_RPC_BUF_TOO_SMALL;
+        return LINETAP_RPC_BUF_TOO_SMALL;
     }
 
     g_rpc_head = node->next;
@@ -562,10 +549,10 @@ int32_t hemo_webview_recv_rpc(
     }
     free(node->payload);
     free(node);
-    return HEMO_RPC_OK;
+    return LINETAP_RPC_OK;
 }
 
-int32_t hemo_webview_recv_rpc_u64(
+int32_t linetap_webview_recv_rpc_u64(
     uint64_t *out_req_id,
     uint8_t *out_buf,
     size_t out_cap,
@@ -573,7 +560,7 @@ int32_t hemo_webview_recv_rpc_u64(
     int32_t timeout_ms
 ) {
     size_t sz = 0;
-    int32_t rc = hemo_webview_recv_rpc(out_req_id, out_buf, out_cap, &sz, timeout_ms);
+    int32_t rc = linetap_webview_recv_rpc(out_req_id, out_buf, out_cap, &sz, timeout_ms);
     if (out_len) *out_len = (uint64_t)sz;
     return rc;
 }
@@ -582,11 +569,11 @@ int32_t hemo_webview_recv_rpc_u64(
 // Tracked subclasses (verify 100% deterministic -dealloc, zero retain cycles)
 // ============================================================================
 
-@interface HemoTrackedWindow : NSWindow
+@interface LinetapTrackedWindow : NSWindow
 @property(nonatomic, strong, nullable) NSEvent *lastLeftMouseDownEvent;
 @end
 
-@implementation HemoTrackedWindow
+@implementation LinetapTrackedWindow
 - (void)sendEvent:(NSEvent *)event {
     if (event.type == NSEventTypeLeftMouseDown) {
         self.lastLeftMouseDownEvent = event;
@@ -601,21 +588,21 @@ int32_t hemo_webview_recv_rpc_u64(
 }
 @end
 
-@interface HemoTrackedWebView : WKWebView
+@interface LinetapTrackedWebView : WKWebView
 @end
 
-@implementation HemoTrackedWebView
+@implementation LinetapTrackedWebView
 - (void)dealloc {
     atomic_fetch_add(&g_webviews_deallocated, 1);
 }
 @end
 
 // Weak proxy breaks WKUserContentController's strong retain on its script handler.
-@interface HemoWeakScriptMessageHandler : NSObject <WKScriptMessageHandlerWithReply>
+@interface LinetapWeakScriptMessageHandler : NSObject <WKScriptMessageHandlerWithReply>
 @property(nonatomic, weak) id<WKScriptMessageHandlerWithReply> target;
 @end
 
-@implementation HemoWeakScriptMessageHandler
+@implementation LinetapWeakScriptMessageHandler
 - (instancetype)initWithTarget:(id<WKScriptMessageHandlerWithReply>)target {
     self = [super init];
     if (self) _target = target;
@@ -637,13 +624,13 @@ int32_t hemo_webview_recv_rpc_u64(
 @end
 
 // ============================================================================
-// WKURLSchemeHandler serving hemo://app/<path> from memory OR bundle/dev disk
+// WKURLSchemeHandler serving linetap://app/<path> from memory OR bundle/dev disk
 // ============================================================================
 
-@interface HemoSchemeHandler : NSObject <WKURLSchemeHandler>
+@interface LinetapSchemeHandler : NSObject <WKURLSchemeHandler>
 @end
 
-@implementation HemoSchemeHandler
+@implementation LinetapSchemeHandler
 
 - (void)webView:(WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask {
     (void)webView;
@@ -652,14 +639,14 @@ int32_t hemo_webview_recv_rpc_u64(
     if (![host isEqualToString:@"app"]) {
         NSError *err = [NSError errorWithDomain:NSURLErrorDomain
                                            code:NSURLErrorUnsupportedURL
-                                       userInfo:@{NSLocalizedDescriptionKey: @"Unsupported hemo:// host"}];
+                                       userInfo:@{NSLocalizedDescriptionKey: @"Unsupported linetap:// host"}];
         [urlSchemeTask didFailWithError:err];
         return;
     }
 
     NSString *rawPath = url.path.length > 0 ? url.path : @"/index.html";
     const char *utf8Path = rawPath.UTF8String;
-    char *norm = hemo_normalize_asset_path((const uint8_t *)utf8Path, strlen(utf8Path));
+    char *norm = linetap_normalize_asset_path((const uint8_t *)utf8Path, strlen(utf8Path));
     if (!norm) {
         NSError *err = [NSError errorWithDomain:NSURLErrorDomain
                                            code:NSURLErrorNoPermissionsToReadFile
@@ -673,7 +660,7 @@ int32_t hemo_webview_recv_rpc_u64(
 
     // 1. Check in-memory registered assets first.
     pthread_mutex_lock(&g_asset_mutex);
-    HemoAssetEntry *cur = g_assets_head;
+    LinetapAssetEntry *cur = g_assets_head;
     while (cur != NULL) {
         if (strcmp(cur->path, norm) == 0) {
             mimeStr = [NSString stringWithUTF8String:cur->mime];
@@ -691,7 +678,7 @@ int32_t hemo_webview_recv_rpc_u64(
 
     // 2. Fall back to Contents/Resources/web/ or ./web/dist/ with strict symlink-resolved root containment.
     if (!bodyData && normStr.length > 0) {
-        NSString *root = hemo_resolve_asset_root();
+        NSString *root = linetap_resolve_asset_root();
         if (root.length > 0) {
             NSString *resolvedRoot = root.stringByResolvingSymlinksInPath;
             NSString *rootPrefix = [resolvedRoot hasSuffix:@"/"]
@@ -706,7 +693,7 @@ int32_t hemo_webview_recv_rpc_u64(
             if (([cand isEqualToString:resolvedRoot] || [cand hasPrefix:rootPrefix]) &&
                 [fm fileExistsAtPath:cand isDirectory:&isDir] && !isDir) {
                 bodyData = [NSData dataWithContentsOfFile:cand];
-                mimeStr = hemo_mime_for_path(cand);
+                mimeStr = linetap_mime_for_path(cand);
             } else if (rel.pathExtension.length == 0 &&
                        [fm attributesOfItemAtPath:rawCand error:nil] == nil) {
                 // SPA fallback for extensionless client-side routes (never for escaping symlinks).
@@ -763,14 +750,14 @@ int32_t hemo_webview_recv_rpc_u64(
 // Forward declarations for Main Controller + Native Menu-Bar NSPopover
 // ============================================================================
 
-@class HemoWebViewController;
-@class HemoStatusPopoverController;
+@class LinetapWebViewController;
+@class LinetapStatusPopoverController;
 
-static HemoWebViewController *g_controller = nil;
+static LinetapWebViewController *g_controller = nil;
 
-static BOOL hemo_is_installed_in_applications(void) {
+static BOOL linetap_is_installed_in_applications(void) {
     NSBundle *bundle = NSBundle.mainBundle;
-    if (![bundle.bundleIdentifier isEqualToString:@"io.hemogoblin.app"]) return NO;
+    if (![bundle.bundleIdentifier isEqualToString:@"io.linetap.app"]) return NO;
     NSString *parent = bundle.bundlePath.stringByResolvingSymlinksInPath.stringByDeletingLastPathComponent;
     NSString *userApps = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"];
     return [parent isEqualToString:@"/Applications"] ||
@@ -783,8 +770,8 @@ static BOOL hemo_is_installed_in_applications(void) {
 // Fast Native Menu-Bar NSPopover (~15 MiB while WKWebView is closed)
 // ============================================================================
 
-@interface HemoPopoverContentController : NSViewController
-@property(nonatomic, weak) HemoStatusPopoverController *owner;
+@interface LinetapPopoverContentController : NSViewController
+@property(nonatomic, weak) LinetapStatusPopoverController *owner;
 @property(nonatomic, strong) NSDictionary *stateDict;
 @property(nonatomic, strong) NSStackView *rootStack;
 @property(nonatomic, strong) NSView *statusDot;
@@ -803,19 +790,19 @@ static BOOL hemo_is_installed_in_applications(void) {
 - (void)applyState:(NSDictionary *)dict;
 @end
 
-@interface HemoStatusPopoverController : NSObject <NSPopoverDelegate>
+@interface LinetapStatusPopoverController : NSObject <NSPopoverDelegate>
 @property(nonatomic, strong) NSStatusItem *statusItem;
 @property(nonatomic, strong) NSImage *normalIcon;
 @property(nonatomic, strong) NSImage *alertIcon;
 @property(nonatomic, strong) NSPopover *popover;
-@property(nonatomic, strong) HemoPopoverContentController *contentVC;
+@property(nonatomic, strong) LinetapPopoverContentController *contentVC;
 @property(nonatomic, strong) NSDictionary *latestState;
 - (void)install;
 - (void)updateFromJsonString:(NSString *)jsonStr;
 - (void)closePopover;
 @end
 
-@implementation HemoPopoverContentController
+@implementation LinetapPopoverContentController
 
 - (void)loadView {
     NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 320, 360)];
@@ -923,7 +910,7 @@ static BOOL hemo_is_installed_in_applications(void) {
     [stack addArrangedSubview:sep2];
     [sep2.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-28.0].active = YES;
 
-    // 7. Quick action row: Copy MCP URL + Open Hemogoblin
+    // 7. Quick action row: Copy MCP URL + Open Linetap
     NSStackView *actionsRow = [NSStackView stackViewWithViews:@[]];
     actionsRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     actionsRow.distribution = NSStackViewDistributionFillEqually;
@@ -934,7 +921,7 @@ static BOOL hemo_is_installed_in_applications(void) {
     copyBtn.controlSize = NSControlSizeRegular;
     self.urlCopyButton = copyBtn;
 
-    NSButton *openBtn = [NSButton buttonWithTitle:@"Open Hemogoblin" target:self action:@selector(onOpenWindow:)];
+    NSButton *openBtn = [NSButton buttonWithTitle:@"Open Linetap" target:self action:@selector(onOpenWindow:)];
     openBtn.bezelStyle = NSBezelStyleRounded;
     openBtn.keyEquivalent = @"\r";
     openBtn.controlSize = NSControlSizeRegular;
@@ -1152,7 +1139,7 @@ static BOOL hemo_is_installed_in_applications(void) {
     }
 
     // Open at Login status synced with SMAppService
-    int32_t loginSt = hemo_macos_open_at_login_status();
+    int32_t loginSt = linetap_macos_open_at_login_status();
     if (loginSt < 0) {
         self.loginSwitch.enabled = NO;
         self.loginSwitch.state = NSControlStateValueOff;
@@ -1170,7 +1157,7 @@ static BOOL hemo_is_installed_in_applications(void) {
     NSInteger idx = sender.indexOfSelectedItem;
     if (idx < 0 || idx >= (NSInteger)self.profileNames.count) return;
     NSString *pname = self.profileNames[(NSUInteger)idx];
-    hemo_rpc_enqueue_json_object(@{
+    linetap_rpc_enqueue_json_object(@{
         @"method": @"update_settings",
         @"params": @{@"default_profile": pname},
     });
@@ -1181,7 +1168,7 @@ static BOOL hemo_is_installed_in_applications(void) {
     if (idx < 0 || idx >= (NSInteger)self.serverIds.count) return;
     NSString *sid = self.serverIds[(NSUInteger)idx];
     BOOL enabled = (sender.state == NSControlStateValueOn);
-    hemo_rpc_enqueue_json_object(@{
+    linetap_rpc_enqueue_json_object(@{
         @"method": @"toggle_server",
         @"params": @{@"id": sid, @"enabled": @(enabled)},
     });
@@ -1195,21 +1182,21 @@ static BOOL hemo_is_installed_in_applications(void) {
     NSString *sid = [item[@"server_id"] isKindOfClass:[NSString class]] ? item[@"server_id"] : @"";
     [self.owner closePopover];
     if ([action isEqualToString:@"sign_in"] && sid.length > 0) {
-        hemo_rpc_enqueue_json_object(@{
+        linetap_rpc_enqueue_json_object(@{
             @"method": @"start_oauth",
             @"params": @{@"server_id": sid, @"open_browser": @YES},
         });
     } else if ([action isEqualToString:@"restart"] && sid.length > 0) {
-        hemo_rpc_enqueue_json_object(@{
+        linetap_rpc_enqueue_json_object(@{
             @"method": @"restart_server",
             @"params": @{@"id": sid},
         });
     } else {
-        hemo_webview_open();
+        linetap_webview_open();
         NSString *tab = [action isEqualToString:@"review_schema"] ? @"tools" : @"connections";
         NSString *navJson = [NSString stringWithFormat:@"{\"event\":\"navigate\",\"payload\":{\"tab\":\"%@\",\"action\":null}}", tab];
         NSData *d = [navJson dataUsingEncoding:NSUTF8StringEncoding];
-        if (d) hemo_webview_emit_event((const uint8_t *)d.bytes, d.length);
+        if (d) linetap_webview_emit_event((const uint8_t *)d.bytes, d.length);
     }
 }
 
@@ -1220,7 +1207,7 @@ static BOOL hemo_is_installed_in_applications(void) {
     [pb clearContents];
     [pb setString:self.mcpUrl forType:NSPasteboardTypeString];
     self.urlCopyButton.title = @"Copied ✓";
-    __weak HemoPopoverContentController *weakSelf = self;
+    __weak LinetapPopoverContentController *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)),
                    dispatch_get_main_queue(), ^{
         if (weakSelf) weakSelf.urlCopyButton.title = @"Copy MCP URL";
@@ -1230,20 +1217,20 @@ static BOOL hemo_is_installed_in_applications(void) {
 - (void)onOpenWindow:(id)sender {
     (void)sender;
     [self.owner closePopover];
-    hemo_webview_open();
+    linetap_webview_open();
 }
 
 - (void)onToggleLogin:(NSSwitch *)sender {
     BOOL enable = (sender.state == NSControlStateValueOn);
-    int32_t rc = hemo_macos_set_open_at_login(enable ? 1 : 0);
+    int32_t rc = linetap_macos_set_open_at_login(enable ? 1 : 0);
     if (self.stateDict) [self applyState:self.stateDict];
     if (rc < 0) {
-        int32_t cur = hemo_macos_open_at_login_status();
+        int32_t cur = linetap_macos_open_at_login_status();
         sender.state = (cur == 1 || cur == 2) ? NSControlStateValueOn : NSControlStateValueOff;
         return;
     }
     // Notify WebView Settings to stay in sync.
-    hemo_rpc_enqueue_json_object(@{
+    linetap_rpc_enqueue_json_object(@{
         @"method": @"update_settings",
         @"params": @{@"open_at_login": @(enable)},
     });
@@ -1252,25 +1239,25 @@ static BOOL hemo_is_installed_in_applications(void) {
 - (void)onQuit:(id)sender {
     (void)sender;
     [self.owner closePopover];
-    hemo_webview_stop();
+    linetap_webview_stop();
 }
 
 @end
 
-@implementation HemoStatusPopoverController
+@implementation LinetapStatusPopoverController
 
 - (void)install {
     if (self.statusItem) return;
     self.statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-    self.normalIcon = hemo_create_menubar_template_icon(NO);
-    self.alertIcon = hemo_create_menubar_template_icon(YES) ?: self.normalIcon;
+    self.normalIcon = linetap_create_menubar_template_icon(NO);
+    self.alertIcon = linetap_create_menubar_template_icon(YES) ?: self.normalIcon;
     self.statusItem.button.image = self.normalIcon;
-    [self.statusItem.button setAccessibilityLabel:@"Hemogoblin"];
+    [self.statusItem.button setAccessibilityLabel:@"Linetap"];
     self.statusItem.button.target = self;
     self.statusItem.button.action = @selector(togglePopover:);
     [self.statusItem.button sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp];
 
-    self.contentVC = [[HemoPopoverContentController alloc] init];
+    self.contentVC = [[LinetapPopoverContentController alloc] init];
     self.contentVC.owner = self;
 
     self.popover = [[NSPopover alloc] init];
@@ -1315,12 +1302,12 @@ static BOOL hemo_is_installed_in_applications(void) {
     NSInteger activeTools = [dict[@"active_tools"] integerValue];
     self.statusItem.button.image = (!listening || attention > 0) ? self.alertIcon : self.normalIcon;
     NSString *tip = !listening
-        ? @"Hemogoblin · Offline"
+        ? @"Linetap · Offline"
         : (attention > 0
-            ? [NSString stringWithFormat:@"Hemogoblin · Online · %ld %@ · %ld alert%@",
+            ? [NSString stringWithFormat:@"Linetap · Online · %ld %@ · %ld alert%@",
                 (long)activeTools, activeTools == 1 ? @"tool" : @"tools",
                 (long)attention, attention == 1 ? @"" : @"s"]
-            : [NSString stringWithFormat:@"Hemogoblin · Online · %ld %@",
+            : [NSString stringWithFormat:@"Linetap · Online · %ld %@",
                 (long)activeTools, activeTools == 1 ? @"tool" : @"tools"]);
     self.statusItem.button.toolTip = tip;
     [self.statusItem.button setAccessibilityValue:tip];
@@ -1336,16 +1323,16 @@ static BOOL hemo_is_installed_in_applications(void) {
 // Main controller owning window, WKWebView, pending replies, menus & popover
 // ============================================================================
 
-typedef void (^HemoReplyBlock)(id _Nullable result, NSString * _Nullable errorMessage);
+typedef void (^LinetapReplyBlock)(id _Nullable result, NSString * _Nullable errorMessage);
 
-@interface HemoWebViewController : NSObject
+@interface LinetapWebViewController : NSObject
     <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply>
 
-@property(nonatomic, strong, nullable) HemoTrackedWindow *window;
+@property(nonatomic, strong, nullable) LinetapTrackedWindow *window;
 @property(nonatomic, strong, nullable) NSVisualEffectView *visualEffectView;
-@property(nonatomic, strong, nullable) HemoTrackedWebView *webView;
-@property(nonatomic, strong, nullable) HemoStatusPopoverController *statusPopover;
-@property(nonatomic, strong) NSMutableDictionary<NSNumber *, HemoReplyBlock> *pendingReplies;
+@property(nonatomic, strong, nullable) LinetapTrackedWebView *webView;
+@property(nonatomic, strong, nullable) LinetapStatusPopoverController *statusPopover;
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, LinetapReplyBlock> *pendingReplies;
 @property(nonatomic, strong) NSMutableArray<NSString *> *earlyEvents;
 @property(nonatomic, copy, nullable) NSString *allowedDevOrigin;
 @property(nonatomic) uint64_t generation;
@@ -1366,7 +1353,7 @@ typedef void (^HemoReplyBlock)(id _Nullable result, NSString * _Nullable errorMe
 - (void)installMainMenu;
 - (void)applyCurrentAppearance;
 - (void)applyDockPolicy;
-- (void)openWithConfig:(HemoWebViewConfig)cfg;
+- (void)openWithConfig:(LinetapWebViewConfig)cfg;
 - (void)closeWindowAndTeardown;
 - (void)deliverReply:(uint64_t)reqId ok:(BOOL)ok payloadData:(nullable NSData *)data;
 - (void)emitEventString:(NSString *)rawPayload;
@@ -1375,7 +1362,7 @@ typedef void (^HemoReplyBlock)(id _Nullable result, NSString * _Nullable errorMe
 - (void)quitApp:(nullable id)sender;
 @end
 
-static NSColor *hemo_color_from_rgba(uint32_t rgba) {
+static NSColor *linetap_color_from_rgba(uint32_t rgba) {
     if (rgba == 0) rgba = 0x0C0D0FFFu;
     CGFloat r = (CGFloat)((rgba >> 24) & 0xFFu) / 255.0;
     CGFloat g = (CGFloat)((rgba >> 16) & 0xFFu) / 255.0;
@@ -1384,7 +1371,7 @@ static NSColor *hemo_color_from_rgba(uint32_t rgba) {
     return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
 }
 
-static NSString *hemo_origin_of_url(NSURL *url) {
+static NSString *linetap_origin_of_url(NSURL *url) {
     if (!url || !url.scheme || !url.host) return nil;
     NSString *scheme = url.scheme.lowercaseString;
     NSString *host = url.host.lowercaseString;
@@ -1394,7 +1381,7 @@ static NSString *hemo_origin_of_url(NSURL *url) {
     return [NSString stringWithFormat:@"%@://%@", scheme, host];
 }
 
-static NSString *hemo_json_string_literal(NSString *raw) {
+static NSString *linetap_json_string_literal(NSString *raw) {
     NSError *err = nil;
     NSData *encoded = [NSJSONSerialization dataWithJSONObject:@[raw ?: @""] options:0 error:&err];
     if (!encoded || encoded.length < 2) {
@@ -1408,7 +1395,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     return inner;
 }
 
-@implementation HemoWebViewController
+@implementation LinetapWebViewController
 
 - (instancetype)init {
     self = [super init];
@@ -1425,9 +1412,9 @@ static NSString *hemo_json_string_literal(NSString *raw) {
 
     // 1. Application menu (About, Settings Cmd+,, Hide, Quit Cmd+Q)
     NSMenuItem *appMenuItem = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
-    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Hemogoblin"];
+    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Linetap"];
 
-    NSMenuItem *aboutItem = [[NSMenuItem alloc] initWithTitle:@"About Hemogoblin"
+    NSMenuItem *aboutItem = [[NSMenuItem alloc] initWithTitle:@"About Linetap"
                                                        action:@selector(orderFrontStandardAboutPanel:)
                                                 keyEquivalent:@""];
     [appMenu addItem:aboutItem];
@@ -1441,7 +1428,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     [appMenu addItem:settingsItem];
     [appMenu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *hideItem = [[NSMenuItem alloc] initWithTitle:@"Hide Hemogoblin"
+    NSMenuItem *hideItem = [[NSMenuItem alloc] initWithTitle:@"Hide Linetap"
                                                       action:@selector(hide:)
                                                keyEquivalent:@"h"];
     hideItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
@@ -1458,7 +1445,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
                                          keyEquivalent:@""]];
     [appMenu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit Hemogoblin"
+    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit Linetap"
                                                       action:@selector(quitApp:)
                                                keyEquivalent:@"q"];
     quitItem.target = self;
@@ -1563,18 +1550,18 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     NSColor *bg = nil;
     if (mode == 1) {
         app = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-        bg = hemo_color_from_rgba(0x0C0D0FFFu);
+        bg = linetap_color_from_rgba(0x0C0D0FFFu);
     } else if (mode == 2) {
         app = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
-        bg = hemo_color_from_rgba(0xFFFFFFFEu);
+        bg = linetap_color_from_rgba(0xFFFFFFFEu);
     } else {
         app = nil; // Follow macOS System appearance
         NSAppearanceName best = [NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[
             NSAppearanceNameDarkAqua, NSAppearanceNameAqua
         ]];
         bg = [best isEqualToString:NSAppearanceNameAqua]
-            ? hemo_color_from_rgba(0xFFFFFFFEu)
-            : hemo_color_from_rgba(0x0C0D0FFFu);
+            ? linetap_color_from_rgba(0xFFFFFFFEu)
+            : linetap_color_from_rgba(0x0C0D0FFFu);
     }
     NSApp.appearance = app;
     if (self.window) {
@@ -1600,7 +1587,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
 - (void)openSettings:(nullable id)sender {
     (void)sender;
     if (!self.window) {
-        HemoWebViewConfig cfg = hemo_webview_default_config();
+        LinetapWebViewConfig cfg = linetap_webview_default_config();
         [self openWithConfig:cfg];
     } else {
         [self.window makeKeyAndOrderFront:nil];
@@ -1613,7 +1600,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     (void)event;
     (void)reply;
     if (!self.window) {
-        HemoWebViewConfig cfg = hemo_webview_default_config();
+        LinetapWebViewConfig cfg = linetap_webview_default_config();
         [self openWithConfig:cfg];
     } else {
         if (self.window.miniaturized) [self.window deminiaturize:nil];
@@ -1625,7 +1612,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     (void)sender;
     if (!flag || !self.window) {
-        HemoWebViewConfig cfg = hemo_webview_default_config();
+        LinetapWebViewConfig cfg = linetap_webview_default_config();
         [self openWithConfig:cfg];
     } else {
         [self.window makeKeyAndOrderFront:nil];
@@ -1644,7 +1631,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     }
 }
 
-- (void)openWithConfig:(HemoWebViewConfig)cfg {
+- (void)openWithConfig:(LinetapWebViewConfig)cfg {
     [self installMainMenu];
 
     // Ensure Dock icon is visible when main window is open.
@@ -1664,7 +1651,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     self.pageFinished = NO;
     self.loadBlankOnClose = cfg.load_blank_on_close;
     [self.earlyEvents removeAllObjects];
-    self.openStartMs = hemo_now_ms();
+    self.openStartMs = linetap_now_ms();
     self.lastOpenToCommitMs = 0.0;
     self.lastOpenToFinishMs = 0.0;
 
@@ -1681,14 +1668,14 @@ static NSString *hemo_json_string_literal(NSString *raw) {
         NSWindowStyleMaskFullSizeContentView;
 
     NSRect frame = NSMakeRect(0.0, 0.0, w, h);
-    HemoTrackedWindow *window = [[HemoTrackedWindow alloc] initWithContentRect:frame
+    LinetapTrackedWindow *window = [[LinetapTrackedWindow alloc] initWithContentRect:frame
                                                                      styleMask:style
                                                                        backing:NSBackingStoreBuffered
                                                                          defer:NO];
     atomic_fetch_add(&g_windows_created, 1);
 
-    NSColor *bgColor = hemo_color_from_rgba(cfg.bg_rgba);
-    window.title = cfg.title ? [NSString stringWithUTF8String:cfg.title] : @"Hemogoblin";
+    NSColor *bgColor = linetap_color_from_rgba(cfg.bg_rgba);
+    window.title = cfg.title ? [NSString stringWithUTF8String:cfg.title] : @"Linetap";
     window.titleVisibility = NSWindowTitleHidden;
     window.titlebarAppearsTransparent = YES;
     window.movableByWindowBackground = NO;
@@ -1698,15 +1685,15 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     window.delegate = self;
 
     // Remember user's last window geometry across closes and launches.
-    BOOL restoredFrame = [window setFrameUsingName:@"HemogoblinMainWindow"];
-    [window setFrameAutosaveName:@"HemogoblinMainWindow"];
+    BOOL restoredFrame = [window setFrameUsingName:@"LinetapMainWindow"];
+    [window setFrameAutosaveName:@"LinetapMainWindow"];
 
     int32_t appMode = atomic_load(&g_appearance_mode);
     if (appMode == 1) {
         window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     } else if (appMode == 2) {
         window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
-        bgColor = hemo_color_from_rgba(0xFFFFFFFEu);
+        bgColor = linetap_color_from_rgba(0xFFFFFFFEu);
         window.backgroundColor = bgColor;
     } else if (!cfg.follow_system_appearance) {
         window.appearance = [NSAppearance appearanceNamed:
@@ -1720,29 +1707,29 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     WKWebViewConfiguration *wvConfig = [[WKWebViewConfiguration alloc] init];
     wvConfig.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
 
-    NSString *devURLStr = hemo_resolve_dev_url();
-    const char *dbgEnv = getenv("HEMOGOBLIN_DEBUG");
+    NSString *devURLStr = linetap_resolve_dev_url();
+    const char *dbgEnv = getenv("LINETAP_DEBUG");
     BOOL debugOn = (dbgEnv != NULL && strcmp(dbgEnv, "1") == 0);
 
     WKUserContentController *ucc = [[WKUserContentController alloc] init];
-    HemoWeakScriptMessageHandler *weakHandler = [[HemoWeakScriptMessageHandler alloc] initWithTarget:self];
+    LinetapWeakScriptMessageHandler *weakHandler = [[LinetapWeakScriptMessageHandler alloc] initWithTarget:self];
     [ucc addScriptMessageHandlerWithReply:weakHandler
                              contentWorld:WKContentWorld.pageWorld
-                                     name:@"hemo"];
+                                     name:@"linetap"];
     [ucc addScriptMessageHandlerWithReply:weakHandler
                              contentWorld:WKContentWorld.pageWorld
-                                     name:@"hemoWindow"];
+                                     name:@"linetapWindow"];
     if (debugOn) {
         [ucc addScriptMessageHandlerWithReply:weakHandler
                                  contentWorld:WKContentWorld.pageWorld
-                                         name:@"hemoLog"];
+                                         name:@"linetapLog"];
         NSString *logScriptSrc = @"(function(){"
-            "if(window.__hemoLogInstalled)return;window.__hemoLogInstalled=true;"
+            "if(window.__linetapLogInstalled)return;window.__linetapLogInstalled=true;"
             "function fmt(a){var o=[];for(var i=0;i<a.length;i++){var v=a[i];"
             "if(typeof v==='string'){o.push(v);}else if(v instanceof Error){o.push(v.stack||v.message||String(v));}"
             "else{try{o.push(JSON.stringify(v));}catch(_){o.push(String(v));}}}"
             "return o.join(' ').replace(/\\r?\\n/g,'\\\\n').slice(0,1000);}"
-            "function send(lvl,msg){try{window.webkit.messageHandlers.hemoLog.postMessage(lvl+': '+msg).catch(function(){});}catch(_){}}"
+            "function send(lvl,msg){try{window.webkit.messageHandlers.linetapLog.postMessage(lvl+': '+msg).catch(function(){});}catch(_){}}"
             "['log','info','warn','error'].forEach(function(lvl){"
             "var orig=console[lvl];console[lvl]=function(){send(lvl,fmt(arguments));if(orig)return orig.apply(console,arguments);};});"
             "window.addEventListener('error',function(e){send('uncaught',(e.message||'')+' @'+(e.filename||'')+':'+(e.lineno||0));});"
@@ -1755,11 +1742,11 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     }
     wvConfig.userContentController = ucc;
 
-    HemoSchemeHandler *schemeHandler = [[HemoSchemeHandler alloc] init];
-    [wvConfig setURLSchemeHandler:schemeHandler forURLScheme:@"hemo"];
+    LinetapSchemeHandler *schemeHandler = [[LinetapSchemeHandler alloc] init];
+    [wvConfig setURLSchemeHandler:schemeHandler forURLScheme:@"linetap"];
 
     NSRect contentBounds = window.contentView.bounds;
-    HemoTrackedWebView *webView = [[HemoTrackedWebView alloc] initWithFrame:contentBounds
+    LinetapTrackedWebView *webView = [[LinetapTrackedWebView alloc] initWithFrame:contentBounds
                                                              configuration:wvConfig];
     atomic_fetch_add(&g_webviews_created, 1);
 
@@ -1772,7 +1759,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
         webView.inspectable = (cfg.inspectable || devURLStr != nil || debugOn);
     }
     if (debugOn) {
-        fprintf(stderr, "[hemo-webview] createWindowAndWebView inspectable=%d\n",
+        fprintf(stderr, "[linetap-webview] createWindowAndWebView inspectable=%d\n",
                 (cfg.inspectable || devURLStr != nil || debugOn) ? 1 : 0);
         fflush(stderr);
     }
@@ -1788,7 +1775,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
             id val = [webView valueForKey:@"drawsBackground"];
             self.drawsBgReadbackFalse = ([val isKindOfClass:[NSNumber class]] && ![val boolValue]);
         } @catch (NSException *ex) {
-            fprintf(stderr, "[hemo-webview] KVC drawsBackground exception: %s: %s\n",
+            fprintf(stderr, "[linetap-webview] KVC drawsBackground exception: %s: %s\n",
                     ex.name.UTF8String, ex.reason.UTF8String);
         }
     }
@@ -1827,18 +1814,18 @@ static NSString *hemo_json_string_literal(NSString *raw) {
 
     if (devURLStr != nil) {
         NSURL *devURL = [NSURL URLWithString:devURLStr];
-        self.allowedDevOrigin = hemo_origin_of_url(devURL);
+        self.allowedDevOrigin = linetap_origin_of_url(devURL);
         [webView loadRequest:[NSURLRequest requestWithURL:devURL]];
     } else {
         self.allowedDevOrigin = nil;
-        NSURL *appURL = [NSURL URLWithString:@"hemo://app/index.html"];
+        NSURL *appURL = [NSURL URLWithString:@"linetap://app/index.html"];
         [webView loadRequest:[NSURLRequest requestWithURL:appURL]];
     }
 
-    __weak HemoWebViewController *weakSelf = self;
+    __weak LinetapWebViewController *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)),
                    dispatch_get_main_queue(), ^{
-        HemoWebViewController *strongSelf = weakSelf;
+        LinetapWebViewController *strongSelf = weakSelf;
         if (!strongSelf || strongSelf.generation != currentGen || !strongSelf.webView) return;
         if (strongSelf.webView.alphaValue < 1.0) {
             strongSelf.webView.alphaValue = 1.0;
@@ -1848,16 +1835,16 @@ static NSString *hemo_json_string_literal(NSString *raw) {
 
 - (void)failAllPendingReplies:(NSString *)reason {
     if (self.pendingReplies.count == 0) return;
-    NSArray<HemoReplyBlock> *blocks = [self.pendingReplies.allValues copy];
+    NSArray<LinetapReplyBlock> *blocks = [self.pendingReplies.allValues copy];
     [self.pendingReplies removeAllObjects];
-    for (HemoReplyBlock block in blocks) {
+    for (LinetapReplyBlock block in blocks) {
         atomic_fetch_add(&g_rpcs_aborted, 1);
         block(nil, reason);
     }
 }
 
 - (void)teardownWebViewOnly {
-    HemoTrackedWebView *wv = self.webView;
+    LinetapTrackedWebView *wv = self.webView;
     self.webView = nil;
     self.pageFinished = NO;
     self.allowedDevOrigin = nil;
@@ -1873,9 +1860,9 @@ static NSString *hemo_json_string_literal(NSString *raw) {
             [wv loadHTMLString:@"" baseURL:nil];
         }
         WKUserContentController *ucc = wv.configuration.userContentController;
-        [ucc removeScriptMessageHandlerForName:@"hemo" contentWorld:WKContentWorld.pageWorld];
-        [ucc removeScriptMessageHandlerForName:@"hemoWindow" contentWorld:WKContentWorld.pageWorld];
-        [ucc removeScriptMessageHandlerForName:@"hemoLog" contentWorld:WKContentWorld.pageWorld];
+        [ucc removeScriptMessageHandlerForName:@"linetap" contentWorld:WKContentWorld.pageWorld];
+        [ucc removeScriptMessageHandlerForName:@"linetapWindow" contentWorld:WKContentWorld.pageWorld];
+        [ucc removeScriptMessageHandlerForName:@"linetapLog" contentWorld:WKContentWorld.pageWorld];
         [ucc removeAllScriptMessageHandlers];
         [ucc removeAllUserScripts];
         wv.navigationDelegate = nil;
@@ -1903,7 +1890,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
         [vev removeFromSuperview];
         vev = nil;
 
-        HemoTrackedWindow *win = self.window;
+        LinetapTrackedWindow *win = self.window;
         self.window = nil;
         if (win) {
             win.lastLeftMouseDownEvent = nil;
@@ -1943,7 +1930,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
         [vev removeFromSuperview];
         vev = nil;
 
-        HemoTrackedWindow *win = self.window;
+        LinetapTrackedWindow *win = self.window;
         self.window = nil;
         if (win) {
             win.lastLeftMouseDownEvent = nil;
@@ -1973,7 +1960,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
         return;
     }
     NSString *scheme = url.scheme.lowercaseString;
-    if ([scheme isEqualToString:@"hemo"] && [url.host.lowercaseString isEqualToString:@"app"]) {
+    if ([scheme isEqualToString:@"linetap"] && [url.host.lowercaseString isEqualToString:@"app"]) {
         decisionHandler(WKNavigationActionPolicyAllow);
         return;
     }
@@ -1982,7 +1969,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
         return;
     }
     if (self.allowedDevOrigin != nil) {
-        NSString *origin = hemo_origin_of_url(url);
+        NSString *origin = linetap_origin_of_url(url);
         if (origin != nil && [origin isEqualToString:self.allowedDevOrigin]) {
             decisionHandler(WKNavigationActionPolicyAllow);
             return;
@@ -1998,19 +1985,19 @@ static NSString *hemo_json_string_literal(NSString *raw) {
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
     (void)navigation;
     if (webView != self.webView) return;
-    self.lastOpenToCommitMs = hemo_now_ms() - self.openStartMs;
+    self.lastOpenToCommitMs = linetap_now_ms() - self.openStartMs;
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     (void)navigation;
     if (webView != self.webView) return;
-    self.lastOpenToFinishMs = hemo_now_ms() - self.openStartMs;
+    self.lastOpenToFinishMs = linetap_now_ms() - self.openStartMs;
     self.pageFinished = YES;
     webView.alphaValue = 1.0;
 
-    const char *dbgEnv = getenv("HEMOGOBLIN_DEBUG");
+    const char *dbgEnv = getenv("LINETAP_DEBUG");
     if (dbgEnv != NULL && strcmp(dbgEnv, "1") == 0) {
-        fprintf(stderr, "[hemo-webview] didFinishNavigation %.1fms\n", self.lastOpenToFinishMs);
+        fprintf(stderr, "[linetap-webview] didFinishNavigation %.1fms\n", self.lastOpenToFinishMs);
         fflush(stderr);
     }
 
@@ -2029,7 +2016,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     (void)navigation;
     if (webView != self.webView) return;
     if (error.code != NSURLErrorCancelled) {
-        fprintf(stderr, "[hemo-webview] provisional navigation failed: %s\n",
+        fprintf(stderr, "[linetap-webview] provisional navigation failed: %s\n",
                 error.localizedDescription.UTF8String);
     }
     webView.alphaValue = 1.0;
@@ -2067,16 +2054,16 @@ static NSString *hemo_json_string_literal(NSString *raw) {
         return;
     }
 
-    if ([message.name isEqualToString:@"hemoWindow"]) {
+    if ([message.name isEqualToString:@"linetapWindow"]) {
         NSString *action = [message.body isKindOfClass:[NSString class]]
             ? (NSString *)message.body
             : @"";
         // Resolve the WebKit reply immediately before AppKit enters a modal drag loop.
         replyHandler(@YES, nil);
 
-        const char *dbgEnv = getenv("HEMOGOBLIN_DEBUG");
+        const char *dbgEnv = getenv("LINETAP_DEBUG");
         BOOL debugOn = (dbgEnv != NULL && strcmp(dbgEnv, "1") == 0);
-        HemoTrackedWindow *win = self.window;
+        LinetapTrackedWindow *win = self.window;
         if (!win) return;
 
         if ([action isEqualToString:@"drag"]) {
@@ -2087,7 +2074,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
                 downEv.clickCount == 1 &&
                 ([NSEvent pressedMouseButtons] & 1) != 0) {
                 if (debugOn) {
-                    fprintf(stderr, "[hemo-webview] window drag\n");
+                    fprintf(stderr, "[linetap-webview] window drag\n");
                     fflush(stderr);
                 }
                 [win performWindowDragWithEvent:downEv];
@@ -2096,7 +2083,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
             win.lastLeftMouseDownEvent = nil;
             NSString *dblAction = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleActionOnDoubleClick"];
             if (debugOn) {
-                fprintf(stderr, "[hemo-webview] window dblclick action=%s\n",
+                fprintf(stderr, "[linetap-webview] window dblclick action=%s\n",
                         (dblAction ?: @"Maximize").UTF8String);
                 fflush(stderr);
             }
@@ -2109,11 +2096,11 @@ static NSString *hemo_json_string_literal(NSString *raw) {
         return;
     }
 
-    if ([message.name isEqualToString:@"hemoLog"]) {
+    if ([message.name isEqualToString:@"linetapLog"]) {
         NSString *line = [message.body isKindOfClass:[NSString class]]
             ? (NSString *)message.body
             : [NSString stringWithFormat:@"%@", message.body ?: @""];
-        fprintf(stderr, "[hemo-js] %s\n", line.UTF8String);
+        fprintf(stderr, "[linetap-js] %s\n", line.UTF8String);
         fflush(stderr);
         replyHandler(@YES, nil);
         return;
@@ -2137,7 +2124,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
         payloadData = [@"null" dataUsingEncoding:NSUTF8StringEncoding];
     }
 
-    uint64_t reqId = hemo_rpc_enqueue((const uint8_t *)payloadData.bytes, payloadData.length);
+    uint64_t reqId = linetap_rpc_enqueue((const uint8_t *)payloadData.bytes, payloadData.length);
     if (reqId == 0) {
         replyHandler(nil, @"rpc_queue_full_or_shutdown");
         return;
@@ -2148,7 +2135,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
 
 - (void)deliverReply:(uint64_t)reqId ok:(BOOL)ok payloadData:(nullable NSData *)data {
     NSNumber *key = @(reqId);
-    HemoReplyBlock block = self.pendingReplies[key];
+    LinetapReplyBlock block = self.pendingReplies[key];
     if (!block) return; // Internal popover RPC or already aborted on window close.
     [self.pendingReplies removeObjectForKey:key];
     atomic_fetch_add(&g_rpcs_replied, 1);
@@ -2186,18 +2173,18 @@ static NSString *hemo_json_string_literal(NSString *raw) {
         }
         return;
     }
-    NSString *literal = hemo_json_string_literal(rawPayload);
+    NSString *literal = linetap_json_string_literal(rawPayload);
     NSString *js = [NSString stringWithFormat:
-        @"(function(r){if(typeof window.__hemoEmit==='function'){try{window.__hemoEmit(JSON.parse(r));}catch(_){window.__hemoEmit(r);}}})(%@);",
+        @"(function(r){if(typeof window.__linetapEmit==='function'){try{window.__linetapEmit(JSON.parse(r));}catch(_){window.__linetapEmit(r);}}})(%@);",
         literal];
     atomic_fetch_add(&g_events_emitted, 1);
     [self.webView evaluateJavaScript:js completionHandler:^(id _Nullable result, NSError * _Nullable error) {
         (void)result;
         if (error != nil) {
             atomic_fetch_add(&g_events_js_errors, 1);
-            const char *dbgEnv = getenv("HEMOGOBLIN_DEBUG");
+            const char *dbgEnv = getenv("LINETAP_DEBUG");
             if (dbgEnv != NULL && strcmp(dbgEnv, "1") == 0) {
-                fprintf(stderr, "[hemo-webview] evaluateJavaScript error: %s\n",
+                fprintf(stderr, "[linetap-webview] evaluateJavaScript error: %s\n",
                         error.localizedDescription.UTF8String);
                 fflush(stderr);
             }
@@ -2210,9 +2197,9 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     [self.webView evaluateJavaScript:script completionHandler:^(id _Nullable result, NSError * _Nullable error) {
         (void)result;
         if (error != nil) {
-            const char *dbgEnv = getenv("HEMOGOBLIN_DEBUG");
+            const char *dbgEnv = getenv("LINETAP_DEBUG");
             if (dbgEnv != NULL && strcmp(dbgEnv, "1") == 0) {
-                fprintf(stderr, "[hemo-webview] evaluateJavaScript error: %s\n",
+                fprintf(stderr, "[linetap-webview] evaluateJavaScript error: %s\n",
                         error.localizedDescription.UTF8String);
                 fflush(stderr);
             }
@@ -2229,7 +2216,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
     atomic_store(&g_quit_requested, 1);
     [self.statusPopover closePopover];
     [self closeWindowAndTeardown];
-    hemo_rpc_signal_shutdown();
+    linetap_rpc_signal_shutdown();
     [NSApp stop:nil];
     NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
                                        location:NSZeroPoint
@@ -2255,7 +2242,7 @@ static NSString *hemo_json_string_literal(NSString *raw) {
 // Public C ABI
 // ============================================================================
 
-static void hemo_on_main_sync(dispatch_block_t block) {
+static void linetap_on_main_sync(dispatch_block_t block) {
     if ([NSThread isMainThread]) {
         block();
     } else {
@@ -2263,10 +2250,10 @@ static void hemo_on_main_sync(dispatch_block_t block) {
     }
 }
 
-HemoWebViewConfig hemo_webview_default_config(void) {
+LinetapWebViewConfig linetap_webview_default_config(void) {
     int32_t mode = atomic_load(&g_appearance_mode);
-    HemoWebViewConfig cfg = {
-        .title = "Hemogoblin",
+    LinetapWebViewConfig cfg = {
+        .title = "Linetap",
         .width = 1120.0,
         .height = 740.0,
         .min_width = 760.0,
@@ -2283,17 +2270,17 @@ HemoWebViewConfig hemo_webview_default_config(void) {
     return cfg;
 }
 
-int32_t hemo_webview_abi_version(void) {
-    return HEMO_WEBVIEW_ABI_VERSION;
+int32_t linetap_webview_abi_version(void) {
+    return LINETAP_WEBVIEW_ABI_VERSION;
 }
 
-int32_t hemo_webview_init(void) {
+int32_t linetap_webview_init(void) {
     @autoreleasepool {
-        hemo_on_main_sync(^{
+        linetap_on_main_sync(^{
             [NSApplication sharedApplication];
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
             if (!g_controller) {
-                g_controller = [[HemoWebViewController alloc] init];
+                g_controller = [[LinetapWebViewController alloc] init];
             }
             NSApp.delegate = g_controller;
             [g_controller installMainMenu];
@@ -2302,14 +2289,14 @@ int32_t hemo_webview_init(void) {
                     andSelector:@selector(handleReopenEvent:reply:)
                   forEventClass:kCoreEventClass
                      andEventID:kAEReopenApplication];
-            hemo_rpc_reset_queue();
+            linetap_rpc_reset_queue();
             atomic_store(&g_quit_requested, 0);
         });
         return 0;
     }
 }
 
-int32_t hemo_webview_set_appearance(const uint8_t *mode, size_t mode_len) {
+int32_t linetap_webview_set_appearance(const uint8_t *mode, size_t mode_len) {
     if (mode == NULL || mode_len == 0) return -1;
     @autoreleasepool {
         NSString *s = [[[NSString alloc] initWithBytes:mode length:mode_len encoding:NSUTF8StringEncoding]
@@ -2334,7 +2321,7 @@ int32_t hemo_webview_set_appearance(const uint8_t *mode, size_t mode_len) {
     }
 }
 
-int32_t hemo_webview_set_hide_dock_when_closed(int32_t enabled) {
+int32_t linetap_webview_set_hide_dock_when_closed(int32_t enabled) {
     atomic_store(&g_hide_dock_when_closed, enabled != 0 ? 1 : 0);
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
@@ -2344,17 +2331,17 @@ int32_t hemo_webview_set_hide_dock_when_closed(int32_t enabled) {
     return 0;
 }
 
-int32_t hemo_webview_install_status_popover(void) {
+int32_t linetap_webview_install_status_popover(void) {
     @autoreleasepool {
-        hemo_on_main_sync(^{
+        linetap_on_main_sync(^{
             if (!g_controller) {
                 [NSApplication sharedApplication];
-                g_controller = [[HemoWebViewController alloc] init];
+                g_controller = [[LinetapWebViewController alloc] init];
                 NSApp.delegate = g_controller;
                 [g_controller installMainMenu];
             }
             if (!g_controller.statusPopover) {
-                g_controller.statusPopover = [[HemoStatusPopoverController alloc] init];
+                g_controller.statusPopover = [[LinetapStatusPopoverController alloc] init];
             }
             [g_controller.statusPopover install];
         });
@@ -2362,7 +2349,7 @@ int32_t hemo_webview_install_status_popover(void) {
     }
 }
 
-int32_t hemo_webview_update_popover(const uint8_t *json, size_t len) {
+int32_t linetap_webview_update_popover(const uint8_t *json, size_t len) {
     if (json == NULL || len == 0) return -1;
     @autoreleasepool {
         NSString *str = [[NSString alloc] initWithBytes:json length:len encoding:NSUTF8StringEncoding];
@@ -2376,21 +2363,21 @@ int32_t hemo_webview_update_popover(const uint8_t *json, size_t len) {
     }
 }
 
-int32_t hemo_webview_was_login_launch(void) {
+int32_t linetap_webview_was_login_launch(void) {
     return atomic_load(&g_login_launch);
 }
 
-int32_t hemo_webview_open_with_config(const HemoWebViewConfig *cfg) {
-    HemoWebViewConfig copy = cfg ? *cfg : hemo_webview_default_config();
+int32_t linetap_webview_open_with_config(const LinetapWebViewConfig *cfg) {
+    LinetapWebViewConfig copy = cfg ? *cfg : linetap_webview_default_config();
     char *titleCopy = copy.title ? strdup(copy.title) : NULL;
     copy.title = titleCopy;
 
     @autoreleasepool {
-        hemo_on_main_sync(^{
+        linetap_on_main_sync(^{
             if (!g_controller) {
                 [NSApplication sharedApplication];
                 [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-                g_controller = [[HemoWebViewController alloc] init];
+                g_controller = [[LinetapWebViewController alloc] init];
                 NSApp.delegate = g_controller;
             }
             [g_controller openWithConfig:copy];
@@ -2400,40 +2387,40 @@ int32_t hemo_webview_open_with_config(const HemoWebViewConfig *cfg) {
     return 0;
 }
 
-int32_t hemo_webview_open(void) {
-    HemoWebViewConfig cfg = hemo_webview_default_config();
-    return hemo_webview_open_with_config(&cfg);
+int32_t linetap_webview_open(void) {
+    LinetapWebViewConfig cfg = linetap_webview_default_config();
+    return linetap_webview_open_with_config(&cfg);
 }
 
-int32_t hemo_webview_close(void) {
+int32_t linetap_webview_close(void) {
     @autoreleasepool {
-        hemo_on_main_sync(^{
+        linetap_on_main_sync(^{
             [g_controller closeWindowAndTeardown];
         });
         return 0;
     }
 }
 
-int32_t hemo_webview_is_open(void) {
+int32_t linetap_webview_is_open(void) {
     return atomic_load(&g_window_open);
 }
 
-int32_t hemo_webview_quit_requested(void) {
+int32_t linetap_webview_quit_requested(void) {
     return atomic_load(&g_quit_requested);
 }
 
-void hemo_webview_run(void) {
+void linetap_webview_run(void) {
     @autoreleasepool {
         if (!g_controller) {
-            hemo_webview_init();
+            linetap_webview_init();
         }
         [NSApp run];
     }
 }
 
-void hemo_webview_stop(void) {
+void linetap_webview_stop(void) {
     atomic_store(&g_quit_requested, 1);
-    hemo_rpc_signal_shutdown();
+    linetap_rpc_signal_shutdown();
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
             [g_controller quitApp:nil];
@@ -2441,7 +2428,7 @@ void hemo_webview_stop(void) {
     });
 }
 
-int32_t hemo_webview_reply_rpc(
+int32_t linetap_webview_reply_rpc(
     uint64_t req_id,
     int32_t ok,
     const uint8_t *payload,
@@ -2462,7 +2449,7 @@ int32_t hemo_webview_reply_rpc(
     }
 }
 
-int32_t hemo_webview_emit_event(const uint8_t *json, size_t len) {
+int32_t linetap_webview_emit_event(const uint8_t *json, size_t len) {
     if (json == NULL || len == 0) return -1;
     if (!atomic_load(&g_window_open)) return -1;
     @autoreleasepool {
@@ -2479,7 +2466,7 @@ int32_t hemo_webview_emit_event(const uint8_t *json, size_t len) {
     }
 }
 
-int32_t hemo_webview_eval_js(const uint8_t *js, size_t len) {
+int32_t linetap_webview_eval_js(const uint8_t *js, size_t len) {
     if (js == NULL || len == 0) return -1;
     if (!atomic_load(&g_window_open)) return -1;
     @autoreleasepool {
@@ -2496,7 +2483,7 @@ int32_t hemo_webview_eval_js(const uint8_t *js, size_t len) {
     }
 }
 
-void hemo_webview_get_diagnostics(HemoWebViewDiagnostics *out_diag) {
+void linetap_webview_get_diagnostics(LinetapWebViewDiagnostics *out_diag) {
     if (!out_diag) return;
     memset(out_diag, 0, sizeof(*out_diag));
     out_diag->windows_created = atomic_load(&g_windows_created);
@@ -2510,7 +2497,7 @@ void hemo_webview_get_diagnostics(HemoWebViewDiagnostics *out_diag) {
     out_diag->events_emitted = atomic_load(&g_events_emitted);
     out_diag->events_js_errors = atomic_load(&g_events_js_errors);
 
-    hemo_on_main_sync(^{
+    linetap_on_main_sync(^{
         if (!g_controller) return;
         out_diag->draws_background_kvc_attempted = g_controller.drawsBgKvcAttempted;
         out_diag->draws_background_kvc_succeeded = g_controller.drawsBgKvcSucceeded;
@@ -2523,19 +2510,19 @@ void hemo_webview_get_diagnostics(HemoWebViewDiagnostics *out_diag) {
     });
 }
 
-static bool hemo_menu_has_action(NSMenu *menu, SEL action) {
+static bool linetap_menu_has_action(NSMenu *menu, SEL action) {
     if (!menu) return NO;
     for (NSMenuItem *item in menu.itemArray) {
         if (item.action == action) return YES;
-        if (item.submenu && hemo_menu_has_action(item.submenu, action)) return YES;
+        if (item.submenu && linetap_menu_has_action(item.submenu, action)) return YES;
     }
     return NO;
 }
 
-int32_t hemo_webview_verify_menus(uint32_t *out_menu_mask, uint32_t *out_target_mask) {
+int32_t linetap_webview_verify_menus(uint32_t *out_menu_mask, uint32_t *out_target_mask) {
     __block uint32_t menuMask = 0;
     __block uint32_t targetMask = 0;
-    hemo_on_main_sync(^{
+    linetap_on_main_sync(^{
         @autoreleasepool {
             NSMenu *mainMenu = NSApp.mainMenu;
             if (!mainMenu) return;
@@ -2545,18 +2532,18 @@ int32_t hemo_webview_verify_menus(uint32_t *out_menu_mask, uint32_t *out_target_
                 uint32_t bit;
                 BOOL checkFirstResponder;
             } checks[] = {
-                {@selector(undo:),         HEMO_MENU_UNDO,       YES},
-                {@selector(redo:),         HEMO_MENU_REDO,       YES},
-                {@selector(cut:),          HEMO_MENU_CUT,        YES},
-                {@selector(copy:),         HEMO_MENU_COPY,       YES},
-                {@selector(paste:),        HEMO_MENU_PASTE,      YES},
-                {@selector(selectAll:),    HEMO_MENU_SELECT_ALL, YES},
-                {@selector(performClose:), HEMO_MENU_CLOSE_WIN,  YES},
-                {@selector(quitApp:),      HEMO_MENU_QUIT_APP,   NO},
+                {@selector(undo:),         LINETAP_MENU_UNDO,       YES},
+                {@selector(redo:),         LINETAP_MENU_REDO,       YES},
+                {@selector(cut:),          LINETAP_MENU_CUT,        YES},
+                {@selector(copy:),         LINETAP_MENU_COPY,       YES},
+                {@selector(paste:),        LINETAP_MENU_PASTE,      YES},
+                {@selector(selectAll:),    LINETAP_MENU_SELECT_ALL, YES},
+                {@selector(performClose:), LINETAP_MENU_CLOSE_WIN,  YES},
+                {@selector(quitApp:),      LINETAP_MENU_QUIT_APP,   NO},
             };
 
             for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
-                if (hemo_menu_has_action(mainMenu, checks[i].sel)) {
+                if (linetap_menu_has_action(mainMenu, checks[i].sel)) {
                     menuMask |= checks[i].bit;
                 }
                 if (checks[i].checkFirstResponder) {
@@ -2585,14 +2572,14 @@ int32_t hemo_webview_verify_menus(uint32_t *out_menu_mask, uint32_t *out_target_
     return 0;
 }
 
-static NSMenuItem *hemo_find_menu_item_for_key(NSMenu *menu, NSString *chars, NSEventModifierFlags flags) {
+static NSMenuItem *linetap_find_menu_item_for_key(NSMenu *menu, NSString *chars, NSEventModifierFlags flags) {
     if (!menu) return nil;
     NSEventModifierFlags mask = NSEventModifierFlagCommand | NSEventModifierFlagShift |
                                 NSEventModifierFlagOption | NSEventModifierFlagControl;
     NSEventModifierFlags want = flags & mask;
     for (NSMenuItem *item in menu.itemArray) {
         if (item.submenu) {
-            NSMenuItem *sub = hemo_find_menu_item_for_key(item.submenu, chars, flags);
+            NSMenuItem *sub = linetap_find_menu_item_for_key(item.submenu, chars, flags);
             if (sub) return sub;
         }
         if (item.keyEquivalent.length > 0 &&
@@ -2604,24 +2591,24 @@ static NSMenuItem *hemo_find_menu_item_for_key(NSMenu *menu, NSString *chars, NS
     return nil;
 }
 
-int32_t hemo_webview_send_key_equivalent(const char *chars, uint32_t modifiers) {
+int32_t linetap_webview_send_key_equivalent(const char *chars, uint32_t modifiers) {
     if (!chars || chars[0] == '\0') return -1;
     __block int32_t result = -1;
     NSString *str = [NSString stringWithUTF8String:chars];
     if (!str) return -1;
 
-    hemo_on_main_sync(^{
+    linetap_on_main_sync(^{
         @autoreleasepool {
-            HemoTrackedWindow *win = g_controller.window;
+            LinetapTrackedWindow *win = g_controller.window;
             if (!win) {
                 result = -1;
                 return;
             }
             NSEventModifierFlags flags = 0;
-            if (modifiers & HEMO_MOD_SHIFT)   flags |= NSEventModifierFlagShift;
-            if (modifiers & HEMO_MOD_CONTROL) flags |= NSEventModifierFlagControl;
-            if (modifiers & HEMO_MOD_OPTION)  flags |= NSEventModifierFlagOption;
-            if (modifiers & HEMO_MOD_COMMAND) flags |= NSEventModifierFlagCommand;
+            if (modifiers & LINETAP_MOD_SHIFT)   flags |= NSEventModifierFlagShift;
+            if (modifiers & LINETAP_MOD_CONTROL) flags |= NSEventModifierFlagControl;
+            if (modifiers & LINETAP_MOD_OPTION)  flags |= NSEventModifierFlagOption;
+            if (modifiers & LINETAP_MOD_COMMAND) flags |= NSEventModifierFlagCommand;
 
             NSString *charsNoMods = str.lowercaseString;
             NSEvent *ev = [NSEvent keyEventWithType:NSEventTypeKeyDown
@@ -2644,7 +2631,7 @@ int32_t hemo_webview_send_key_equivalent(const char *chars, uint32_t modifiers) 
                     return;
                 }
             } else {
-                NSMenuItem *mi = hemo_find_menu_item_for_key(NSApp.mainMenu, charsNoMods, flags);
+                NSMenuItem *mi = linetap_find_menu_item_for_key(NSApp.mainMenu, charsNoMods, flags);
                 if (mi && mi.action != NULL) {
                     id target = mi.target;
                     if (!target) {
@@ -2677,7 +2664,7 @@ int32_t hemo_webview_send_key_equivalent(const char *chars, uint32_t modifiers) 
 // Native macOS Desktop Helpers (NSOpenPanel, Finder, Applications, SMAppService)
 // ============================================================================
 
-int64_t hemo_macos_pick_folder(
+int64_t linetap_macos_pick_folder(
     const uint8_t *title,
     size_t title_len,
     const uint8_t *default_path,
@@ -2697,7 +2684,7 @@ int64_t hemo_macos_pick_folder(
             ? [[NSString alloc] initWithBytes:default_path length:default_len encoding:NSUTF8StringEncoding]
             : nil;
         __block int64_t written = -1;
-        hemo_on_main_sync(^{
+        linetap_on_main_sync(^{
             @autoreleasepool {
                 NSOpenPanel *panel = [NSOpenPanel openPanel];
                 panel.title = titleStr ?: defaultTitle;
@@ -2730,7 +2717,7 @@ int64_t hemo_macos_pick_folder(
     }
 }
 
-int32_t hemo_macos_reveal_in_finder(const uint8_t *path, size_t path_len) {
+int32_t linetap_macos_reveal_in_finder(const uint8_t *path, size_t path_len) {
     if (!path || path_len == 0) return -1;
     @autoreleasepool {
         NSString *p = [[NSString alloc] initWithBytes:path length:path_len encoding:NSUTF8StringEncoding];
@@ -2749,15 +2736,15 @@ int32_t hemo_macos_reveal_in_finder(const uint8_t *path, size_t path_len) {
     }
 }
 
-int32_t hemo_macos_is_in_applications(void) {
+int32_t linetap_macos_is_in_applications(void) {
     @autoreleasepool {
-        return hemo_is_installed_in_applications() ? 1 : 0;
+        return linetap_is_installed_in_applications() ? 1 : 0;
     }
 }
 
-int64_t hemo_macos_move_to_applications(uint8_t *out_buf, size_t out_cap) {
+int64_t linetap_macos_move_to_applications(uint8_t *out_buf, size_t out_cap) {
     @autoreleasepool {
-        if (hemo_is_installed_in_applications()) {
+        if (linetap_is_installed_in_applications()) {
             return 0;
         }
         if (!out_buf || out_cap == 0) {
@@ -2786,7 +2773,7 @@ int64_t hemo_macos_move_to_applications(uint8_t *out_buf, size_t out_cap) {
         NSString *stagingPath = nil;
         for (uint64_t attempt = 0; attempt < 64; attempt++) {
             NSString *candName = [NSString stringWithFormat:@".%@.tmp.%d.%llu.%llu",
-                appName, (int)getpid(), (unsigned long long)hemo_now_ms(), (unsigned long long)attempt];
+                appName, (int)getpid(), (unsigned long long)linetap_now_ms(), (unsigned long long)attempt];
             NSString *cand = [destDir stringByAppendingPathComponent:candName];
             if (![fm fileExistsAtPath:cand]) {
                 stagingPath = cand;
@@ -2826,9 +2813,9 @@ int64_t hemo_macos_move_to_applications(uint8_t *out_buf, size_t out_cap) {
     }
 }
 
-int32_t hemo_macos_open_at_login_status(void) {
+int32_t linetap_macos_open_at_login_status(void) {
     @autoreleasepool {
-        if (!hemo_is_installed_in_applications()) {
+        if (!linetap_is_installed_in_applications()) {
             return -1;
         }
         SMAppServiceStatus st = SMAppService.mainAppService.status;
@@ -2838,9 +2825,9 @@ int32_t hemo_macos_open_at_login_status(void) {
     }
 }
 
-int32_t hemo_macos_set_open_at_login(int32_t enabled) {
+int32_t linetap_macos_set_open_at_login(int32_t enabled) {
     @autoreleasepool {
-        if (!hemo_is_installed_in_applications()) {
+        if (!linetap_is_installed_in_applications()) {
             return -1;
         }
         SMAppService *svc = SMAppService.mainAppService;

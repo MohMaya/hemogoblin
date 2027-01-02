@@ -103,7 +103,7 @@ export function ClientsView() {
 
   const homeDir = useMemo(() => {
     const link = bootstrap?.cli_symlink_path ?? '';
-    const suffix = '/.local/bin/hemogoblin';
+    const suffix = '/.local/bin/linetap';
     return link.endsWith(suffix) ? link.slice(0, -suffix.length) : undefined;
   }, [bootstrap?.cli_symlink_path]);
 
@@ -288,14 +288,14 @@ export function ClientsView() {
     <div className="flex h-full flex-col overflow-hidden bg-app">
       {/* Top titlebar header */}
       <header
-        data-hemo-drag="true"
-        className="hemo-drag-region flex h-[52px] shrink-0 items-center justify-between border-b border-line-subtle px-6"
+        data-linetap-drag="true"
+        className="linetap-drag-region flex h-[52px] shrink-0 items-center justify-between border-b border-line-subtle px-6"
       >
-        <div className="hemo-no-drag flex items-baseline gap-2.5">
+        <div className="linetap-no-drag flex items-baseline gap-2.5">
           <h1 className="type-section text-ink">Clients</h1>
           <span className="type-meta text-ink-muted tabular-nums">{headerSummary}</span>
         </div>
-        <div className="hemo-no-drag flex items-center gap-1.5">
+        <div className="linetap-no-drag flex items-center gap-1.5">
           {bootstrap?.gateway.mcp_url && (
             <AppTooltip label={bootstrap.gateway.mcp_url} side="bottom">
               <Button
@@ -327,7 +327,7 @@ export function ClientsView() {
         </div>
       </header>
 
-      <div className="hemo-dot-canvas flex-1 overflow-y-auto px-6 py-5">
+      <div className="linetap-dot-canvas flex-1 overflow-y-auto px-6 py-5">
         <div className="mx-auto max-w-[880px] space-y-6">
           {/* Conditional Needs attention bar — rendered ONLY when issues exist */}
           {attentionItems.length > 0 && (
@@ -501,7 +501,7 @@ export function ClientsView() {
                           <Menu.Portal>
                             <Menu.Positioner sideOffset={6} align="end" className="z-50">
                               <Menu.Popup
-                                className="hemo-menu min-w-[200px] rounded-[8px] border border-line bg-elevated p-1 type-meta text-ink"
+                                className="linetap-menu min-w-[200px] rounded-[8px] border border-line bg-elevated p-1 type-meta text-ink"
                                 style={{ boxShadow: 'var(--shadow-popover)' }}
                               >
                                 {profiles.map((prof) => {

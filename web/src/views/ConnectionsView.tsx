@@ -734,16 +734,16 @@ export function ConnectionsView() {
   return (
     <div className="flex h-full flex-col overflow-hidden bg-app">
       <header
-        data-hemo-drag="true"
-        className="hemo-drag-region flex h-[52px] shrink-0 items-center justify-between border-b border-line-subtle px-6"
+        data-linetap-drag="true"
+        className="linetap-drag-region flex h-[52px] shrink-0 items-center justify-between border-b border-line-subtle px-6"
       >
-        <div className="hemo-no-drag flex items-baseline gap-2.5">
+        <div className="linetap-no-drag flex items-baseline gap-2.5">
           <h1 className="type-section text-ink">Connections</h1>
           <span className="type-meta text-ink-muted tabular-nums">
             {pluralize(filtered.flatAccounts.length, 'connection')}
           </span>
         </div>
-        <div className="hemo-no-drag">
+        <div className="linetap-no-drag">
           <Button variant="primary" size="sm" onClick={() => openAddModal('catalog')}>
             <Plus size={14} aria-hidden="true" />
             <span>Add connection</span>
@@ -1102,7 +1102,7 @@ export function ConnectionsView() {
                     <Menu.Portal>
                       <Menu.Positioner sideOffset={6} align="end" className="z-50">
                         <Menu.Popup
-                          className="hemo-menu min-w-[180px] rounded-[8px] border border-line bg-elevated p-1 type-meta text-ink"
+                          className="linetap-menu min-w-[180px] rounded-[8px] border border-line bg-elevated p-1 type-meta text-ink"
                           style={{ boxShadow: 'var(--shadow-popover)' }}
                         >
                           <Menu.Item
@@ -1183,7 +1183,7 @@ export function ConnectionsView() {
             </div>
 
             {/* Tab Content */}
-            <div className="hemo-dot-canvas flex-1 overflow-y-auto px-6 py-5">
+            <div className="linetap-dot-canvas flex-1 overflow-y-auto px-6 py-5">
               <div className="mx-auto w-full max-w-[820px] space-y-5">
                 {/* SUBTAB 1: OVERVIEW */}
                 {selectedConnectionSubtab === 'accounts' && (() => {
@@ -1725,7 +1725,7 @@ export function ConnectionsView() {
                           </div>
                           {catalogForUrl(catalog, selectedAccount.transport.url)?.auth_header === 'Authorization' && (
                             <p className="mb-2 type-meta text-ink-muted">
-                              To replace a token, paste the new value. Hemogoblin adds the Bearer prefix.
+                              To replace a token, paste the new value. Linetap adds the Bearer prefix.
                             </p>
                           )}
                           <KeyValueEditor
@@ -2023,7 +2023,7 @@ export function ConnectionsView() {
                               Remove connection
                             </div>
                             <div className="type-caption text-ink-muted">
-                              Disconnect this server from Hemogoblin. Can be undone immediately.
+                              Disconnect this server from Linetap. Can be undone immediately.
                             </div>
                           </div>
                           <Button
@@ -2044,7 +2044,7 @@ export function ConnectionsView() {
             </div>
           </div>
         ) : (
-          <div className="hemo-dot-canvas flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+          <div className="linetap-dot-canvas flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
             {search.trim() ? (
               <>
                 <p className="type-body text-ink-secondary">No matching connections.</p>

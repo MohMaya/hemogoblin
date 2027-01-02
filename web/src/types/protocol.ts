@@ -356,8 +356,8 @@ export interface DiagnosticsResult {
 export interface ClientConfigFileInfo {
   readonly path: string;
   readonly scope: ConfigScope;
-  readonly has_hemogoblin: boolean;
-  readonly hemogoblin_ids: readonly string[];
+  readonly has_linetap: boolean;
+  readonly linetap_ids: readonly string[];
   readonly server_count: number;
   readonly server_ids: readonly string[];
   readonly workspace_scoped_server_ids: readonly string[];

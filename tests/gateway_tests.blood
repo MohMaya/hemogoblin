@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 /// Registers a mock server inside `eng` (for deterministic tests and demos).
 pub fn GatewayEngine.register_mock(eng: GatewayEngine, server_id: str, move def: MockServerDef) fails { mcp.Error } {
@@ -103,9 +103,9 @@ test "gateway routes tools, resources, prompts, filters live, and records traffi
 
 test "gateway reload_from_disk applies valid TOML and preserves last-good config on bad TOML" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-reload-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-reload-")?
         defer { let _ = try tmp.close() }
-        let cfg_path = tmp.join("hemogoblin.toml")?
+        let cfg_path = tmp.join("linetap.toml")?
         let good1 = "[gateway]\nport = 7421\nseparator = \"__\"\n"
         std.sys.write_text(cfg_path, good1)?
 
@@ -135,7 +135,7 @@ test "gateway reload_from_disk applies valid TOML and preserves last-good config
 
 test "gateway connects to a real upstream stdio MCP subprocess and routes tools/call" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-stdio-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-stdio-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("mock_mcp.py")?
         let py = r#"import sys, json
@@ -201,13 +201,13 @@ for line in sys.stdin:
         assert snap.routes.context.suppressed_tools == 1u64
         assert snap.routes.tools.contains("py__hello")
 
-        let res = eng.dispatch_tool_call(.Http, "py__hello", "{\"who\":\"hemogoblin\"}")
+        let res = eng.dispatch_tool_call(.Http, "py__hello", "{\"who\":\"linetap\"}")
         assert !res.is_error()
         let txt = match res.content[0] {
             .Text { text } => text
             _ => ""
         }
-        assert txt == "hello hemogoblin from py"
+        assert txt == "hello linetap from py"
 
         eng.set_server_enabled("py", false)?
         let stopped = eng.snapshot()
@@ -248,7 +248,7 @@ for line in sys.stdin:
 
 test "gateway connect_all connects multiple upstream stdio servers concurrently" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-par-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-par-")?
         defer { let _ = try tmp.close() }
         let script = tmp.join("mock_mcp.py")?
         let py = r#"import sys, json
@@ -326,7 +326,7 @@ for line in sys.stdin:
 
 test "Account save failure leaves the running gateway unchanged" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, ProcessMetricsSys, DaemonIpcSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-account-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-account-")?
         defer { let _ = try tmp.close() }
         let file = tmp.join("file")?
         std.sys.write_text(file, "unchanged")?
@@ -352,7 +352,7 @@ test "Account save failure leaves the running gateway unchanged" {
 
 test "Desktop edits persist on first run and cannot replace a malformed file" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-first-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-first-")?
         defer { let _ = try tmp.close() }
         let path = tmp.join("settings/config.toml")?
         let assert .Some(cfg) = load_or_default_config(path)
@@ -381,7 +381,7 @@ test "Desktop edits persist on first run and cannot replace a malformed file" {
 
 test "Launch overrides survive reloads without leaking into desktop saves" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-options-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-options-")?
         defer { let _ = try tmp.close() }
         let path = tmp.join("config.toml")?
         let cfg = GatewayConfig.default()
@@ -414,7 +414,7 @@ test "Launch overrides survive reloads without leaking into desktop saves" {
 
 test "A tool switch restores duplicate exclusions on just one account and survives restart" {
     provide { std.sys.Host, std.sys.Threads.Live, ProcessMetricsSys, DaemonIpcSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-tool-switch-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-tool-switch-")?
         defer { let _ = try tmp.close() }
         let path = tmp.join("accounts.toml")?
         let config = GatewayConfig {}
@@ -470,7 +470,7 @@ test "A tool switch restores duplicate exclusions on just one account and surviv
 
 test "A conflicting edit rolls back the tool switch and leaves both accounts untouched" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-switch-conflict-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-switch-conflict-")?
         defer { let _ = try tmp.close() }
         let path = tmp.join("config.toml")?
         let cfg = GatewayConfig {}
@@ -509,7 +509,7 @@ test "A conflicting edit rolls back the tool switch and leaves both accounts unt
 
 test "Repair a missing command without losing the server or starting an unreviewed replacement" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Stub(http.ClientStubConfig {}), ProcessMetricsSys, DaemonIpcSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-repair-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-repair-")?
         defer { let _ = try tmp.close() }
         let path = tmp.join("accounts.toml")?
         let script = tmp.join("mcp fixture.py")?
@@ -617,7 +617,7 @@ test "set_server_enabled(false) immediately clears phantom tools and saved_token
 
 test "build_stdio_command_with_env isolates parent_env secrets, expands tilde, and extends non-exact PATH" {
     provide { std.sys.Host, ProcessMetricsSys } {
-        let tmp = std.r#test.TempDir.with_prefix("hemo-env-")?
+        let tmp = std.r#test.TempDir.with_prefix("linetap-env-")?
         defer { let _ = try tmp.close() }
         let fake_home = tmp.join("home")?
         let fake_bin = tmp.join("home/bin")?
@@ -790,7 +790,7 @@ test "rug-pull schema_changed blocks tool execution until approve_tool_schema an
             .Text { text } => text
             _ => ""
         }
-        assert blocked_txt == "Tool 'docs__search' is paused because its schema or description changed since last approval. Review and approve the change in Hemogoblin to resume."
+        assert blocked_txt == "Tool 'docs__search' is paused because its schema or description changed since last approval. Review and approve the change in Linetap to resume."
 
         // 3. Once the user approves the schema change, the tool returns to catalog and calls succeed immediately!
         assert eng.approve_tool_schema_in_memory("docs__search")

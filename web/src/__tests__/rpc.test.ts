@@ -59,7 +59,7 @@ describe('RPC default transport selection', () => {
     const nativeTransport = resolveDefaultTransport({
       nativeBridge: { postMessage: async () => ({ ok: true, result: {} }) },
       token: 'abc',
-      protocol: 'hemo:',
+      protocol: 'linetap:',
       isViteDev: false,
     });
     expect(nativeTransport.kind).toBe('native');

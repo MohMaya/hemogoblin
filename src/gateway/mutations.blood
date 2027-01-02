@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 /// Applies a validated new `GatewayConfig` using an explicit env snapshot and `diff_configs`:
 /// unchanged servers keep running without restart; metadata-only changes rebuild the catalog in place.

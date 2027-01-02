@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-static CGColorRef hemo_srgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
+static CGColorRef linetap_srgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGFloat comps[4] = {r, g, b, a};
     CGColorRef color = CGColorCreate(cs, comps);
@@ -15,7 +15,7 @@ static CGColorRef hemo_srgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
 
 // Renders the horned blood-droplet emblem from docs/assets/cover.svg (and docs/assets/logo.svg)
 // at `px x px` using Apple macOS App Icon HIG tile proportions.
-static CGImageRef hemo_render_icon_cgimage(size_t px) {
+static CGImageRef linetap_render_icon_cgimage(size_t px) {
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     if (cs == NULL) {
         return NULL;
@@ -56,8 +56,8 @@ static CGImageRef hemo_render_icon_cgimage(size_t px) {
     CGPathRef tilePath = CGPathCreateWithRoundedRect(tileRect, radius, radius, NULL);
 
     // Subtle downward drop shadow (negative dy because CoreGraphics shadow offset is device y-up).
-    CGColorRef shadowColor = hemo_srgb(0.0, 0.0, 0.0, 0.38);
-    CGColorRef tileFillBase = hemo_srgb(0x08 / 255.0, 0x08 / 255.0, 0x08 / 255.0, 1.0);
+    CGColorRef shadowColor = linetap_srgb(0.0, 0.0, 0.0, 0.38);
+    CGColorRef tileFillBase = linetap_srgb(0x08 / 255.0, 0x08 / 255.0, 0x08 / 255.0, 1.0);
     CGContextSaveGState(ctx);
     CGContextSetShadowWithColor(
         ctx,
@@ -99,104 +99,76 @@ static CGImageRef hemo_render_icon_cgimage(size_t px) {
     CGContextTranslateCTM(ctx, inset, inset);
     CGContextScaleCTM(ctx, s, s);
 
-    // Subtle soft coral radial glow behind the droplet.
+    // Subtle soft coral radial glow centered behind the tap junction & branches.
     CGFloat glowColors[8] = {
-        0xe5 / 255.0, 0x61 / 255.0, 0x5b / 255.0, 0.08,
+        0xe5 / 255.0, 0x61 / 255.0, 0x5b / 255.0, 0.14,
         0xe5 / 255.0, 0x61 / 255.0, 0x5b / 255.0, 0.0
     };
     CGGradientRef glow = CGGradientCreateWithColorComponents(cs, glowColors, locations, 2);
     if (glow != NULL) {
-        CGPoint center = CGPointMake(32.0, 36.0);
-        CGContextDrawRadialGradient(ctx, glow, center, 0.0, center, 26.0, 0);
+        CGPoint center = CGPointMake(34.0, 32.0);
+        CGContextDrawRadialGradient(ctx, glow, center, 0.0, center, 28.0, 0);
         CGGradientRelease(glow);
     }
 
-    CGColorRef coral = hemo_srgb(0xe5 / 255.0, 0x61 / 255.0, 0x5b / 255.0, 1.0);
-    CGColorRef darkCrimson = hemo_srgb(0x45 / 255.0, 0x1b / 255.0, 0x1a / 255.0, 1.0);
+    CGColorRef trunkInk = linetap_srgb(0xf4 / 255.0, 0xf5 / 255.0, 0xf7 / 255.0, 1.0);
+    CGColorRef coral = linetap_srgb(0xe5 / 255.0, 0x61 / 255.0, 0x5b / 255.0, 1.0);
 
-    // 1. Left & right goblin horns (miter joins, butt caps so attachments weld cleanly into drop).
-    CGContextSetStrokeColorWithColor(ctx, coral);
-    CGContextSetLineWidth(ctx, 2.5);
-    CGContextSetLineJoin(ctx, kCGLineJoinMiter);
-    CGContextSetMiterLimit(ctx, 6.0);
-    CGContextSetLineCap(ctx, kCGLineCapButt);
-
+    // 1. Main vertical trunk ("the Line").
+    CGContextSetStrokeColorWithColor(ctx, trunkInk);
+    CGContextSetLineWidth(ctx, 5.0);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
     CGContextBeginPath(ctx);
-    CGContextMoveToPoint(ctx, 23.8, 20.6);
-    CGContextAddLineToPoint(ctx, 18.0, 16.5);
-    CGContextAddLineToPoint(ctx, 15.5, 8.2);
-    CGContextAddLineToPoint(ctx, 12.6, 16.4);
-    CGContextAddLineToPoint(ctx, 14.8, 23.5);
-    CGContextAddLineToPoint(ctx, 19.0, 28.8);
-    CGContextMoveToPoint(ctx, 40.2, 20.6);
-    CGContextAddLineToPoint(ctx, 46.0, 16.5);
-    CGContextAddLineToPoint(ctx, 48.5, 8.2);
-    CGContextAddLineToPoint(ctx, 51.4, 16.4);
-    CGContextAddLineToPoint(ctx, 49.2, 23.5);
-    CGContextAddLineToPoint(ctx, 45.0, 28.8);
+    CGContextMoveToPoint(ctx, 20.0, 11.0);
+    CGContextAddLineToPoint(ctx, 20.0, 53.0);
     CGContextStrokePath(ctx);
+    CGColorRelease(trunkInk);
 
-    // 2. Outer blood-drop outline (sharp miter top tip).
-    CGMutablePathRef outerDrop = CGPathCreateMutable();
-    CGPathMoveToPoint(outerDrop, NULL, 32.0, 6.8);
-    CGPathAddLineToPoint(outerDrop, NULL, 47.07, 32.30);
-    CGPathAddCurveToPoint(outerDrop, NULL, 48.65, 34.97, 49.5, 38.01, 49.5, 41.2);
-    CGPathAddCurveToPoint(outerDrop, NULL, 49.5, 50.865, 41.665, 58.7, 32.0, 58.7);
-    CGPathAddCurveToPoint(outerDrop, NULL, 22.335, 58.7, 14.5, 50.865, 14.5, 41.2);
-    CGPathAddCurveToPoint(outerDrop, NULL, 14.5, 38.01, 15.35, 34.97, 16.93, 32.30);
-    CGPathCloseSubpath(outerDrop);
-
-    CGContextAddPath(ctx, outerDrop);
+    // 2. Three right-side tapped branches from (20, 32).
     CGContextSetStrokeColorWithColor(ctx, coral);
-    CGContextSetLineWidth(ctx, 2.6);
-    CGContextSetLineJoin(ctx, kCGLineJoinMiter);
-    CGContextSetMiterLimit(ctx, 6.0);
+    CGContextSetLineWidth(ctx, 3.4);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+
+    // Upper tap
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, 20.0, 32.0);
+    CGContextAddLineToPoint(ctx, 31.0, 32.0);
+    CGContextAddQuadCurveToPoint(ctx, 36.0, 32.0, 36.0, 27.0);
+    CGContextAddLineToPoint(ctx, 36.0, 20.0);
+    CGContextAddQuadCurveToPoint(ctx, 36.0, 16.0, 40.0, 16.0);
+    CGContextAddLineToPoint(ctx, 49.0, 16.0);
     CGContextStrokePath(ctx);
-    CGPathRelease(outerDrop);
 
-    // 3. Inner dark crimson blood drop fill (#451b1a).
-    CGMutablePathRef innerDrop = CGPathCreateMutable();
-    CGPathMoveToPoint(innerDrop, NULL, 32.0, 16.4);
-    CGPathAddLineToPoint(innerDrop, NULL, 42.74, 35.0);
-    CGPathAddCurveToPoint(innerDrop, NULL, 43.82, 36.87, 44.4, 39.0, 44.4, 41.2);
-    CGPathAddCurveToPoint(innerDrop, NULL, 44.4, 48.05, 38.85, 53.6, 32.0, 53.6);
-    CGPathAddCurveToPoint(innerDrop, NULL, 25.15, 53.6, 19.6, 48.05, 19.6, 41.2);
-    CGPathAddCurveToPoint(innerDrop, NULL, 19.6, 39.0, 20.18, 36.87, 21.26, 35.0);
-    CGPathCloseSubpath(innerDrop);
+    // Center tap
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, 20.0, 32.0);
+    CGContextAddLineToPoint(ctx, 49.0, 32.0);
+    CGContextStrokePath(ctx);
 
-    CGContextAddPath(ctx, innerDrop);
-    CGContextSetFillColorWithColor(ctx, darkCrimson);
-    CGContextFillPath(ctx);
-    CGPathRelease(innerDrop);
-    CGColorRelease(darkCrimson);
+    // Lower tap
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, 20.0, 32.0);
+    CGContextAddLineToPoint(ctx, 31.0, 32.0);
+    CGContextAddQuadCurveToPoint(ctx, 36.0, 32.0, 36.0, 37.0);
+    CGContextAddLineToPoint(ctx, 36.0, 44.0);
+    CGContextAddQuadCurveToPoint(ctx, 36.0, 48.0, 40.0, 48.0);
+    CGContextAddLineToPoint(ctx, 49.0, 48.0);
+    CGContextStrokePath(ctx);
 
-    // 4. Inner left coral rim highlight crescent.
-    CGMutablePathRef leftRim = CGPathCreateMutable();
-    CGPathMoveToPoint(leftRim, NULL, 32.0, 16.4);
-    CGPathAddLineToPoint(leftRim, NULL, 21.26, 35.0);
-    CGPathAddCurveToPoint(leftRim, NULL, 20.18, 36.87, 19.6, 39.0, 19.6, 41.2);
-    CGPathAddCurveToPoint(leftRim, NULL, 19.6, 45.2, 21.45, 48.75, 24.4, 51.0);
-    CGPathAddCurveToPoint(leftRim, NULL, 22.7, 48.1, 21.6, 44.8, 21.6, 41.2);
-    CGPathAddCurveToPoint(leftRim, NULL, 21.6, 39.3, 22.1, 37.5, 23.05, 35.85);
-    CGPathAddLineToPoint(leftRim, NULL, 32.0, 20.2);
-    CGPathCloseSubpath(leftRim);
+    // 3. Central tap junction with subtle obsidian knockout ring.
+    CGColorRef knockout = linetap_srgb(0x0c / 255.0, 0x0d / 255.0, 0x10 / 255.0, 1.0);
+    CGContextSetFillColorWithColor(ctx, knockout);
+    CGContextFillEllipseInRect(ctx, CGRectMake(20.0 - 7.0, 32.0 - 7.0, 14.0, 14.0));
+    CGColorRelease(knockout);
 
-    CGContextAddPath(ctx, leftRim);
     CGContextSetFillColorWithColor(ctx, coral);
-    CGContextFillPath(ctx);
-    CGPathRelease(leftRim);
+    CGContextFillEllipseInRect(ctx, CGRectMake(20.0 - 5.5, 32.0 - 5.5, 11.0, 11.0));
 
-    // 5. Inner bottom-right specular glint crescent.
-    CGMutablePathRef glint = CGPathCreateMutable();
-    CGPathMoveToPoint(glint, NULL, 40.1, 38.2);
-    CGPathAddCurveToPoint(glint, NULL, 41.5, 43.2, 38.5, 48.4, 32.4, 49.4);
-    CGPathAddCurveToPoint(glint, NULL, 36.6, 47.4, 39.2, 43.1, 40.1, 38.2);
-    CGPathCloseSubpath(glint);
-
-    CGContextAddPath(ctx, glint);
-    CGContextSetFillColorWithColor(ctx, coral);
-    CGContextFillPath(ctx);
-    CGPathRelease(glint);
+    // 4. Terminal dots on the three branches.
+    CGContextFillEllipseInRect(ctx, CGRectMake(49.0 - 3.5, 16.0 - 3.5, 7.0, 7.0));
+    CGContextFillEllipseInRect(ctx, CGRectMake(49.0 - 3.5, 32.0 - 3.5, 7.0, 7.0));
+    CGContextFillEllipseInRect(ctx, CGRectMake(49.0 - 3.5, 48.0 - 3.5, 7.0, 7.0));
     CGColorRelease(coral);
 
     // Restore from tile clip & interior transform to draw hairline inner border.
@@ -210,7 +182,7 @@ static CGImageRef hemo_render_icon_cgimage(size_t px) {
         borderRadius = 0.0;
     }
     CGPathRef borderPath = CGPathCreateWithRoundedRect(borderRect, borderRadius, borderRadius, NULL);
-    CGColorRef borderColor = hemo_srgb(1.0, 1.0, 1.0, 0.14);
+    CGColorRef borderColor = linetap_srgb(1.0, 1.0, 1.0, 0.14);
     CGContextAddPath(ctx, borderPath);
     CGContextSetStrokeColorWithColor(ctx, borderColor);
     CGContextSetLineWidth(ctx, 1.5 * s);
@@ -224,7 +196,7 @@ static CGImageRef hemo_render_icon_cgimage(size_t px) {
     return image;
 }
 
-void hemo_macos_set_app_icon(void) {
+void linetap_macos_set_app_icon(void) {
     @autoreleasepool {
         if (NSApp == nil) return;
         // .app bundles already provide multi-resolution Contents/Resources/AppIcon.icns;
@@ -233,7 +205,7 @@ void hemo_macos_set_app_icon(void) {
         if (bundlePath.length > 0 && [bundlePath.lowercaseString hasSuffix:@".app"]) {
             return;
         }
-        CGImageRef cg1024 = hemo_render_icon_cgimage(1024);
+        CGImageRef cg1024 = linetap_render_icon_cgimage(1024);
         if (cg1024 == NULL) return;
         NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cg1024];
         CGImageRelease(cg1024);
@@ -246,7 +218,7 @@ void hemo_macos_set_app_icon(void) {
     }
 }
 
-int32_t hemo_macos_open_url(const uint8_t *url, size_t len) {
+int32_t linetap_macos_open_url(const uint8_t *url, size_t len) {
     @autoreleasepool {
         if (url == NULL || len == 0 || len > 16384) return -1;
         NSString *s = [[NSString alloc] initWithBytes:url length:len encoding:NSUTF8StringEncoding];
@@ -258,10 +230,10 @@ int32_t hemo_macos_open_url(const uint8_t *url, size_t len) {
     }
 }
 
-#ifdef HEMO_ICON_GEN_MAIN
-static int hemo_write_icon_png(const char *dir, const char *filename, size_t px) {
+#ifdef LINETAP_ICON_GEN_MAIN
+static int linetap_write_icon_png(const char *dir, const char *filename, size_t px) {
     @autoreleasepool {
-        CGImageRef cg = hemo_render_icon_cgimage(px);
+        CGImageRef cg = linetap_render_icon_cgimage(px);
         if (cg == NULL) {
             fprintf(stderr, "error: failed to render %zu px icon\n", px);
             return 1;
@@ -291,7 +263,7 @@ static int hemo_write_icon_png(const char *dir, const char *filename, size_t px)
 
 int main(int argc, char **argv) {
     if (argc != 2) {
-        fprintf(stderr, "usage: %s <out_iconset_dir>\n", argc > 0 ? argv[0] : "hemo_icon_gen");
+        fprintf(stderr, "usage: %s <out_iconset_dir>\n", argc > 0 ? argv[0] : "linetap_icon_gen");
         return 2;
     }
     const char *dir = argv[1];
@@ -311,7 +283,7 @@ int main(int argc, char **argv) {
         {"icon_512x512@2x.png", 1024},
     };
     for (size_t i = 0; i < 10; i++) {
-        if (hemo_write_icon_png(dir, entries[i].name, entries[i].px) != 0) {
+        if (linetap_write_icon_png(dir, entries[i].name, entries[i].px) != 0) {
             return 1;
         }
     }

@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 /// Item category used for per-server allow/deny filtering.
 @derive(Copy, Eq, Show)
@@ -234,9 +234,9 @@ pub fn decode_tool_hashes_json(raw: str) -> Map<str, ApprovedToolSchema> {
     out
 }
 
-/// Resolves `<config_dir>/tool-hashes.json` (honoring `HEMOGOBLIN_TOOL_HASHES_FILE` override).
+/// Resolves `<config_dir>/tool-hashes.json` (honoring `LINETAP_TOOL_HASHES_FILE` override).
 pub fn resolve_tool_hashes_path(config_path: Option<str>) -> Option<str> needs { std.sys.Env } {
-    if std.sys.Env.var("HEMOGOBLIN_TOOL_HASHES_FILE") is .Some(p) && !p.trim().is_empty() {
+    if std.sys.Env.var("LINETAP_TOOL_HASHES_FILE") is .Some(p) && !p.trim().is_empty() {
         return .Some(p.trim().clone())
     }
     if config_path is .Some(cp) && !cp.trim().is_empty() {
@@ -366,7 +366,7 @@ pub struct ContextReport {
     pub suppressed_tools: u64 = 0u64
 }
 
-/// Routing entry for one upstream resource template prefix (supports disambiguated `hemo://<id>/` prefixes).
+/// Routing entry for one upstream resource template prefix (supports disambiguated `linetap://<id>/` prefixes).
 @derive(Eq, Show)
 pub struct ResourceTemplateRoute {
     pub public_prefix: str
@@ -593,7 +593,7 @@ priv fn build_route_table_inner(
                         let pub_uri = if !used_resources.contains(res.uri) {
                             res.uri.clone()
                         } else {
-                            "hemo://${srv.id}/${res.uri}"
+                            "linetap://${srv.id}/${res.uri}"
                         }
                         used_resources.insert(pub_uri.clone(), true)
                         routes.resources.insert(pub_uri.clone(), ResourceRoute {
@@ -630,7 +630,7 @@ priv fn build_route_table_inner(
                             || used_templates.contains(tmpl.uri_template)
                             || prefix_collides
                         let pub_tmpl = if must_disambiguate {
-                            "hemo://${srv.id}/${tmpl.uri_template}"
+                            "linetap://${srv.id}/${tmpl.uri_template}"
                         } else {
                             tmpl.uri_template.clone()
                         }
@@ -743,7 +743,7 @@ pub fn build_route_table_with_state(
 }
 
 /// Resolves a resource URI by exact match first, then longest non-empty template prefix match,
-/// stripping any `hemo://<server_id>/` disambiguation prefix before forwarding upstream.
+/// stripping any `linetap://<server_id>/` disambiguation prefix before forwarding upstream.
 pub fn RouteTable.resolve_resource(r: RouteTable, uri: str) -> Option<(str, str)> {
     if r.resources.get_view(uri) is .Some(exact) {
         return .Some((exact.server_id.clone(), exact.upstream_uri.clone()))
@@ -762,7 +762,7 @@ pub fn RouteTable.resolve_resource(r: RouteTable, uri: str) -> Option<(str, str)
     match best_route {
         .Some(rt) => {
             let upstream_uri = if rt.public_prefix != rt.upstream_prefix {
-                let ns_prefix = "hemo://${rt.server_id}/"
+                let ns_prefix = "linetap://${rt.server_id}/"
                 if uri.starts_with(ns_prefix) {
                     uri[ns_prefix.len()..uri.len()].clone()
                 } else {

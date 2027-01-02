@@ -1,4 +1,4 @@
-namespace hemogoblin
+namespace linetap
 
 priv fn test_tool(name: str, desc: str) -> mcp.Tool {
     let schema = try mcp.Schema.parse(r#"{"type":"object","properties":{"path":{"type":"string"}}}"#)
@@ -99,7 +99,7 @@ test "build_route_table disambiguates duplicate resource templates like skill://
     let built = build_route_table(cfg, invs)?
     assert built.routes.resource_template_servers.len() == 2u64
     assert built.routes.resolve_resource("skill://foo/bar") == .Some(("srv_a", "skill://foo/bar"))
-    assert built.routes.resolve_resource("hemo://srv_b/skill://foo/bar") == .Some(("srv_b", "skill://foo/bar"))
+    assert built.routes.resolve_resource("linetap://srv_b/skill://foo/bar") == .Some(("srv_b", "skill://foo/bar"))
     let _ = built.catalog
 }
 
@@ -169,11 +169,11 @@ test "build_route_table preserves tool metadata, instructions, LLM name validati
 
     // Empty-prefix template must not hijack arbitrary URIs; only disambiguated prefix matches.
     assert built.routes.resolve_resource("unknown://something").is_none()
-    assert built.routes.resolve_resource("hemo://srv_a/foo/bar") == .Some(("srv_a", "foo/bar"))
+    assert built.routes.resolve_resource("linetap://srv_a/foo/bar") == .Some(("srv_a", "foo/bar"))
 
     // Colliding `repo://` template prefix on srv_b is disambiguated so srv_a owns `repo://` and srv_b does not hijack it.
     assert built.routes.resolve_resource("repo://acme/issues") == .Some(("srv_a", "repo://acme/issues"))
-    assert built.routes.resolve_resource("hemo://srv_b/repo://acme/pulls") == .Some(("srv_b", "repo://acme/pulls"))
+    assert built.routes.resolve_resource("linetap://srv_b/repo://acme/pulls") == .Some(("srv_b", "repo://acme/pulls"))
 
     // LLM name length validation (>64 chars)
     let (ok_good, w_good) = validate_llm_tool_name("github__list_issues")
