@@ -465,6 +465,26 @@ export interface RestoreClientBackupResult {
   readonly restored_bytes: number;
 }
 
+export interface PreviewCodexRecoveryResult {
+  readonly target_path: string;
+  readonly file_existed: boolean;
+  readonly needs_recovery: boolean;
+  readonly changed: boolean;
+  readonly diff: string;
+  readonly restorable_server_ids: readonly string[];
+  readonly stale_gateway_server_ids: readonly string[];
+  readonly warnings: readonly string[];
+}
+
+export interface RecoverCodexServersResult {
+  readonly target_path: string;
+  readonly changed: boolean;
+  readonly backup_path: string | null;
+  readonly restored_server_ids: readonly string[];
+  readonly removed_gateway_server_ids: readonly string[];
+  readonly warnings: readonly string[];
+}
+
 export interface ImportClientServersResult {
   readonly added: readonly string[];
   readonly skipped: readonly string[];
@@ -856,6 +876,20 @@ export interface RpcMethodMap {
       readonly target_path?: string | null;
     };
     readonly result: RestoreClientBackupResult;
+  };
+  readonly preview_codex_recovery: {
+    readonly params: {
+      readonly file_path?: string | null;
+      readonly workspace_dir?: string | null;
+    };
+    readonly result: PreviewCodexRecoveryResult;
+  };
+  readonly recover_codex_servers: {
+    readonly params: {
+      readonly file_path?: string | null;
+      readonly workspace_dir?: string | null;
+    };
+    readonly result: RecoverCodexServersResult;
   };
   readonly import_client_servers: {
     readonly params: {

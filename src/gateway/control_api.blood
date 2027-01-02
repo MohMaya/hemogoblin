@@ -63,6 +63,7 @@ pub struct ControlRuntime {
     pub parent_env: Map<str, str> = Map.new()
     pub native_ui: bool = false
     pub allow_network_probe: bool = true
+    pub codex_home: Option<str> = .None
 }
 
 /// Builds a `ControlRuntime` from the live process environment on the main thread.
@@ -77,6 +78,7 @@ pub fn ControlRuntime.from_env(executable_path: str, native_ui: bool) -> Control
         parent_env: snapshot_env()
         native_ui
         allow_network_probe: true
+        codex_home: codex_home_from_env()
     }
 }
 
@@ -90,6 +92,7 @@ pub fn ControlRuntime.clone_val(r: ControlRuntime) -> ControlRuntime {
         parent_env: clone_str_map(r.parent_env)
         native_ui: r.native_ui
         allow_network_probe: r.allow_network_probe
+        codex_home: r.codex_home.clone()
     }
 }
 
@@ -1014,13 +1017,14 @@ priv fn rpc_get_bootstrap(
     let (cli_installed, cli_symlink_path) = ctrl_cli_symlink_status(runtime)
     let in_apps = ctrl_is_in_applications(runtime)
 
-    let discovered = if !runtime.home_dir.is_empty() {
+    let discovered = if !runtime.home_dir.is_empty() || runtime.codex_home.is_some() {
         discover_all_clients(
             runtime.home_dir,
             runtime.workspace_dir,
             snap.client_host(),
             snap.bound_port,
             snap.client_path(),
+            runtime.codex_home,
         )
     } else {
         []
@@ -1297,7 +1301,7 @@ priv fn rpc_list_clients(
     let host = snap.client_host()
     let port = if snap.bound_port > 0u16 { snap.bound_port } else { snap.config.gateway.port }
     let ep = snap.client_path()
-    let discovered = discover_all_clients(runtime.home_dir, ws_dir, host, port, ep)
+    let discovered = discover_all_clients(runtime.home_dir, ws_dir, host, port, ep, runtime.codex_home)
     let all_backups: Vec<ClientBackupInfo> = if !runtime.backup_dir.is_empty() {
         match try list_client_backups(runtime.backup_dir, .None) {
             .Ok(b) => b
@@ -1441,6 +1445,23 @@ priv fn rpc_list_clients(
         }
         buf.push_str("],\"warnings\":")
         let client_warnings = ctrl_filter_client_warnings(d.warnings.view_of())
+        if d.client == .Codex {
+            if (try preview_codex_recovery(runtime.home_dir, runtime.backup_dir, snap.config.servers.view_of(), .None, false, .None, runtime.codex_home)) is .Ok(rec) {
+                if rec.needs_recovery {
+                    if !rec.restorable_server_ids.is_empty() && !rec.stale_gateway_server_ids.is_empty() {
+                        let rj = std.text.join(rec.restorable_server_ids, ", ")
+                        let sj = std.text.join(rec.stale_gateway_server_ids, ", ")
+                        client_warnings.push("Codex built-in MCP servers ($rj) can be restored and stale Hemogoblin entries ($sj) can be removed without disconnecting Hemogoblin. Open Manage to recover.")
+                    } else if !rec.restorable_server_ids.is_empty() {
+                        let rj = std.text.join(rec.restorable_server_ids, ", ")
+                        client_warnings.push("Codex built-in MCP servers ($rj) can be restored without disconnecting Hemogoblin. Open Manage to recover.")
+                    } else {
+                        let sj = std.text.join(rec.stale_gateway_server_ids, ", ")
+                        client_warnings.push("Stale Codex built-in MCP entries ($sj) can be removed from Hemogoblin. Open Manage to clean up.")
+                    }
+                }
+            }
+        }
         ctrl_push_str_array(mut buf, client_warnings.view_of())
         buf.push_str(",\"manual_snippet\":")
         std.json.push_str(mut buf, snippet)
@@ -1526,6 +1547,7 @@ priv fn ctrl_build_sync_options(
         config_path: snap.config_path.clone()
         migrate_server_ids: migrate_ids
         workspace_dir: ws_dir
+        codex_home: runtime.codex_home.clone()
     })
 }
 
@@ -1697,6 +1719,7 @@ priv fn rpc_restore_client_backup(
         .Some(runtime.backup_dir.clone()),
         .Some(runtime.home_dir.clone()),
         runtime.workspace_dir,
+        runtime.codex_home,
     ) {
         .Ok(r) => r
         .Err(e) => {
@@ -1722,6 +1745,135 @@ priv fn rpc_restore_client_backup(
     ctrl_ok_raw(buf.to_str() ?? "{}")
 }
 
+priv fn rpc_preview_codex_recovery(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs } {
+    let file_path: Option<str> = match ctrl_param_str(params, "file_path") {
+        .Some(p) if !p.trim().is_empty() => .Some(p.trim().clone())
+        _ => .None
+    }
+    let ws_dir: Option<str> = match ctrl_param_str(params, "workspace_dir") {
+        .Some(w) if !w.trim().is_empty() => .Some(w.trim().clone())
+        _ => runtime.workspace_dir.clone()
+    }
+    let servers = std.sync.Shared.with_mutex(eng.state) { mut st =>
+        let cp: Vec<ServerConfig> = []
+        for s in st.config.servers { cp.push(s.clone_val()) }
+        cp
+    }
+    let plan = match try preview_codex_recovery(
+        runtime.home_dir,
+        runtime.backup_dir,
+        servers.view_of(),
+        file_path,
+        true,
+        ws_dir,
+        runtime.codex_home,
+    ) {
+        .Ok(p) => p
+        .Err(e) => {
+            let code = if e.message.starts_with("refused ") || e.message.starts_with("invalid ") {
+                "invalid_params"
+            } else {
+                "io_error"
+            }
+            return ctrl_err(code, e.message)
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"target_path\":")
+    std.json.push_str(mut buf, plan.target_path)
+    buf.push_str(",\"file_existed\":")
+    buf.push_str(if plan.file_existed { "true" } else { "false" })
+    buf.push_str(",\"needs_recovery\":")
+    buf.push_str(if plan.needs_recovery { "true" } else { "false" })
+    buf.push_str(",\"changed\":")
+    buf.push_str(if plan.changed { "true" } else { "false" })
+    buf.push_str(",\"diff\":")
+    std.json.push_str(mut buf, plan.diff)
+    buf.push_str(",\"restorable_server_ids\":")
+    ctrl_push_str_array(mut buf, plan.restorable_server_ids.view_of())
+    buf.push_str(",\"stale_gateway_server_ids\":")
+    ctrl_push_str_array(mut buf, plan.stale_gateway_server_ids.view_of())
+    buf.push_str(",\"warnings\":")
+    ctrl_push_str_array(mut buf, plan.warnings.view_of())
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
+priv fn rpc_recover_codex_servers(
+    eng: GatewayEngine,
+    params: std.json.DocNode,
+    runtime: ControlRuntime,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, http.HostLookup, http.Client, tls.awslc.Sys, ProcessMetricsSys, DaemonIpcSys } {
+    let file_path: Option<str> = match ctrl_param_str(params, "file_path") {
+        .Some(p) if !p.trim().is_empty() => .Some(p.trim().clone())
+        _ => .None
+    }
+    let ws_dir: Option<str> = match ctrl_param_str(params, "workspace_dir") {
+        .Some(w) if !w.trim().is_empty() => .Some(w.trim().clone())
+        _ => runtime.workspace_dir.clone()
+    }
+    let prev_cfg = std.sync.Shared.with_mutex(eng.state) { mut st => st.config.clone_val() }
+    let plan = match try preview_codex_recovery(
+        runtime.home_dir,
+        runtime.backup_dir,
+        prev_cfg.servers.view_of(),
+        file_path,
+        true,
+        ws_dir,
+        runtime.codex_home,
+    ) {
+        .Ok(p) => p
+        .Err(e) => {
+            let code = if e.message.starts_with("refused ") || e.message.starts_with("invalid ") {
+                "invalid_params"
+            } else {
+                "io_error"
+            }
+            return ctrl_err(code, e.message)
+        }
+    }
+    let applied = match try apply_codex_recovery(plan, runtime.backup_dir) {
+        .Ok(a) => a
+        .Err(e) => return ctrl_err("io_error", e.message)
+    }
+    let pruned_ids: Vec<str> = []
+    if !applied.removed_gateway_server_ids.is_empty() {
+        let candidate = prev_cfg.clone_val()
+        for w in codex_prune_profile_warnings(candidate, applied.removed_gateway_server_ids.view_of()) {
+            applied.warnings.push(w.clone())
+        }
+        pruned_ids = prune_codex_managed_servers(mut candidate, applied.removed_gateway_server_ids.view_of())
+        if !pruned_ids.is_empty() {
+            match try eng.apply_config_persisted_with_env(move candidate, runtime.parent_env) {
+                .Ok(()) => {
+                    eng.push_undo_snapshot("Remove ${pruned_ids.len()} Codex built-in server(s)", prev_cfg)
+                }
+                .Err(e) => return ctrl_err("io_error", "Codex config restored, but pruning stale servers failed: ${e.message}")
+            }
+        }
+    }
+    eng.notify_change()
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"target_path\":")
+    std.json.push_str(mut buf, applied.target_path)
+    buf.push_str(",\"changed\":")
+    buf.push_str(if applied.changed { "true" } else { "false" })
+    buf.push_str(",\"backup_path\":")
+    ctrl_push_opt_str(mut buf, applied.backup_path)
+    buf.push_str(",\"restored_server_ids\":")
+    ctrl_push_str_array(mut buf, applied.restored_server_ids.view_of())
+    buf.push_str(",\"removed_gateway_server_ids\":")
+    ctrl_push_str_array(mut buf, pruned_ids.view_of())
+    buf.push_str(",\"warnings\":")
+    ctrl_push_str_array(mut buf, applied.warnings.view_of())
+    buf.push_byte('}')
+    ctrl_ok_raw(buf.to_str() ?? "{}")
+}
+
 priv fn rpc_import_client_servers(
     eng: GatewayEngine,
     params: std.json.DocNode,
@@ -1739,7 +1891,7 @@ priv fn rpc_import_client_servers(
     let enable = ctrl_param_bool(params, "enable") ?? false
     let snap = eng.snapshot_for_http()
     let port = if snap.bound_port > 0u16 { snap.bound_port } else { snap.config.gateway.port }
-    let disc = probe_client(client, runtime.home_dir, ws_dir, snap.client_host(), port, snap.client_path())
+    let disc = probe_client(client, runtime.home_dir, ws_dir, snap.client_host(), port, snap.client_path(), runtime.codex_home)
 
     let prev_cfg = snap.config.clone_val()
     let candidate = prev_cfg.clone_val()
@@ -3855,6 +4007,8 @@ pub fn dispatch_control_rpc(
         "connect_client" => rpc_connect_client(eng, params, runtime)
         "disconnect_client" => rpc_disconnect_client(eng, params, runtime)
         "restore_client_backup" => rpc_restore_client_backup(eng, params, runtime)
+        "preview_codex_recovery" => rpc_preview_codex_recovery(eng, params, runtime)
+        "recover_codex_servers" => rpc_recover_codex_servers(eng, params, runtime)
         "import_client_servers" => rpc_import_client_servers(eng, params, runtime)
         "list_connections" => rpc_list_connections(eng)
         "probe_url" => rpc_probe_url(params, runtime)

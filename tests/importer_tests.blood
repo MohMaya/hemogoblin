@@ -588,7 +588,7 @@ X-Api-Key = "EXTRA_KEY"
     }
 }
 
-test "parse_codex_toml keeps ChatGPT/Codex host-managed CUA runtime servers out of importable servers" {
+test "parse_codex_toml keeps ChatGPT/Codex host-managed servers out of importable servers" {
     let codex = parse_codex_toml(r#"
 [mcp_servers]
   [mcp_servers.node_repl]
@@ -601,28 +601,179 @@ test "parse_codex_toml keeps ChatGPT/Codex host-managed CUA runtime servers out 
       SKY_CUA_SERVICE_PATH = "/Users/alice/.codex/computer-use/Codex Computer Use.app"
 
   [mcp_servers.cua_repl]
-    command = "/usr/local/bin/cua_repl"
-    [mcp_servers.cua_repl.env]
-      SKY_CUA_SERVICE_PATH = "/Users/alice/.codex/computer-use/Codex Computer Use.app"
+    command = "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"
+    enabled = false
+
+  [mcp_servers.codex_app]
+    command = "/Users/alice/.codex/plugins/cache/openai-bundled/codex-app-tools/26.1218.151242/scripts/launch_codex_app_tools_mcp"
+    args = ["./server.mjs"]
+    cwd = "/Users/alice/.codex/plugins/cache/openai-bundled/codex-app-tools/26.1218.151242"
+    enabled = false
+    default_tools_approval_mode = "approve"
+    env_vars = ["CODEX_APP_TOOLS_PIPE_PATH", "CODEX_APP_TOOLS_CALLER_HOST_ID"]
+    [mcp_servers.codex_app.env]
+      CODEX_MCP_PARENT_BINDING_ID = "app-tools-v1"
+    [mcp_servers.codex_app.tools.create_thread]
+      approval_mode = "prompt"
+
+  [mcp_servers.codex_apps]
+    url = "https://chatgpt.com/backend-api/codex/apps/mcp"
+    auth = "chatgpt"
+
+  [mcp_servers.codex_future_helper]
+    command = "/usr/bin/env"
+    args = ["node", "/Applications/ChatGPT.app/Contents/Resources/future_helper/server.mjs"]
+    env_vars = ["CODEX_APP_TOOLS_PIPE_PATH"]
+
+  [mcp_servers.my_broken]
+    enabled = false
 
   [mcp_servers.github]
     command = "gh-mcp"
     args = ["--readonly"]
-"#)
-    assert codex.client_managed_ids == ["node_repl", "cua_repl"]
-    assert codex.servers.len() == 1
-    assert codex.servers[0].id == "github"
-    assert codex.warnings.is_empty()
 
-    // An unrelated user-authored server named node_repl without host runtime markers still imports normally.
+  [mcp_servers.mcpproxy]
+    url = "http://127.0.0.1:8080/mcp"
+"#)
+    assert codex.client_managed_ids == ["node_repl", "cua_repl", "codex_app", "codex_apps", "codex_future_helper"]
+    assert codex.servers.len() == 2
+    assert codex.servers[0].id == "github"
+    assert codex.servers[1].id == "mcpproxy"
+    assert codex.warnings.len() == 1
+    assert codex.warnings[0].contains("my_broken")
+    assert codex.warnings[0].contains("missing command or url")
+
+    // An unrelated user-authored server named my_repl still imports normally.
     let custom = parse_codex_toml(r#"
-[mcp_servers.node_repl]
+[mcp_servers.my_repl]
 command = "node"
 args = ["my-repl.js"]
 "#)
     assert custom.client_managed_ids.is_empty()
     assert custom.servers.len() == 1
-    assert custom.servers[0].id == "node_repl"
+    assert custom.servers[0].id == "my_repl"
+
+    // Generic disabled placeholder for reserved ID cua_repl stays Codex-managed.
+    let placeholder = parse_codex_toml(r#"
+[mcp_servers.cua_repl]
+command = "/usr/local/bin/node"
+enabled = false
+"#)
+    assert placeholder.client_managed_ids == ["cua_repl"]
+    assert placeholder.servers.is_empty()
+    assert placeholder.warnings.is_empty()
+
+    // Third-party browser-use server with generic BROWSER_USE_* keys still imports normally.
+    let bu = parse_codex_toml(r#"
+[mcp_servers.browser_use_custom]
+command = "/usr/local/bin/browser-use-mcp"
+[mcp_servers.browser_use_custom.env]
+BROWSER_USE_API_KEY = "sk-example"
+BROWSER_USE_HEADLESS = "true"
+"#)
+    assert bu.client_managed_ids.is_empty()
+    assert bu.servers.len() == 1
+    assert bu.servers[0].id == "browser_use_custom"
+    assert bu.warnings.is_empty()
+
+    // Non-.codex bundled plugin path is recognized even without a .mcp.json manifest on disk.
+    let custom_path_srv = parse_codex_toml(r#"
+[mcp_servers.future_bundled]
+command = "/tmp/custom-codex/plugins/cache/openai-bundled/foo/1.0/run"
+enabled = false
+"#)
+    assert custom_path_srv.client_managed_ids == ["future_bundled"]
+    assert custom_path_srv.servers.is_empty()
+}
+
+test "discover_all_clients honors explicit custom codex_home override" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemo_imp_custom_codex_")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let custom_codex = "${dir.path()}/custom-codex"
+        let bundled = "$custom_codex/plugins/cache/openai-bundled/ext-custom/1.0.0"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(bundled)?
+        std.sys.write_text("$bundled/.mcp.json", r#"{"mcpServers":{"custom_bundled":{"command":"./run"}}}"#)?
+        std.sys.write_text(
+            "$custom_codex/config.toml",
+            "[mcp_servers.custom_bundled]\ncommand = \"custom\"\nenabled = false\n\n[mcp_servers.github]\ncommand = \"gh-mcp\"\n",
+        )?
+        let discovered = discover_all_clients(home, .None, "127.0.0.1", 7420u16, "/mcp", .Some(custom_codex.clone()))
+        let saw_codex = false
+        for d in discovered {
+            if d.client == .Codex {
+                saw_codex = true
+                assert d.found
+                assert d.primary_path == "$custom_codex/config.toml"
+                assert d.client_managed_ids == ["custom_bundled"]
+                assert d.servers.len() == 1
+                assert d.servers[0].id == "github"
+            }
+        }
+        assert saw_codex
+
+        // A model-only $CODEX_HOME/config.toml must NOT fall through to a populated $HOME/.codex/config.toml.
+        std.sys.Fs.make_dir_all("$home/.codex")?
+        std.sys.write_text(
+            "$home/.codex/config.toml",
+            "[mcp_servers.default_home_only]\ncommand = \"default-mcp\"\n",
+        )?
+        let custom_empty = "${dir.path()}/custom-codex-empty"
+        std.sys.Fs.make_dir_all(custom_empty)?
+        std.sys.write_text("$custom_empty/config.toml", "model = \"gpt-5.4\"\n")?
+        let disc_empty = discover_all_clients(home, .None, "127.0.0.1", 7420u16, "/mcp", .Some(custom_empty.clone()))
+        let saw_empty = false
+        for d in disc_empty {
+            if d.client == .Codex {
+                saw_empty = true
+                assert d.found
+                assert d.primary_path == "$custom_empty/config.toml"
+                assert d.files.len() == 1
+                assert d.servers.is_empty()
+            }
+        }
+        assert saw_empty
+    }
+}
+
+test "discover_all_clients discovers arbitrary openai-bundled Codex plugins while keeping openai-curated third-party servers importable" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemo_codex_bundled_")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let codex_home = "$home/.codex"
+        let bundled_dir = "$codex_home/plugins/cache/openai-bundled/voice-bridge/1.0.0"
+        let curated_dir = "$codex_home/plugins/cache/openai-curated/linear/1.0.0"
+        std.sys.Fs.make_dir_all(bundled_dir)?
+        std.sys.Fs.make_dir_all(curated_dir)?
+
+        std.sys.write_text("$bundled_dir/.mcp.json", r#"{"mcpServers":{"bundled_voice_bridge":{"command":"./bin/voice"}}}"#)?
+        std.sys.write_text("$curated_dir/.mcp.json", r#"{"mcpServers":{"linear":{"url":"https://mcp.linear.app/mcp"}}}"#)?
+
+        let cfg = r#"
+[mcp_servers.bundled_voice_bridge]
+command = "custom-launcher"
+enabled = false
+
+[mcp_servers.linear]
+url = "https://mcp.linear.app/mcp"
+"#
+        std.sys.write_text("$codex_home/config.toml", cfg)?
+
+        let discovered = discover_all_clients(home, .None)
+        let saw_codex = false
+        for d in discovered {
+            if d.client == .Codex {
+                saw_codex = true
+                assert d.client_managed_ids == ["bundled_voice_bridge"]
+                assert d.servers.len() == 1
+                assert d.servers[0].id == "linear"
+            }
+        }
+        assert saw_codex
+    }
 }
 
 test "discover_all_clients merges all candidate paths across all 9 clients and theme-only opencode.jsonc does not hide opencode.json" {

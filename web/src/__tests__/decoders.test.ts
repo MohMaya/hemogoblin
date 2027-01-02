@@ -149,6 +149,8 @@ describe('RPC runtime decoders', () => {
     expect((await client.call('get_bootstrap', {})).version).toBeTruthy();
     expect((await client.call('get_diagnostics', {})).uptime_ms).toBeGreaterThanOrEqual(0);
     expect((await client.call('list_clients', {})).clients.length).toBe(9);
+    expect((await client.call('preview_codex_recovery', {})).needs_recovery).toBe(false);
+    expect((await client.call('recover_codex_servers', {})).changed).toBe(false);
     expect((await client.call('list_connections', {})).groups.length).toBeGreaterThan(0);
     expect((await client.call('list_tools', {})).tools.length).toBeGreaterThan(0);
     expect((await client.call('list_profiles', {})).profiles.length).toBeGreaterThan(0);
