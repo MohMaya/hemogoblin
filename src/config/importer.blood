@@ -199,6 +199,10 @@ pub struct ClientImportResult {
     pub client_managed_ids: Vec<str> = []
     /// Server ID -> reason it must stay in the client file (features Linetap cannot reproduce).
     pub retained_servers: Map<str, str> = Map.new()
+    /// Server ID -> client-side restriction that would stop applying after migration.
+    pub guarded_servers: Map<str, str> = Map.new()
+    /// Gateway entries the client has switched off.
+    pub disabled_linetap_ids: Vec<str> = []
     pub missing_container: bool = false
 }
 
@@ -1663,6 +1667,7 @@ priv fn filter_self_loops(
     for srv in res.servers {
         if is_linetap_server_entry(srv, gateway_host, gateway_port, gateway_endpoint) {
             res.linetap_ids.push(srv.id.clone())
+            if !srv.enabled { res.disabled_linetap_ids.push(srv.id.clone()) }
             let _ = res.retained_servers.remove(srv.id)
             res.warnings.push("Skipped '${srv.id}' because it points back to the gateway.")
         } else if !res.retained_servers.contains(srv.id) {
@@ -2083,6 +2088,15 @@ priv fn probe_client(
             gateway_endpoint,
             extra_managed.view_of(),
         )
+        if client == .GrokBuild && (!parsed.servers.is_empty() || !parsed.linetap_ids.is_empty()) {
+            let pol = load_grok_policy(cand.path, read_res, home_dir, workspace_dir, grok_home)
+            apply_grok_policy(mut parsed, pol)
+            for hid in parsed.linetap_ids {
+                if parsed.disabled_linetap_ids.contains(hid) || pol.disabled_servers.contains(hid) {
+                    parsed.warnings.push("Grok Build has '$hid' turned off. Run 'grok mcp enable $hid' to use it.")
+                }
+            }
+        }
         let has_mcp_content = !parsed.servers.is_empty() || !parsed.linetap_ids.is_empty() || !parsed.client_managed_ids.is_empty()
         if has_mcp_content && !picked_primary_with_mcp {
             disc.primary_path = cand.path.clone()

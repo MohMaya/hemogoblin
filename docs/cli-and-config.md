@@ -168,7 +168,11 @@ enabled = true
 
 Grok Build drops tools whose names contain `__`, so keep the `?client=grok-build` query (or pass `--client grok-build` to `linetap stdio`). With it, Linetap advertises compatible names such as `fs_read_file` for `fs__read_file` and routes calls back to the original tool. Other clients keep their usual names.
 
-Migration honors `enabled = false`, `disabled_mcp_servers`, and `disabled_mcp_tools`, and carries over OAuth settings. Servers that rely on Grok-only features (`bearer_token_file`, `headers_helper`, setup templates, custom OAuth redirect hosts, or `${VAR:-default}` expansion) stay in `config.toml`.
+Migration honors `enabled = false`, `disabled_mcp_servers`, and `disabled_mcp_tools` (including user-level settings that apply to project servers), and carries over OAuth settings. Linetap leaves other names in `disabled_mcp_servers`, because Grok Build also applies that list to same-named servers from Claude, Cursor, and plugin configs.
+
+Grok Build matches permission rules against `<server>__<tool>`, so a server covered by a `deny` or `ask` MCP rule in Grok, Claude, or Cursor settings stays in `config.toml`. The same goes for a server that an administrator's `managed_config.toml` or `requirements.toml` configures, for every server while an MCP allow or deny list is in effect, and for a server whose ID Linetap already uses without the same restrictions. Hooks and rules passed on the command line are not inspected.
+
+Servers that rely on Grok-only features (`bearer_token_file`, `headers_helper`, setup templates, custom OAuth redirect hosts, or `${VAR:-default}` expansion) stay in `config.toml`.
 
 ## Configuration (`linetap.toml`)
 

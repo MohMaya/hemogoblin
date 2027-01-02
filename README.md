@@ -49,7 +49,7 @@ A keyboard-first React 19 / Strict TypeScript UI hosted inside a native macOS `W
   <tr>
     <td width="50%">
       <img src="docs/assets/ui-clients-dark.png" alt="Linetap Clients view in Dark mode" width="100%" />
-      <p align="center"><sub><strong>Clients (Dark)</strong> — 1-click Connect &amp; Migrate across 9 AI apps with live session attribution.</sub></p>
+      <p align="center"><sub><strong>Clients (Dark)</strong> — 1-click Connect &amp; Migrate across AI apps with live session attribution.</sub></p>
     </td>
     <td width="50%">
       <img src="docs/assets/ui-clients-light.png" alt="Linetap Clients view in Light mode" width="100%" />

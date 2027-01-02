@@ -78,6 +78,8 @@ pub struct ClientSyncOptions {
     pub codex_home: Option<str> = .None
     /// Optional explicit `GROK_HOME` directory override for Grok Build discovery and sync.
     pub grok_home: Option<str> = .None
+    /// Servers Linetap already has; migration skips their IDs, so Grok restrictions on them would be lost.
+    pub existing_servers: Vec<ServerConfig> = []
 }
 
 /// Dry-run preview plan produced before touching any file on disk.
@@ -1177,25 +1179,24 @@ priv fn toml_str_array_literal(items: [str]) -> str {
     out.to_str() ?? "[]"
 }
 
-/// Grok-specific edits: drop removed servers from `disabled_mcp_servers` and clear stale
-/// transport or disabled state on the `linetap` entry before it is (re)connected.
-priv fn push_grok_toml_ops(raw: str, remove_ids: [str], mode: SyncMode, mut ops: Vec<toml.EditOp>) {
+/// Grok-specific edits on connect: re-enable `linetap` and clear stale transport settings on it.
+/// Other `disabled_mcp_servers` names stay, because Grok applies them to same-named servers from
+/// every source it loads (Claude, Cursor, project, and plugin configs).
+priv fn push_grok_toml_ops(raw: str, mode: SyncMode, mut ops: Vec<toml.EditOp>) {
+    if mode == .Disconnect { return }
     let .Ok(doc) = try toml.parse(raw) else { return }
     let disabled = imp_toml_str_array(doc, "disabled_mcp_servers")
-    let kept: Vec<str> = []
-    for id in disabled {
-        if id != "linetap" && !contains_str(remove_ids, id) {
-            kept.push(id.clone())
+    if disabled.contains("linetap") {
+        let kept: Vec<str> = []
+        for id in disabled {
+            if id != "linetap" { kept.push(id.clone()) }
         }
-    }
-    if kept.len() != disabled.len() {
         if kept.is_empty() {
             ops.push(.Del { path: "disabled_mcp_servers", if_exists: true })
         } else {
             ops.push(.Set { path: "disabled_mcp_servers", raw_value: toml_str_array_literal(kept.view_of()), as_string: false })
         }
     }
-    if mode == .Disconnect { return }
     let stale: Vec<str> = [
         "type", "bearer_token_env_var", "bearer_token_file", "headers_helper", "headersHelper",
         "oauth", "oauth_client_id", "oauth_client_secret_env_var", "oauth_scopes", "setup", "urlTemplate",
@@ -1219,7 +1220,7 @@ priv fn patch_toml_client_text(
     let headers_key = client_toml_headers_key(client)
     let ops: Vec<toml.EditOp> = []
     if client == .GrokBuild {
-        push_grok_toml_ops(raw, remove_ids, opts.mode, mut ops)
+        push_grok_toml_ops(raw, opts.mode, mut ops)
     }
     for id in remove_ids {
         if opts.mode != .Disconnect && id == "linetap" {
@@ -1630,6 +1631,18 @@ pub fn preview_client_sync(
             opts.gateway_endpoint,
             extra_managed_ids.view_of(),
         )
+        if opts.client == .GrokBuild && opts.mode != .Disconnect {
+            let pol = load_grok_policy(target_path, original_text, home_dir, opts.workspace_dir, opts.grok_home)
+            apply_grok_policy(mut parsed, pol)
+            if pol.linetap_disabled_elsewhere {
+                warnings.push("Grok Build turns 'linetap' off in another config file. Run 'grok mcp enable linetap' after connecting.")
+            }
+            for srv in parsed.servers {
+                if grok_merge_drops_restrictions(opts.existing_servers.view_of(), srv) {
+                    parsed.guarded_servers.insert(srv.id.clone(), "Linetap already has a server with that ID without the same restrictions")
+                }
+            }
+        }
         // Propagate meaningful parse warnings (skip benign "no container" & self-loop skip notices).
         if !parsed.missing_container {
             for w in parsed.warnings {
@@ -1657,6 +1670,7 @@ pub fn preview_client_sync(
             if opts.mode == .ConnectAndMigrate {
                 let ws_root = resolve_workspace_root_from_target(target_path, opts.workspace_dir)
                 for srv in parsed.servers {
+                    if parsed.guarded_servers.contains(srv.id) { continue }
                     if opts.migrate_server_ids is .Some(want) && !contains_str(want.view_of(), srv.id) {
                         skipped_server_ids.push(srv.id.clone())
                         continue
@@ -1701,6 +1715,10 @@ pub fn preview_client_sync(
                 for (rid, reason) in parsed.retained_servers.entries() {
                     skipped_server_ids.push(rid.clone())
                     warnings.push("Kept '$rid' in '$target_path' because it $reason, which Linetap does not support.")
+                }
+                for (gid, reason) in parsed.guarded_servers.entries() {
+                    skipped_server_ids.push(gid.clone())
+                    warnings.push("Kept '$gid' in '$target_path' because $reason.")
                 }
                 for managed_id in parsed.client_managed_ids {
                     skipped_server_ids.push(managed_id.clone())
@@ -1774,6 +1792,11 @@ pub fn preview_client_sync_from_env(
         workspace_dir: opts.workspace_dir.clone()
         codex_home: if opts.codex_home.is_some() { opts.codex_home.clone() } else { codex_home_from_env() }
         grok_home: if opts.grok_home.is_some() { opts.grok_home.clone() } else { grok_home_from_env() }
+        existing_servers: {
+            let cp: Vec<ServerConfig> = []
+            for s in opts.existing_servers { cp.push(s.clone_val()) }
+            cp
+        }
     }
     preview_client_sync(eff_opts, home)?
 }

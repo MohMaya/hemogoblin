@@ -1554,6 +1554,13 @@ priv fn ctrl_build_sync_options(
         workspace_dir: ws_dir
         codex_home: runtime.codex_home.clone()
         grok_home: runtime.grok_home.clone()
+        existing_servers: {
+            let cp: Vec<ServerConfig> = []
+            if client == .GrokBuild {
+                for s in snap.config.servers { cp.push(s.clone_val()) }
+            }
+            cp
+        }
     })
 }
 

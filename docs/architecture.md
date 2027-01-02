@@ -51,6 +51,7 @@ flowchart LR
 | CLI | `src/main.blood` | Subcommands (`ui`, `serve`, `stdio`, `status`, `doctor`, `logs`, `restart`, `clients`, `import`, `auth`, `inspect`, `init`, `install-cli`). |
 | Config & Client Sync | `src/config/config.blood` | `schema_version = 1` TOML/JSON parsing, validation, profiles, diffing, atomic `0600` persistence. |
 | | `src/config/importer.blood` | JSONC/TOML discovery and parsing across 10 AI clients. |
+| | `src/config/grok_policy.blood` | Collects Grok Build restrictions from user, project, managed, and compatibility configs so migration preserves them. |
 | | `src/config/client_sync.blood` | Comment-preserving bidirectional patching, workspace-bound server detection, `0600` `.bak` backups, and restore. |
 | Gateway Engine | `src/gateway/engine.blood` | `GatewayEngine` state, `catalog_revision` / `event_revision` / `ui_state_revision` counters, `profile_cache`, `http_resolved_configs`, `snapshot_meta()`, and hot reload. |
 | | `src/gateway/router.blood` | Single `build_route_table_inner` path for both full `mcp.Catalog` builds and route-only projections: glob filters, collision disambiguation, SHA-256 rug-pull hashes, and token accounting. |

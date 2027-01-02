@@ -127,7 +127,7 @@ urlTemplate = "https://{tenant}.example/mcp"
         assert plan.patched_text.contains("theme = \"dark\" # keep me")
 
         let doc = toml.parse(plan.patched_text)?
-        assert imp_toml_str_array(doc, "disabled_mcp_servers") == ["from-claude"]
+        assert imp_toml_str_array(doc, "disabled_mcp_servers") == ["paused", "from-claude"]
         let assert .Some(servers) = doc.get_table("mcp_servers")
         for id in ["rotating", "helper", "session", "fallback", "templated"] {
             assert servers.get_table(id).is_some()
@@ -156,6 +156,89 @@ urlTemplate = "https://{tenant}.example/mcp"
         let assert .Some(bak) = applied.backup_path
         let _ = restore_client_sync(bak, .None, .Some(backup_dir), .Some(home), .None, .None, .Some(grok_home))?
         assert std.sys.Fs.read_text(path)? == original
+    }
+}
+
+test "Grok Build migration honors user-level restrictions for project servers" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("linetap_grok_project")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let repo = "${dir.path()}/repo"
+        std.sys.Fs.make_dir_all("$home/.grok")?
+        std.sys.Fs.make_dir_all("$repo/.grok")?
+        let user = "$home/.grok/config.toml"
+        let project = "$repo/.grok/config.toml"
+        std.sys.write_text(user, "disabled_mcp_servers = [\"off\"]\n[disabled_mcp_tools]\nproj = [\"delete_all\"]\n")?
+        std.sys.write_text(project, "[mcp_servers.off]\nurl = \"https://off.example/mcp\"\n[mcp_servers.proj]\nurl = \"https://proj.example/mcp\"\n")?
+
+        let disc = probe_client(.GrokBuild, home, .Some(repo.clone()), "127.0.0.1", 7420u16, "/mcp")
+        assert disc.servers.len() == 2
+        assert !disc.servers[0].enabled
+        assert disc.servers[1].filters.disabled_tools == ["delete_all"]
+
+        let opts = ClientSyncOptions { client: .GrokBuild, target_path: .Some(project.clone()) }
+        let plan = preview_client_sync(opts, home)?
+        assert plan.migrated_server_ids == ["off", "proj"]
+        assert !plan.migrated_servers[0].enabled
+        assert plan.migrated_servers[1].filters.disabled_tools == ["delete_all"]
+
+        // An existing Linetap server with the same ID would win the merge and drop the filter.
+        let clash = ServerConfig { id: "proj", name: "proj", transport: .Http { url: "https://proj.example/mcp" } }
+        let clash_plan = preview_client_sync(ClientSyncOptions {
+            client: .GrokBuild
+            target_path: .Some(project.clone())
+            existing_servers: [clash]
+        }, home)?
+        assert clash_plan.migrated_server_ids == ["off"]
+        assert clash_plan.skipped_server_ids == ["proj"]
+
+        // Disconnecting leaves the user's disabled list alone.
+        let off_text = "disabled_mcp_servers = [\"linetap\"]\n[mcp_servers.linetap]\nurl = \"http://127.0.0.1:7420/mcp\"\n"
+        let gone = patch_client_config_text(.GrokBuild, off_text, user, ["linetap"], ClientSyncOptions { client: .GrokBuild, mode: .Disconnect })?
+        assert imp_toml_str_array(toml.parse(gone)?, "disabled_mcp_servers") == ["linetap"]
+        std.sys.write_text(user, off_text)?
+        let off_disc = probe_client(.GrokBuild, home, .None, "127.0.0.1", 7420u16, "/mcp")
+        assert off_disc.warnings.len() == 2
+        assert off_disc.warnings[1].contains("grok mcp enable linetap")
+    }
+}
+
+test "Grok Build migration keeps servers protected by permission rules or MCP policy" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("linetap_grok_rules")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let repo = "${dir.path()}/repo"
+        let sub = "$repo/sub"
+        for d in ["$home/.grok", "$home/.claude", "$repo/.git", "$repo/.grok", "$sub/.cursor"] {
+            std.sys.Fs.make_dir_all(d)?
+        }
+        let cfg = r#"[permission]
+deny = ["Bash(rm *)", "MCPTool(sales__delete_*)", "MCPTool(*__purge)", "mcp__*"]
+rules = [{ action = "ask", tool = "mcp", pattern = "ops__*" }]
+"#
+        for id in ["sales", "ops", "gh", "db", "team", "free"] {
+            cfg.push("\n[mcp_servers.$id]\nurl = \"https://$id.example/mcp\"\n")
+        }
+        let path = "$home/.grok/config.toml"
+        std.sys.write_text(path, cfg)?
+        std.sys.write_text("$home/.claude/settings.json", r#"{"permissions":{"deny":["mcp__gh"]}}"#)?
+        std.sys.write_text("$repo/.grok/config.toml", "[permission]\nask = [\"MCPTool(team__*)\"]\n")?
+        std.sys.write_text("$sub/.cursor/cli.json", r#"{"permissions":{"deny":["Mcp(db:drop)"]}}"#)?
+
+        let opts = ClientSyncOptions { client: .GrokBuild, workspace_dir: .Some(sub.clone()) }
+        // A cross-server rule such as `*__purge` protects every server.
+        assert preview_client_sync(opts, home)?.migrated_server_ids.is_empty()
+
+        std.sys.write_text(path, cfg.replace(", \"MCPTool(*__purge)\"", ""))?
+        let plan = preview_client_sync(opts, home)?
+        assert plan.migrated_server_ids == ["free"]
+        assert plan.skipped_server_ids.len() == 5
+        assert std.text.join(plan.warnings, "\n").contains("MCPTool(sales__delete_*)")
+
+        std.sys.write_text("$home/.grok/requirements.toml", "[[denied_mcp_servers]]\nserver_name = \"free\"\n")?
+        assert preview_client_sync(opts, home)?.migrated_server_ids.is_empty()
     }
 }
 

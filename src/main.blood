@@ -1912,6 +1912,14 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
             config_path: parsed.config.clone()
             codex_home: codex_home_from_env()
             grok_home: grok_home_from_env()
+            workspace_dir: if client == .GrokBuild { .Some(".") } else { .None }
+            existing_servers: {
+                let cp: Vec<ServerConfig> = []
+                if client == .GrokBuild {
+                    for s in cfg.servers { cp.push(s.clone_val()) }
+                }
+                cp
+            }
         }
         let plan = match try preview_client_sync_from_env(opts) {
             .Ok(p) => p
@@ -1919,6 +1927,9 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
                 std.sys.Stdio.eprintln("linetap clients $action: ${e.message}")
                 return 1u8
             }
+        }
+        if !parsed.json {
+            for w in plan.warnings { std.sys.Stdio.eprintln("warning: $w") }
         }
         if !parsed.write {
             if parsed.json {
