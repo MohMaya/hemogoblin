@@ -74,6 +74,8 @@ pub struct ClientSyncOptions {
     pub migrate_server_ids: Option<Vec<str>> = .None
     /// Optional workspace root directory used for discovery and `PinAbsolutePaths`.
     pub workspace_dir: Option<str> = .None
+    /// Optional explicit `CODEX_HOME` directory override for Codex discovery and sync.
+    pub codex_home: Option<str> = .None
 }
 
 /// Dry-run preview plan produced before touching any file on disk.
@@ -1454,8 +1456,18 @@ pub fn client_connection_status(
     gateway_host: str = "127.0.0.1",
     gateway_port: u16 = 7420u16,
     gateway_endpoint: str = "/mcp",
+    extra_managed_ids: [str] = [],
 ) -> ClientConnectionStatus {
-    let parsed = parse_client_config(client, text, source_path, .Global, gateway_host, gateway_port, gateway_endpoint)
+    let parsed = parse_client_config(
+        client,
+        text,
+        source_path,
+        .Global,
+        gateway_host,
+        gateway_port,
+        gateway_endpoint,
+        extra_managed_ids,
+    )
     let has_hemo = !parsed.hemogoblin_ids.is_empty()
     let has_other = !parsed.servers.is_empty()
     if has_hemo && has_other {
@@ -1482,7 +1494,7 @@ pub fn preview_client_sync(
             target_path = p.clone()
         }
         _ => {
-            let candidates = client_candidate_paths(opts.client, home_dir, opts.workspace_dir)
+            let candidates = client_candidate_paths(opts.client, home_dir, opts.workspace_dir, opts.codex_home)
             let picked_with_mcp = false
             let picked_any = false
             for cand in candidates {
@@ -1495,6 +1507,11 @@ pub fn preview_client_sync(
                 }
                 let txt_opt: Option<str> = try std.sys.Fs.read_text(cand.path)
                 if txt_opt is .Some(txt) {
+                    let cand_managed: Vec<str> = if opts.client == .Codex {
+                        codex_bundled_ids_for_config(cand.path, home_dir, txt, opts.codex_home)
+                    } else {
+                        []
+                    }
                     let p = parse_client_config(
                         opts.client,
                         txt,
@@ -1503,8 +1520,9 @@ pub fn preview_client_sync(
                         opts.gateway_host,
                         opts.gateway_port,
                         opts.gateway_endpoint,
+                        cand_managed.view_of(),
                     )
-                    if (!p.servers.is_empty() || !p.hemogoblin_ids.is_empty()) && !picked_with_mcp {
+                    if (!p.servers.is_empty() || !p.hemogoblin_ids.is_empty() || !p.client_managed_ids.is_empty()) && !picked_with_mcp {
                         target_path = cand.path.clone()
                         scope = cand.scope
                         picked_with_mcp = true
@@ -1512,7 +1530,7 @@ pub fn preview_client_sync(
                 }
             }
             if !picked_any {
-                target_path = default_client_target_path(opts.client, home_dir, opts.workspace_dir, opts.scope)
+                target_path = default_client_target_path(opts.client, home_dir, opts.workspace_dir, opts.scope, opts.codex_home)
                 scope = opts.scope
             }
         }
@@ -1528,6 +1546,12 @@ pub fn preview_client_sync(
         ""
     }
 
+    let extra_managed_ids: Vec<str> = if file_existed && opts.client == .Codex {
+        codex_bundled_ids_for_config(target_path, home_dir, original_text, opts.codex_home)
+    } else {
+        []
+    }
+
     let status: ClientConnectionStatus = if !file_existed {
         .NotFound
     } else {
@@ -1538,6 +1562,7 @@ pub fn preview_client_sync(
             opts.gateway_host,
             opts.gateway_port,
             opts.gateway_endpoint,
+            extra_managed_ids.view_of(),
         )
     }
 
@@ -1557,6 +1582,7 @@ pub fn preview_client_sync(
             opts.gateway_host,
             opts.gateway_port,
             opts.gateway_endpoint,
+            extra_managed_ids.view_of(),
         )
         // Propagate meaningful parse warnings (skip benign "no container" & self-loop skip notices).
         if !parsed.missing_container {
@@ -1675,12 +1701,30 @@ pub fn preview_client_sync(
     }
 }
 
-/// Convenience wrapper for `preview_client_sync` reading `$HOME` from the environment.
+/// Convenience wrapper for `preview_client_sync` reading `$HOME` (and optional `$CODEX_HOME`) from the environment.
 pub fn preview_client_sync_from_env(
     opts: ClientSyncOptions,
 ) -> ClientSyncPlan needs { std.sys.Env, std.sys.Fs } fails { ClientSyncError } {
     let home = std.sys.Env.var("HOME") ?? ""
-    preview_client_sync(opts, home)?
+    let eff_opts = ClientSyncOptions {
+        client: opts.client
+        target_path: opts.target_path.clone()
+        scope: opts.scope
+        mode: opts.mode
+        workspace_policy: opts.workspace_policy
+        gateway_host: opts.gateway_host.clone()
+        gateway_port: opts.gateway_port
+        gateway_endpoint: opts.gateway_endpoint.clone()
+        profile: opts.profile.clone()
+        bearer_token: opts.bearer_token.clone()
+        use_stdio: opts.use_stdio
+        launcher_path: opts.launcher_path.clone()
+        config_path: opts.config_path.clone()
+        migrate_server_ids: opts.migrate_server_ids.clone()
+        workspace_dir: opts.workspace_dir.clone()
+        codex_home: if opts.codex_home.is_some() { opts.codex_home.clone() } else { codex_home_from_env() }
+    }
+    preview_client_sync(eff_opts, home)?
 }
 
 /// Returns the default private backup directory for client config snapshots.
@@ -2031,6 +2075,7 @@ pub fn restore_client_sync(
     backup_dir: Option<str> = .None,
     home_dir: Option<str> = .None,
     workspace_dir: Option<str> = .None,
+    codex_home: Option<str> = .None,
 ) -> ClientRestoreResult needs { std.sys.Fs, ProcessMetricsSys } fails { ClientSyncError } {
     let clean_backup = backup_path.trim().clone()
     if sync_has_invalid_path_segments(clean_backup) {
@@ -2115,7 +2160,7 @@ pub fn restore_client_sync(
 
     let matches_known_candidate = false
     if home_dir is .Some(h) && !h.trim().is_empty() {
-        let cands = client_candidate_paths(client, h, workspace_dir)
+        let cands = client_candidate_paths(client, h, workspace_dir, codex_home)
         for cand in cands {
             if sync_canonical_path(cand.path) == .Some(canon_target.clone()) {
                 matches_known_candidate = true
@@ -2159,4 +2204,689 @@ pub fn restore_client_sync(
         target_path: raw_target
         restored_bytes: raw_bytes.len()
     }
+}
+
+// ============================================================================
+// Surgical Codex Recovery Engine
+// ============================================================================
+
+/// One Codex-managed `[mcp_servers.<id>]` entry recovered from a backup or gateway config.
+@derive(Eq, Show)
+pub struct RecoveredCodexServer {
+    pub id: str
+    pub source: str
+    pub toml_snippet: str
+    pub lossless: bool
+}
+
+/// Dry-run plan to restore missing Codex-managed MCP servers and prune stale entries from Hemogoblin.
+pub struct CodexRecoveryPlan {
+    pub target_path: str
+    pub file_existed: bool
+    pub needs_recovery: bool
+    pub changed: bool
+    pub diff: str
+    pub original_text: str
+    pub patched_text: str
+    pub restorable_servers: Vec<RecoveredCodexServer> = []
+    pub restorable_server_ids: Vec<str> = []
+    pub stale_gateway_server_ids: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+/// Outcome of applying a `CodexRecoveryPlan` to disk.
+@derive(Eq, Show)
+pub struct CodexRecoveryApplied {
+    pub target_path: str
+    pub changed: bool
+    pub backup_path: Option<str> = .None
+    pub restored_server_ids: Vec<str> = []
+    pub removed_gateway_server_ids: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+priv fn push_toml_scalar(mut out: std.bytes.Bytes, v: toml.Value) {
+    match v {
+        .Str { v: s } => toml.write_toml_basic_str(mut out, s)
+        .Int { v: n } => out.push_i64(n)
+        .Float { v: f } => out.push_str(std.text.show(f))
+        .Bool { v: b } => out.push_str(if b { "true" } else { "false" })
+        .DateTime { raw, .. } => out.push_str(raw)
+        .Array { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0u64 { out.push_str(", ") }
+                push_toml_value_inline(mut out, items[i])
+            }
+            out.push_byte(']')
+        }
+        .Table { entries } => {
+            out.push_str("{ ")
+            for i in 0..entries.len() {
+                if i > 0u64 { out.push_str(", ") }
+                toml.write_toml_key_seg(mut out, entries[i].key)
+                out.push_str(" = ")
+                push_toml_value_inline(mut out, entries[i].value)
+            }
+            out.push_str(" }")
+        }
+    }
+}
+
+priv fn push_toml_value_inline(mut out: std.bytes.Bytes, v: toml.Value) {
+    push_toml_scalar(mut out, v)
+}
+
+priv fn render_toml_table_section(
+    header_parts: [str],
+    entries: [toml.Entry],
+    mut out: std.bytes.Bytes,
+) {
+    let has_scalar = false
+    for ent in entries {
+        if !(ent.value is .Table { .. }) {
+            has_scalar = true
+            break
+        }
+    }
+    if has_scalar || entries.is_empty() {
+        out.push_byte('[')
+        toml.write_toml_key_path(mut out, header_parts)
+        out.push_str("]\n")
+        for ent in entries {
+            if !(ent.value is .Table { .. }) {
+                toml.write_toml_key_seg(mut out, ent.key)
+                out.push_str(" = ")
+                push_toml_value_inline(mut out, ent.value)
+                out.push_byte('\n')
+            }
+        }
+    }
+    for ent in entries {
+        if ent.value is .Table { entries: sub_entries } {
+            let sub_header: Vec<str> = []
+            for p in header_parts { sub_header.push(p.clone()) }
+            sub_header.push(ent.key.clone())
+            if out.len() > 0u64 { out.push_byte('\n') }
+            render_toml_table_section(sub_header.view_of(), sub_entries.view_of(), mut out)
+        }
+    }
+}
+
+priv fn render_toml_server_table(server_id: str, tbl: toml.Value) -> Option<str> {
+    let .Table { entries } = tbl else { return .None }
+    let out = std.bytes.Bytes.new()
+    let header: Vec<str> = ["mcp_servers", server_id.clone()]
+    render_toml_table_section(header.view_of(), entries.view_of(), mut out)
+    let snippet = out.to_str() ?? ""
+    if snippet.trim().is_empty() {
+        return .None
+    }
+    if (try toml.parse(snippet)).is_err() {
+        return .None
+    }
+    .Some(snippet)
+}
+
+/// Extracts the exact `[mcp_servers.<server_id>]` section(s) and nested subtables from `backup_text`.
+/// Preserves comments, formatting, `enabled`, `tools.*`, `env`, and `env_vars` byte-for-byte via CST.
+/// Falls back to clean TOML serialization when the entry is an inline table or dotted key.
+pub fn extract_codex_server_toml_snippet(backup_text: str, server_id: str) -> Option<str> {
+    let bytes: [u8] = backup_text
+    let cst_opt: Option<toml.CstDoc> = match try toml.parse_cst_bytes_with(bytes, .V1_1) {
+        .Ok(d) => .Some(d)
+        .Err(_) => match try toml.parse_cst_bytes_with(bytes, .V1_0) {
+            .Ok(d) => .Some(d)
+            .Err(_) => .None
+        }
+    }
+    if cst_opt is .Some(cst) {
+        let has_outside_dotted_keys = false
+        let buf = std.bytes.Bytes.new()
+        let matched = false
+        for sec in cst.sections {
+            if sec.kind == .Root {
+                for item in sec.items {
+                    if item is .Entry { entry } {
+                        if entry.keys.len() >= 2u64
+                            && entry.keys[0].name == "mcp_servers"
+                            && entry.keys[1].name == server_id
+                        {
+                            has_outside_dotted_keys = true
+                            break
+                        }
+                    }
+                }
+                continue
+            }
+            if sec.addr.len() == 1u64 && sec.addr[0].key == "mcp_servers" {
+                for item in sec.items {
+                    if item is .Entry { entry } {
+                        if entry.keys.len() >= 1u64 && entry.keys[0].name == server_id {
+                            has_outside_dotted_keys = true
+                            break
+                        }
+                    }
+                }
+                continue
+            }
+            if sec.addr.len() >= 2u64
+                && sec.addr[0].key == "mcp_servers"
+                && sec.addr[1].key == server_id
+            {
+                let start = sec.start_offset
+                let end = sec.end_offset
+                if start < end && end <= bytes.len() {
+                    let slice = bytes_slice_str(bytes, start, end).trim_end()
+                    if !slice.trim().is_empty() {
+                        if matched {
+                            buf.push_str("\n\n")
+                        }
+                        buf.push_str(slice)
+                        matched = true
+                    }
+                }
+            }
+        }
+        if matched && !has_outside_dotted_keys {
+            let snippet = buf.to_str() ?? ""
+            let trimmed = snippet.trim_end()
+            if !trimmed.is_empty() {
+                let with_nl = "$trimmed\n"
+                if (try toml.parse(with_nl)).is_ok() {
+                    return .Some(with_nl)
+                }
+            }
+        }
+    }
+    // Fallback for inline tables or dotted keys inside `[mcp_servers]` / root.
+    if (try toml.parse(backup_text)) is .Ok(doc) {
+        if doc.get_table("mcp_servers") is .Some(ms) {
+            if ms.get_table(server_id) is .Some(tbl) {
+                return render_toml_server_table(server_id, tbl)
+            }
+        }
+    }
+    .None
+}
+
+priv fn render_server_config_as_codex_toml(srv: ServerConfig) -> str {
+    let out = std.bytes.Bytes.new()
+    let seg = toml_seg(srv.id)
+    out.push_str("[mcp_servers.$seg]\n")
+    if !srv.enabled {
+        out.push_str("enabled = false\n")
+    }
+    match srv.transport {
+        .Stdio { command, args, cwd, env } => {
+            out.push_str("command = ")
+            toml.write_toml_basic_str(mut out, command)
+            out.push_byte('\n')
+            if !args.is_empty() {
+                out.push_str("args = ")
+                out.push_str(toml_str_array_literal(args.view_of()))
+                out.push_byte('\n')
+            }
+            if cwd is .Some(d) && !d.trim().is_empty() {
+                out.push_str("cwd = ")
+                toml.write_toml_basic_str(mut out, d)
+                out.push_byte('\n')
+            }
+            if !env.is_empty() {
+                out.push_str("\n[mcp_servers.$seg.env]\n")
+                for (k, v) in env.entries() {
+                    toml.write_toml_key_seg(mut out, k)
+                    out.push_str(" = ")
+                    toml.write_toml_basic_str(mut out, v)
+                    out.push_byte('\n')
+                }
+            }
+        }
+        .Http { url, headers, bearer_env, .. } => {
+            out.push_str("url = ")
+            toml.write_toml_basic_str(mut out, url)
+            out.push_byte('\n')
+            if bearer_env is .Some(be) && !be.trim().is_empty() {
+                out.push_str("bearer_token_env_var = ")
+                toml.write_toml_basic_str(mut out, be)
+                out.push_byte('\n')
+            }
+            if !headers.is_empty() {
+                out.push_str("\n[mcp_servers.$seg.http_headers]\n")
+                for (k, v) in headers.entries() {
+                    toml.write_toml_key_seg(mut out, k)
+                    out.push_str(" = ")
+                    toml.write_toml_basic_str(mut out, v)
+                    out.push_byte('\n')
+                }
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn list_sibling_codex_backups(target_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let parent = match try std.path.parent(target_path) {
+        .Ok(p) if !p.is_empty() => p
+        _ => return []
+    }
+    let entries = match try std.sys.Fs.list(parent) {
+        .Ok(e) => e
+        .Err(_) => return []
+    }
+    let names: Vec<str> = []
+    for ent in entries {
+        if ent.name.starts_with("config.toml.bak.") {
+            names.push(ent.name.clone())
+        }
+    }
+    // Sort newest first (timestamp suffixes are lexicographically ordered).
+    names.sort_by({ (a: str, b: str) -> Ordering =>
+        if a > b { .Less }
+        else if a < b { .Greater }
+        else { .Equal }
+    })
+    let out: Vec<str> = []
+    for name in names {
+        out.push(std.path.join(parent, name))
+    }
+    out
+}
+
+priv fn read_regular_text_nofollow(path: str) -> Option<str> needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    if st.kind != .File {
+        return .None
+    }
+    let raw = match try std.sys.Fs.read_regular_bounded_nofollow(path, 16_777_216u64) {
+        .Ok(b) => b
+        .Err(_) => return .None
+    }
+    match try raw.to_str() {
+        .Ok(t) => .Some(t)
+        .Err(_) => .None
+    }
+}
+
+priv fn collect_codex_servers_from_backup(
+    bak_path: str,
+    present_ids: Map<str, bool>,
+    mut seen_recovered: Map<str, bool>,
+    mut merged_bundled_ids: Vec<str>,
+    mut out: Vec<RecoveredCodexServer>,
+) needs { std.sys.Fs } {
+    let .Some(bak_text) = read_regular_text_nofollow(bak_path) else { return }
+    let doc = match try toml.parse(bak_text) {
+        .Ok(d) => d
+        .Err(_) => return
+    }
+    let .Some(.Table { entries }) = doc.get_table("mcp_servers") else { return }
+    if bak_text.contains("marketplaces") {
+        for bid in discover_codex_marketplace_bundled_server_ids(bak_text) {
+            push_unique_str_ignore_case(mut merged_bundled_ids, bid)
+        }
+    }
+    for ent in entries {
+        let id = ent.key
+        let low_id = std.text.ascii_lower_str(id.trim())
+        if present_ids.contains(low_id) || seen_recovered.contains(low_id) {
+            continue
+        }
+        if !(ent.value is .Table { .. }) {
+            continue
+        }
+        if !is_codex_managed_server_table(id, ent.value, merged_bundled_ids.view_of()) {
+            continue
+        }
+        if extract_codex_server_toml_snippet(bak_text, id) is .Some(snippet) {
+            seen_recovered.insert(low_id, true)
+            out.push(RecoveredCodexServer {
+                id: id.clone()
+                source: bak_path.clone()
+                toml_snippet: snippet
+                lossless: true
+            })
+        }
+    }
+}
+
+priv fn validate_codex_recovery_target(
+    target_path: str,
+    home_dir: str,
+    workspace_dir: Option<str> = .None,
+    require_known_target: bool = false,
+    codex_home: Option<str> = .None,
+) -> () needs { std.sys.Fs } fails { ClientSyncError } {
+    if sync_has_invalid_path_segments(target_path) {
+        fail sync_err("refused invalid Codex config path '$target_path'")
+    }
+    if (try std.sys.Fs.lstat(target_path)) is .Ok(st) {
+        if st.kind != .File {
+            fail sync_err("refused Codex config path '$target_path': existing target must be a regular non-symlink file")
+        }
+    }
+    if !require_known_target {
+        return
+    }
+    let .Some(canon_target) = sync_canonical_path(target_path) else {
+        fail sync_err("refused Codex config path '$target_path': failed to resolve target path")
+    }
+    let matches_known = false
+    if !home_dir.trim().is_empty() || codex_home.is_some() {
+        for cand in client_candidate_paths(.Codex, home_dir, workspace_dir, codex_home) {
+            if sync_canonical_path(cand.path) == .Some(canon_target.clone()) {
+                matches_known = true
+                break
+            }
+        }
+    } else {
+        matches_known = sync_is_known_global_config_suffix(.Codex, canon_target)
+            || sync_is_known_workspace_config_path(.Codex, canon_target)
+    }
+    if !matches_known {
+        fail sync_err("refused Codex recovery target '$target_path': not an allowed Codex configuration target")
+    }
+}
+
+/// Computes a surgical recovery plan that restores missing Codex-managed MCP servers from backups
+/// (or gateway config as a last resort) without disconnecting Hemogoblin or clobbering post-migration edits.
+/// Targets deleted `[mcp_servers.<id>]` tables from prior migrations.
+pub fn preview_codex_recovery(
+    home_dir: str,
+    backup_dir: str,
+    gateway_servers: [ServerConfig] = [],
+    target_path_override: Option<str> = .None,
+    require_known_target: bool = false,
+    workspace_dir: Option<str> = .None,
+    codex_home: Option<str> = .None,
+) -> CodexRecoveryPlan needs { std.sys.Fs } fails { ClientSyncError } {
+    let default_target = default_client_target_path(.Codex, home_dir, .None, .Global, codex_home)
+    let target_path = match target_path_override {
+        .Some(p) if !p.trim().is_empty() => p.trim().clone()
+        _ => default_target.clone()
+    }
+    validate_codex_recovery_target(target_path, home_dir, workspace_dir, require_known_target, codex_home)?
+    let file_existed = std.sys.Fs.exists(target_path) ?? false
+    let original_text = if file_existed {
+        try { std.sys.Fs.read_text(target_path)? } catch {
+            std.sys.IoError { kind, .. } => fail sync_err("failed to read '$target_path': $kind")
+            std.Malformed { .. } => fail sync_err("cannot recover '$target_path': file is not valid UTF-8")
+        }
+    } else {
+        ""
+    }
+    let present_ids: Map<str, bool> = Map.new()
+    if !original_text.trim().is_empty() {
+        if (try toml.parse(original_text)) is .Ok(doc) {
+            if doc.get_table("mcp_servers") is .Some(.Table { entries }) {
+                for ent in entries {
+                    present_ids.insert(std.text.ascii_lower_str(ent.key.trim()), true)
+                }
+            }
+        }
+    }
+
+    let bundled_ids = codex_bundled_ids_for_config(target_path, home_dir, original_text, codex_home)
+    let restorable: Vec<RecoveredCodexServer> = []
+    let seen_recovered: Map<str, bool> = Map.new()
+    let warnings: Vec<str> = []
+
+    // Priority 1: Hemogoblin's own timestamped Codex backups (newest first, capped at 20).
+    let canon_target = sync_canonical_path(target_path)
+    let canon_default = sync_canonical_path(default_target)
+    let is_default_global = match (canon_target, canon_default) {
+        (.Some(ct), .Some(cd)) => ct == cd
+        _ => false
+    }
+    if !backup_dir.trim().is_empty() && canon_target.is_some() {
+        if (try list_client_backups(backup_dir, .Some(.Codex))) is .Ok(baks) {
+            let scanned: u64 = 0u64
+            for bk in baks {
+                if scanned >= 20u64 {
+                    break
+                }
+                let target_matches = match (bk.target_path, canon_target) {
+                    (.Some(bt), .Some(ct)) => sync_canonical_path(bt) == .Some(ct.clone())
+                    (.None, .Some(_)) => is_default_global
+                    _ => false
+                }
+                if !target_matches {
+                    continue
+                }
+                scanned += 1u64
+                collect_codex_servers_from_backup(
+                    bk.backup_path,
+                    present_ids,
+                    mut seen_recovered,
+                    mut bundled_ids,
+                    mut restorable,
+                )
+            }
+        }
+    }
+
+    // Priority 2: Sibling Codex backups (`config.toml.bak.*`) sorted newest first, capped at 20.
+    let sib_scanned: u64 = 0u64
+    for sib in list_sibling_codex_backups(target_path) {
+        if sib_scanned >= 20u64 {
+            break
+        }
+        sib_scanned += 1u64
+        collect_codex_servers_from_backup(
+            sib,
+            present_ids,
+            mut seen_recovered,
+            mut bundled_ids,
+            mut restorable,
+        )
+    }
+
+    // Priority 3: Detect stale Codex-managed servers staged in `hemogoblin.toml`, and reconstruct
+    // missing ones from them only when no backup contained that server and we are targeting the
+    // global Codex config (never write global built-ins into a workspace `.codex/config.toml`).
+    let stale_gateway_server_ids: Vec<str> = []
+    for srv in gateway_servers {
+        let low_sid = std.text.ascii_lower_str(srv.id.trim())
+        if is_codex_managed_server_config(srv, bundled_ids.view_of()) {
+            stale_gateway_server_ids.push(srv.id.clone())
+            if is_default_global && !present_ids.contains(low_sid) && !seen_recovered.contains(low_sid) {
+                let snippet = render_server_config_as_codex_toml(srv)
+                if !snippet.trim().is_empty() && (try toml.parse(snippet)).is_ok() {
+                    seen_recovered.insert(low_sid, true)
+                    restorable.push(RecoveredCodexServer {
+                        id: srv.id.clone()
+                        source: "hemogoblin.toml"
+                        toml_snippet: snippet
+                        lossless: false
+                    })
+                    warnings.push("Reconstructed '${srv.id}' from hemogoblin.toml without a backup; Codex-only keys such as env_vars may be incomplete. Launch Codex Desktop once to refresh it.")
+                }
+            }
+        }
+    }
+
+    let patched_text = if restorable.is_empty() {
+        original_text.clone()
+    } else {
+        let eol = detect_eol(original_text)
+        let buf = std.bytes.Bytes.with_capacity(original_text.len() + 1024u64)
+        buf.push_str(original_text)
+        if original_text.len() > 0u64 {
+            if !original_text.ends_with("\n") {
+                buf.push_str(eol)
+            }
+            if !original_text.ends_with("\n\n") && !original_text.ends_with("\r\n\r\n") {
+                buf.push_str(eol)
+            }
+        }
+        for i in 0..restorable.len() {
+            if i > 0u64 {
+                buf.push_str(eol)
+            }
+            let normalized = if eol == "\r\n" {
+                restorable[i].toml_snippet.replace("\r\n", "\n").replace("\n", "\r\n")
+            } else {
+                restorable[i].toml_snippet.clone()
+            }
+            buf.push_str(normalized)
+            if !normalized.ends_with("\n") {
+                buf.push_str(eol)
+            }
+        }
+        buf.to_str() ?? original_text.clone()
+    }
+
+    if !restorable.is_empty() && (try toml.parse(patched_text)).is_err() {
+        fail sync_err("recovered Codex TOML failed validation; aborting to preserve original file")
+    }
+
+    let restorable_server_ids: Vec<str> = []
+    for r in restorable {
+        restorable_server_ids.push(r.id.clone())
+    }
+    let changed = patched_text != original_text
+    let diff = if changed { build_unified_diff(target_path, original_text, patched_text) } else { "" }
+    let needs_recovery = !restorable.is_empty() || !stale_gateway_server_ids.is_empty()
+
+    CodexRecoveryPlan {
+        target_path
+        file_existed
+        needs_recovery
+        changed
+        diff
+        original_text
+        patched_text
+        restorable_servers: restorable
+        restorable_server_ids
+        stale_gateway_server_ids
+        warnings
+    }
+}
+
+/// Atomically applies a `CodexRecoveryPlan`, saving a fresh `0600` backup before editing.
+pub fn apply_codex_recovery(
+    plan: CodexRecoveryPlan,
+    backup_dir: str,
+) -> CodexRecoveryApplied needs { std.sys.Fs, std.sys.Clock, ProcessMetricsSys } fails { ClientSyncError } {
+    if !plan.changed {
+        return CodexRecoveryApplied {
+            target_path: plan.target_path.clone()
+            changed: false
+            backup_path: .None
+            restored_server_ids: plan.restorable_server_ids.clone()
+            removed_gateway_server_ids: plan.stale_gateway_server_ids.clone()
+            warnings: plan.warnings.clone()
+        }
+    }
+
+    let backup_path_opt: Option<str> = .None
+    validate_codex_recovery_target(plan.target_path, "", .None, false)?
+    if plan.file_existed {
+        let live_bytes = try { std.sys.Fs.read(plan.target_path)? } catch {
+            e => fail sync_err("failed to read '${plan.target_path}' before backup: ${e.kind}")
+        }
+        let expected_bytes: [u8] = plan.original_text
+        if live_bytes.view_of() != expected_bytes {
+            fail sync_err("target file '${plan.target_path}' changed on disk since preview; re-run preview before applying")
+        }
+        let clean_bdir = trim_trailing_slash(backup_dir)
+        try { std.sys.Fs.make_dir_all(clean_bdir)? } catch {
+            e => fail sync_err("failed to create backup directory '$clean_bdir': ${e.kind}")
+        }
+        let ts = format_backup_timestamp()
+        let candidate = "$clean_bdir/codex-$ts.bak"
+        let seq: u64 = 1u64
+        while std.sys.Fs.exists(candidate) ?? false {
+            candidate = "$clean_bdir/codex-$ts-$seq.bak"
+            seq += 1u64
+        }
+        if !write_private_bytes_0600(candidate, live_bytes.view_of()) {
+            fail sync_err("failed to write private 0600 backup '$candidate'")
+        }
+        let meta = encode_backup_meta(.Codex, plan.target_path, ts, live_bytes.len())
+        let meta_bytes: [u8] = meta
+        let _ = write_private_bytes_0600(meta_path_for_backup(candidate), meta_bytes)
+        backup_path_opt = .Some(move candidate)
+    }
+
+    if (try std.path.parent(plan.target_path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            e => fail sync_err("failed to create parent directory '$parent': ${e.kind}")
+        }
+    }
+    let patched_bytes: [u8] = plan.patched_text
+    if !write_private_bytes_0600(plan.target_path, patched_bytes) {
+        fail sync_err("failed to atomically write '${plan.target_path}'")
+    }
+
+    CodexRecoveryApplied {
+        target_path: plan.target_path.clone()
+        changed: true
+        backup_path: backup_path_opt
+        restored_server_ids: plan.restorable_server_ids.clone()
+        removed_gateway_server_ids: plan.stale_gateway_server_ids.clone()
+        warnings: plan.warnings.clone()
+    }
+}
+
+/// Returns human-readable warnings for profiles whose explicit `servers` allowlist contains only
+/// IDs being pruned, explaining that the allowlist was kept non-empty to stay fail-closed.
+pub fn codex_prune_profile_warnings(cfg: GatewayConfig, ids: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if ids.is_empty() {
+        return out
+    }
+    for p in cfg.profiles {
+        if p.servers.is_empty() {
+            continue
+        }
+        let remaining: u64 = 0u64
+        for sid in p.servers {
+            if !contains_str_ignore_ascii_case(ids, sid) {
+                remaining += 1u64
+            }
+        }
+        if remaining == 0u64 {
+            out.push("Profile '${p.name}' only listed removed Codex-managed server(s); kept its allowlist non-empty so it stays restricted (0 servers) instead of allowing all servers.")
+        }
+    }
+    out
+}
+
+/// Removes stale Codex-managed server IDs from `cfg.servers` and any profile server allowlists
+/// (keeping an explicit profile allowlist non-empty if pruning would empty it, since empty means allow-all).
+pub fn prune_codex_managed_servers(mut cfg: GatewayConfig, ids: [str]) -> Vec<str> {
+    if ids.is_empty() {
+        return []
+    }
+    let removed: Vec<str> = []
+    let kept_servers: Vec<ServerConfig> = []
+    for srv in cfg.servers {
+        if contains_str_ignore_ascii_case(ids, srv.id) {
+            removed.push(srv.id.clone())
+        } else {
+            kept_servers.push(srv.clone_val())
+        }
+    }
+    if removed.is_empty() {
+        return removed
+    }
+    cfg.servers = move kept_servers
+    for i in 0..cfg.profiles.len() {
+        if !cfg.profiles[i].servers.is_empty() {
+            let kept_ps: Vec<str> = []
+            for sid in cfg.profiles[i].servers {
+                if !contains_str_ignore_ascii_case(ids, sid) {
+                    kept_ps.push(sid.clone())
+                }
+            }
+            if !kept_ps.is_empty() {
+                cfg.profiles[i].servers = move kept_ps
+            }
+        }
+    }
+    removed
 }

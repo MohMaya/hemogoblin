@@ -204,6 +204,7 @@ pub struct DiscoveredConfigFile {
     pub warnings: Vec<str> = []
     pub has_hemogoblin: bool = false
     pub hemogoblin_ids: Vec<str> = []
+    pub client_managed_ids: Vec<str> = []
     pub workspace_scoped_server_ids: Vec<str> = []
 }
 
@@ -218,6 +219,7 @@ pub struct ClientDiscovery {
     pub warnings: Vec<str> = []
     pub has_hemogoblin: bool = false
     pub hemogoblin_ids: Vec<str> = []
+    pub client_managed_ids: Vec<str> = []
 }
 
 /// Summary returned when merging imported servers into an existing `GatewayConfig`.
@@ -912,41 +914,387 @@ priv fn imp_toml_str_map(tbl: toml.Value, key: str) -> Map<str, str> {
     out
 }
 
-priv fn is_codex_host_managed_server(
-    id: str,
-    command: str,
-    env_vars: Vec<str>,
-    env: Map<str, str>,
-) -> bool {
-    for ev in env_vars {
-        let low_ev = std.text.ascii_lower_str(ev.trim())
-        if low_ev.starts_with("browser_use_access_") || low_ev.starts_with("codex_app_runtime_") {
-            return true
-        }
+priv fn normalize_lower_path(raw: str) -> str {
+    std.text.ascii_lower_str(raw.trim()).replace("\\", "/")
+}
+
+priv fn contains_str_ignore_ascii_case(items: [str], needle: str) -> bool {
+    let want = std.text.ascii_lower_str(needle.trim())
+    if want.is_empty() {
+        return false
     }
-    let low_cmd = std.text.ascii_lower_str(command.trim())
-    if low_cmd.contains("chatgpt.app/contents/resources/")
-        || low_cmd.contains("codex.app/contents/resources/")
-        || low_cmd.contains("/cua_node/")
-        || low_cmd.contains("\\cua_node\\")
-    {
-        return true
-    }
-    let low_id = std.text.ascii_lower_str(id.trim())
-    let base = basename_of_command(command)
-    if low_id == "node_repl" || low_id == "cua_repl" || base == "node_repl" || base == "cua_repl" {
-        if env.contains("NODE_REPL_TRUSTED_SERVICES")
-            || env.contains("SKY_CUA_SERVICE_PATH")
-            || env.contains("BROWSER_USE_CODEX_APP_VERSION")
-            || env.contains("CODEX_HOME")
-        {
+    for item in items {
+        if std.text.ascii_lower_str(item.trim()) == want {
             return true
         }
     }
     false
 }
 
-priv fn parse_codex_raw(text: str, source_path: str, scope: ConfigScope) -> ClientImportResult {
+priv fn push_unique_str_ignore_case(mut out: Vec<str>, candidate: str) {
+    let trimmed = candidate.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    if !contains_str_ignore_ascii_case(out.view_of(), trimmed) {
+        out.push(trimmed.clone())
+    }
+}
+
+/// Reads `CODEX_HOME` from the environment, trimmed without trailing slashes (`.None` when unset/empty).
+pub fn codex_home_from_env() -> Option<str> needs { std.sys.Env } {
+    let raw = std.sys.Env.var("CODEX_HOME") ?? return .None
+    let clean = raw.trim().clone()
+    while clean.len() > 1u64 && clean.ends_with("/") {
+        clean = clean[0..clean.len() - 1u64].clone()
+    }
+    if clean.is_empty() {
+        .None
+    } else {
+        .Some(clean)
+    }
+}
+
+/// Extracts the Codex home directory path when `source_path` points at `<dir>/config.toml`.
+/// Only called for `.Codex` configs, so custom `CODEX_HOME` directories work identically to `~/.codex`.
+pub fn codex_home_from_config_path(source_path: str) -> Option<str> {
+    let norm = normalize_lower_path(source_path)
+    if norm.ends_with("/config.toml") {
+        let trimmed = source_path.trim()
+        let keep_len = trimmed.len() - 12u64 // strip "/config.toml"
+        if keep_len > 0u64 {
+            return .Some(trimmed[0..keep_len].clone())
+        }
+    }
+    .None
+}
+
+priv fn collect_mcp_server_ids_from_json(text: str, mut out: Vec<str>) {
+    let clean = strip_jsonc(text)
+    let doc = match try std.json.Doc.parse(clean) {
+        .Ok(d) => d
+        .Err(_) => return
+    }
+    let .Some(servers_obj) = doc.root().get("mcpServers") else { return }
+    if !servers_obj.is_object() { return }
+    let it = servers_obj.fields()
+    while it.next(servers_obj) is .Some(field) {
+        push_unique_str_ignore_case(mut out, field.key_str())
+    }
+}
+
+priv fn scan_codex_plugin_dir_for_mcp_ids(
+    dir: str,
+    depth: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > 3u64 {
+        return
+    }
+    let st = match try std.sys.Fs.lstat(dir) {
+        .Ok(s) => s
+        .Err(_) => return
+    }
+    if st.kind != .Dir {
+        return
+    }
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(e) => e
+        .Err(_) => return
+    }
+    for ent in entries {
+        if ent.name == "node_modules" || ent.name == "." || ent.name == ".." {
+            continue
+        }
+        let child = join_base_rel(dir, ent.name)
+        let child_st = match try std.sys.Fs.lstat(child) {
+            .Ok(s) => s
+            .Err(_) => continue
+        }
+        if child_st.kind == .Dir {
+            if depth < 3u64 {
+                scan_codex_plugin_dir_for_mcp_ids(child, depth + 1u64, mut out)
+            }
+        } else if child_st.kind == .File {
+            let low = std.text.ascii_lower_str(ent.name)
+            if low == ".mcp.json" || low == "mcp.json" {
+                let raw_buf = match try std.sys.Fs.read_regular_bounded_nofollow(child, 2_097_152u64) {
+                    .Ok(b) => b
+                    .Err(_) => continue
+                }
+                if (try raw_buf.to_str()) is .Ok(txt) {
+                    collect_mcp_server_ids_from_json(txt, mut out)
+                }
+            }
+        }
+    }
+}
+
+priv fn append_codex_marketplace_roots(config_text: str, mut roots: Vec<str>) {
+    if !config_text.contains("marketplaces") {
+        return
+    }
+    if (try toml.parse(config_text)) is .Ok(doc) {
+        if doc.get_table("marketplaces") is .Some(.Table { entries }) {
+            for ent in entries {
+                let low_name = std.text.ascii_lower_str(ent.key.trim())
+                if low_name.starts_with("openai-bundled") || low_name.starts_with("openai-primary-runtime") {
+                    if ent.value.get_str("source") is .Some(src) {
+                        let s = src.trim()
+                        if !s.is_empty() {
+                            push_unique_str_ignore_case(mut roots, s)
+                            push_unique_str_ignore_case(mut roots, join_base_rel(s, "plugins"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Discovers MCP server IDs declared only by `[marketplaces.openai-bundled*]` / `[marketplaces.openai-primary-runtime*]`
+/// entries inside `config_text`. Returns immediately when `config_text` does not mention `marketplaces`.
+pub fn discover_codex_marketplace_bundled_server_ids(
+    config_text: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    if !config_text.contains("marketplaces") {
+        return []
+    }
+    let roots: Vec<str> = []
+    append_codex_marketplace_roots(config_text, mut roots)
+    let out: Vec<str> = []
+    for root in roots {
+        scan_codex_plugin_dir_for_mcp_ids(root, 0u64, mut out)
+    }
+    out.sort()
+    out
+}
+
+/// Discovers MCP server IDs across multiple Codex home directories and optional `config_text` marketplaces.
+pub fn discover_codex_bundled_server_ids_multi(
+    codex_homes: [str],
+    config_text: str = "",
+) -> Vec<str> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    for ch in codex_homes {
+        let clean_home = ch.trim()
+        if !clean_home.is_empty() {
+            push_unique_str_ignore_case(mut roots, join_base_rel(clean_home, "plugins/cache/openai-bundled"))
+            push_unique_str_ignore_case(mut roots, join_base_rel(clean_home, "plugins/cache/openai-primary-runtime"))
+        }
+    }
+    append_codex_marketplace_roots(config_text, mut roots)
+    let out: Vec<str> = []
+    for root in roots {
+        scan_codex_plugin_dir_for_mcp_ids(root, 0u64, mut out)
+    }
+    out.sort()
+    out
+}
+
+/// Discovers MCP server IDs declared by Codex's bundled/primary-runtime plugin manifests.
+/// Intentionally skips `openai-curated` / `openai-curated-remote` (third-party connectors).
+pub fn discover_codex_bundled_server_ids(
+    codex_home: str,
+    config_text: str = "",
+) -> Vec<str> needs { std.sys.Fs } {
+    let homes: Vec<str> = if codex_home.trim().is_empty() { [] } else { [codex_home.clone()] }
+    discover_codex_bundled_server_ids_multi(homes.view_of(), config_text)
+}
+
+/// Discovers bundled/primary-runtime Codex MCP server IDs relevant to `target_path`.
+/// When `codex_home` is explicitly set, avoids scanning `$HOME/.codex` so isolated homes stay isolated.
+pub fn codex_bundled_ids_for_config(
+    target_path: str,
+    home_dir: str,
+    config_text: str,
+    codex_home: Option<str> = .None,
+) -> Vec<str> needs { std.sys.Fs } {
+    let homes: Vec<str> = []
+    if codex_home_from_config_path(target_path) is .Some(ch) {
+        push_unique_str_ignore_case(mut homes, ch)
+    }
+    let has_custom = match codex_home {
+        .Some(env_ch) if !env_ch.trim().is_empty() => {
+            push_unique_str_ignore_case(mut homes, env_ch.trim())
+            true
+        }
+        _ => false
+    }
+    if !has_custom && !home_dir.trim().is_empty() {
+        push_unique_str_ignore_case(mut homes, join_base_rel(home_dir, ".codex"))
+    }
+    discover_codex_bundled_server_ids_multi(homes.view_of(), config_text)
+}
+
+priv fn is_codex_runtime_path(raw: str) -> bool {
+    let p = normalize_lower_path(raw)
+    if p.is_empty() {
+        return false
+    }
+    p.contains("chatgpt.app/contents/")
+        || p.contains("codex.app/contents/")
+        || p.contains("/openai/codex/")
+        || p.contains("/cua_node/")
+        || p.contains("/codex-cli/")
+        || p.contains("/codex-runtimes/")
+        || p.contains("/codex-app-tools/")
+        || p.contains("/artifact-template-picker/")
+        || p.contains("/plugins/cache/openai-bundled/")
+        || p.contains("/plugins/cache/openai-primary-runtime/")
+        || p.contains("/.codex/computer-use/")
+        || p.contains("/computer-use/codex computer use.app")
+        || p.contains("/.codex/packages/standalone/")
+        || p.contains("/codex-resources/")
+}
+
+priv fn is_codex_launcher_basename(cmd: str) -> bool {
+    let base = basename_of_command(cmd)
+    let stem = if base.ends_with(".cmd") || base.ends_with(".bat") {
+        base[0..base.len() - 4u64].clone()
+    } else {
+        base
+    }
+    stem == "launch_codex_app_tools_mcp"
+        || stem == "computer-use-client-launcher"
+        || stem == "codex-app-tools-mcp"
+        || stem == "node_repl"
+        || stem == "cua_repl"
+}
+
+priv fn is_codex_reserved_server_id(id: str) -> bool {
+    match std.text.ascii_lower_str(id.trim()) {
+        "codex_app"
+        | "codex_apps"
+        | "codex_tui"
+        | "cua_repl"
+        | "node_repl"
+        | "openai_artifact_template_picker"
+        | "artifact_session" => true
+        _ => false
+    }
+}
+
+priv fn is_codex_host_env_var(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name.trim())
+    low == "codex_cli_path"
+        || low.starts_with("browser_use_access_")
+        || low.starts_with("codex_app_runtime_")
+        || low.starts_with("codex_app_tools_")
+        || low.starts_with("codex_mcp_")
+        || low.starts_with("codex_browser_use_")
+        || low.starts_with("codex_electron_")
+        || low.starts_with("sky_cua_")
+}
+
+priv fn is_codex_host_env_key(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name.trim())
+    low == "codex_cli_path"
+        || low.starts_with("codex_mcp_")
+        || low.starts_with("codex_app_tools_")
+        || low.starts_with("codex_artifact_template_")
+        || low.starts_with("cua_repl_")
+        || low.starts_with("node_repl_")
+        || low.starts_with("browser_use_access_")
+        || low.starts_with("browser_use_codex_")
+        || low == "browser_use_available_backends"
+        || low == "browser_use_tinysky_enabled"
+        || low.starts_with("sky_cua_")
+        || low.starts_with("sky_audio_")
+        || low.starts_with("sky_enable_")
+}
+
+priv fn is_codex_first_party_url(url: str) -> bool {
+    let low = std.text.ascii_lower_str(url.trim())
+    low.starts_with("https://chatgpt.com/backend-api/")
+        || low.starts_with("https://api.openai.com/v1/codex")
+}
+
+/// Returns true when a `[mcp_servers.<id>]` TOML table belongs to Codex or its bundled runtime.
+pub fn is_codex_managed_server_table(
+    id: str,
+    tbl: toml.Value,
+    extra_managed_ids: [str] = [],
+) -> bool {
+    if contains_str_ignore_ascii_case(extra_managed_ids, id) {
+        return true
+    }
+    if is_codex_reserved_server_id(id) {
+        return true
+    }
+    for ev in imp_toml_str_array(tbl, "env_vars") {
+        if is_codex_host_env_var(ev) {
+            return true
+        }
+    }
+    for (k, v) in imp_toml_str_map(tbl, "env").entries() {
+        if is_codex_host_env_key(k) || is_codex_runtime_path(v) {
+            return true
+        }
+    }
+    if tbl.get_str("command") is .Some(cmd) {
+        if is_codex_runtime_path(cmd) || is_codex_launcher_basename(cmd) {
+            return true
+        }
+    }
+    if tbl.get_str("cwd") is .Some(cwd) && is_codex_runtime_path(cwd) {
+        return true
+    }
+    for a in imp_toml_str_array(tbl, "args") {
+        if is_codex_runtime_path(a) {
+            return true
+        }
+    }
+    if tbl.get_str("auth") is .Some(auth) && std.text.ascii_lower_str(auth.trim()) == "chatgpt" {
+        return true
+    }
+    if tbl.get_str("url") is .Some(url) && is_codex_first_party_url(url) {
+        return true
+    }
+    false
+}
+
+/// Returns true when a staged/configured `ServerConfig` is actually a Codex-managed server.
+pub fn is_codex_managed_server_config(
+    srv: ServerConfig,
+    extra_managed_ids: [str] = [],
+) -> bool {
+    if contains_str_ignore_ascii_case(extra_managed_ids, srv.id) {
+        return true
+    }
+    if is_codex_reserved_server_id(srv.id) {
+        return true
+    }
+    match srv.transport {
+        .Stdio { command, args, cwd, env } => {
+            if is_codex_runtime_path(command) || is_codex_launcher_basename(command) {
+                return true
+            }
+            if cwd is .Some(d) && is_codex_runtime_path(d) {
+                return true
+            }
+            for a in args {
+                if is_codex_runtime_path(a) {
+                    return true
+                }
+            }
+            for (k, v) in env.entries() {
+                if is_codex_host_env_key(k) || is_codex_runtime_path(v) {
+                    return true
+                }
+            }
+            false
+        }
+        .Http { url, .. } => is_codex_first_party_url(url)
+    }
+}
+
+priv fn parse_codex_raw(
+    text: str,
+    source_path: str,
+    scope: ConfigScope,
+    extra_managed_ids: [str] = [],
+) -> ClientImportResult {
     let res = ClientImportResult { client: .Codex, source_path: source_path.clone(), scope }
     let doc = match try toml.parse(text) {
         .Ok(d) => d
@@ -967,6 +1315,10 @@ priv fn parse_codex_raw(text: str, source_path: str, scope: ConfigScope) -> Clie
             continue
         }
         let tbl = ent.value
+        if is_codex_managed_server_table(id, tbl, extra_managed_ids) {
+            res.client_managed_ids.push(id.clone())
+            continue
+        }
         let enabled = if tbl.get_bool("enabled") is .Some(e) {
             e
         } else if tbl.get_bool("disabled") is .Some(d) {
@@ -1018,11 +1370,6 @@ priv fn parse_codex_raw(text: str, source_path: str, scope: ConfigScope) -> Clie
             let args = imp_toml_str_array(tbl, "args")
             let cwd = tbl.get_str("cwd")
             let env = imp_toml_str_map(tbl, "env")
-            let env_vars = imp_toml_str_array(tbl, "env_vars")
-            if is_codex_host_managed_server(id, cmd, env_vars, env) {
-                res.client_managed_ids.push(id.clone())
-                continue
-            }
             let sc = ServerConfig {
                 id: id.clone()
                 name: id.clone()
@@ -1168,6 +1515,7 @@ pub fn parse_client_config(
     gateway_host: str = "127.0.0.1",
     gateway_port: u16 = 7420u16,
     gateway_endpoint: str = "/mcp",
+    extra_managed_ids: [str] = [],
 ) -> ClientImportResult {
     let res = match client {
         .OpenCode => parse_opencode_raw(text, source_path, scope)
@@ -1175,7 +1523,7 @@ pub fn parse_client_config(
         .ClaudeCode => parse_mcp_servers_client_raw(text, .ClaudeCode, source_path, scope)
         .Cursor => parse_mcp_servers_client_raw(text, .Cursor, source_path, scope)
         .VsCode => parse_vscode_raw(text, source_path, scope)
-        .Codex => parse_codex_raw(text, source_path, scope)
+        .Codex => parse_codex_raw(text, source_path, scope, extra_managed_ids)
         .Windsurf => parse_mcp_servers_client_raw(text, .Windsurf, source_path, scope)
         .Zed => parse_zed_raw(text, source_path, scope)
         .Antigravity => parse_mcp_servers_client_raw(text, .Antigravity, source_path, scope)
@@ -1268,6 +1616,7 @@ pub fn client_candidate_paths(
     client: ClientKind,
     home_dir: str,
     workspace_dir: Option<str> = .None,
+    codex_home: Option<str> = .None,
 ) -> Vec<CandidatePath> {
     let out: Vec<CandidatePath> = []
     let has_home = !home_dir.trim().is_empty()
@@ -1340,7 +1689,9 @@ pub fn client_candidate_paths(
             if workspace_dir is .Some(ws) && !ws.trim().is_empty() {
                 out.push(CandidatePath { path: join_base_rel(ws, ".codex/config.toml"), scope: .Workspace })
             }
-            if has_home {
+            if codex_home is .Some(ch) && !ch.trim().is_empty() {
+                out.push(CandidatePath { path: join_base_rel(ch.trim(), "config.toml"), scope: .Global })
+            } else if has_home {
                 out.push(CandidatePath { path: join_base_rel(home_dir, ".codex/config.toml"), scope: .Global })
             }
         }
@@ -1373,6 +1724,7 @@ pub fn default_client_target_path(
     home_dir: str,
     workspace_dir: Option<str> = .None,
     scope: ConfigScope = .Global,
+    codex_home: Option<str> = .None,
 ) -> str {
     let is_macos = std.os.target() is .MacOs
     if scope == .Workspace {
@@ -1384,7 +1736,7 @@ pub fn default_client_target_path(
             .VsCode => join_base_rel(ws, ".vscode/mcp.json")
             .Codex => join_base_rel(ws, ".codex/config.toml")
             .Zed => join_base_rel(ws, ".zed/settings.json")
-            _ => default_client_target_path(client, home_dir, workspace_dir, .Global)
+            _ => default_client_target_path(client, home_dir, workspace_dir, .Global, codex_home)
         }
     }
     match client {
@@ -1401,7 +1753,10 @@ pub fn default_client_target_path(
         } else {
             join_base_rel(home_dir, ".config/Code/User/mcp.json")
         }
-        .Codex => join_base_rel(home_dir, ".codex/config.toml")
+        .Codex => match codex_home {
+            .Some(ch) if !ch.trim().is_empty() => join_base_rel(ch.trim(), "config.toml")
+            _ => join_base_rel(home_dir, ".codex/config.toml")
+        }
         .Windsurf => join_base_rel(home_dir, ".codeium/windsurf/mcp_config.json")
         .Zed => join_base_rel(home_dir, ".config/zed/settings.json")
         .Antigravity => join_base_rel(home_dir, ".gemini/antigravity/mcp_config.json")
@@ -1462,11 +1817,12 @@ priv fn probe_client(
     gateway_host: str,
     gateway_port: u16,
     gateway_endpoint: str,
+    codex_home: Option<str> = .None,
 ) -> ClientDiscovery needs { std.sys.Fs } {
-    let candidates = client_candidate_paths(client, home_dir, workspace_dir)
+    let candidates = client_candidate_paths(client, home_dir, workspace_dir, codex_home)
     let disc = ClientDiscovery {
         client
-        primary_path: default_client_target_path(client, home_dir, workspace_dir, .Global)
+        primary_path: default_client_target_path(client, home_dir, workspace_dir, .Global, codex_home)
         primary_scope: .Global
     }
     let seen_server_from: Map<str, str> = Map.new()
@@ -1527,7 +1883,21 @@ priv fn probe_client(
             disc.primary_scope = cand.scope
             picked_primary_any = true
         }
-        let parsed = parse_client_config(client, read_res, cand.path, cand.scope, gateway_host, gateway_port, gateway_endpoint)
+        let extra_managed: Vec<str> = if client == .Codex {
+            codex_bundled_ids_for_config(cand.path, home_dir, read_res, codex_home)
+        } else {
+            []
+        }
+        let parsed = parse_client_config(
+            client,
+            read_res,
+            cand.path,
+            cand.scope,
+            gateway_host,
+            gateway_port,
+            gateway_endpoint,
+            extra_managed.view_of(),
+        )
         let has_mcp_content = !parsed.servers.is_empty() || !parsed.hemogoblin_ids.is_empty() || !parsed.client_managed_ids.is_empty()
         if has_mcp_content && !picked_primary_with_mcp {
             disc.primary_path = cand.path.clone()
@@ -1557,6 +1927,9 @@ priv fn probe_client(
                 disc.hemogoblin_ids.push(hid.clone())
             }
         }
+        for mid in parsed.client_managed_ids {
+            push_unique_str_ignore_case(mut disc.client_managed_ids, mid)
+        }
 
         if parsed.missing_container {
             for w in parsed.warnings {
@@ -1576,12 +1949,13 @@ priv fn probe_client(
             warnings: parsed.warnings
             has_hemogoblin: !parsed.hemogoblin_ids.is_empty()
             hemogoblin_ids: parsed.hemogoblin_ids
+            client_managed_ids: parsed.client_managed_ids
             workspace_scoped_server_ids: ws_bound_ids
         })
     }
 
     // Only surface benign "no '<container>' object found" warnings if NO candidate file had MCP config.
-    if disc.found && disc.servers.is_empty() && !disc.has_hemogoblin && disc.warnings.is_empty() {
+    if disc.found && disc.servers.is_empty() && !disc.has_hemogoblin && disc.client_managed_ids.is_empty() && disc.warnings.is_empty() {
         for w in benign_missing_warnings {
             disc.warnings.push(w.clone())
         }
@@ -1597,15 +1971,16 @@ pub fn discover_all_clients(
     gateway_host: str = "127.0.0.1",
     gateway_port: u16 = 7420u16,
     gateway_endpoint: str = "/mcp",
+    codex_home: Option<str> = .None,
 ) -> Vec<ClientDiscovery> needs { std.sys.Fs } {
     let out: Vec<ClientDiscovery> = []
     for client in ClientKind.all() {
-        out.push(probe_client(client, home_dir, workspace_dir, gateway_host, gateway_port, gateway_endpoint))
+        out.push(probe_client(client, home_dir, workspace_dir, gateway_host, gateway_port, gateway_endpoint, codex_home))
     }
     out
 }
 
-/// Scans all 9 AI clients using `$HOME` from the environment and an optional workspace directory.
+/// Scans all 9 AI clients using `$HOME` (and optional `$CODEX_HOME`) from the environment and an optional workspace directory.
 pub fn discover_all_clients_from_env(
     workspace_dir: Option<str> = .Some("."),
     gateway_host: str = "127.0.0.1",
@@ -1613,7 +1988,8 @@ pub fn discover_all_clients_from_env(
     gateway_endpoint: str = "/mcp",
 ) -> Vec<ClientDiscovery> needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? ""
-    discover_all_clients(home, workspace_dir, gateway_host, gateway_port, gateway_endpoint)
+    let codex_home = codex_home_from_env()
+    discover_all_clients(home, workspace_dir, gateway_host, gateway_port, gateway_endpoint, codex_home)
 }
 
 /// Isolated, testable discovery for the legacy 5 `ImportSource` clients (merges all existing candidate files).

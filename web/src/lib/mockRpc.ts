@@ -2106,6 +2106,40 @@ export function createMockRpcTransport(): MockRpcHandle {
         });
       }
 
+      case 'preview_codex_recovery': {
+        const codex = clients.find((c) => c.slug === 'codex');
+        const targetPath =
+          typeof paramsObj.file_path === 'string' && paramsObj.file_path.trim().length > 0
+            ? paramsObj.file_path
+            : (codex?.primary_path ?? '~/.codex/config.toml');
+        return ok({
+          target_path: targetPath,
+          file_existed: codex?.found ?? false,
+          needs_recovery: false,
+          changed: false,
+          diff: '',
+          restorable_server_ids: [],
+          stale_gateway_server_ids: [],
+          warnings: [],
+        });
+      }
+
+      case 'recover_codex_servers': {
+        const codex = clients.find((c) => c.slug === 'codex');
+        const targetPath =
+          typeof paramsObj.file_path === 'string' && paramsObj.file_path.trim().length > 0
+            ? paramsObj.file_path
+            : (codex?.primary_path ?? '~/.codex/config.toml');
+        return ok({
+          target_path: targetPath,
+          changed: false,
+          backup_path: null,
+          restored_server_ids: [],
+          removed_gateway_server_ids: [],
+          warnings: [],
+        });
+      }
+
       case 'import_client_servers': {
         const slug = String(paramsObj.client_slug ?? '');
         const client = clients.find((c) => c.slug === slug);

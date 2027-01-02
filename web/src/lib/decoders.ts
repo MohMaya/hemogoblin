@@ -47,11 +47,13 @@ import type {
   PickFolderResult,
   PlatformKind,
   PreviewClientSyncResult,
+  PreviewCodexRecoveryResult,
   ProbeUrlResult,
   Profile,
   ProfileMode,
   PromptItem,
   PushEvent,
+  RecoverCodexServersResult,
   ReplayActivityResult,
   ResourceItem,
   RestoreClientBackupResult,
@@ -721,6 +723,50 @@ export function decodeRestoreClientBackupResult(
   };
 }
 
+export function decodePreviewCodexRecoveryResult(
+  value: unknown,
+  path = 'preview_codex_recovery',
+): PreviewCodexRecoveryResult {
+  const payload = decodeObject(value, path);
+  return {
+    target_path: decodeString(payload.target_path, `${path}.target_path`),
+    file_existed: decodeBoolean(payload.file_existed, `${path}.file_existed`),
+    needs_recovery: decodeBoolean(payload.needs_recovery, `${path}.needs_recovery`),
+    changed: decodeBoolean(payload.changed, `${path}.changed`),
+    diff: decodeString(payload.diff, `${path}.diff`),
+    restorable_server_ids: decodeStringArray(
+      payload.restorable_server_ids,
+      `${path}.restorable_server_ids`,
+    ),
+    stale_gateway_server_ids: decodeStringArray(
+      payload.stale_gateway_server_ids,
+      `${path}.stale_gateway_server_ids`,
+    ),
+    warnings: decodeStringArray(payload.warnings, `${path}.warnings`),
+  };
+}
+
+export function decodeRecoverCodexServersResult(
+  value: unknown,
+  path = 'recover_codex_servers',
+): RecoverCodexServersResult {
+  const payload = decodeObject(value, path);
+  return {
+    target_path: decodeString(payload.target_path, `${path}.target_path`),
+    changed: decodeBoolean(payload.changed, `${path}.changed`),
+    backup_path: decodeNullableString(payload.backup_path, `${path}.backup_path`),
+    restored_server_ids: decodeStringArray(
+      payload.restored_server_ids,
+      `${path}.restored_server_ids`,
+    ),
+    removed_gateway_server_ids: decodeStringArray(
+      payload.removed_gateway_server_ids,
+      `${path}.removed_gateway_server_ids`,
+    ),
+    warnings: decodeStringArray(payload.warnings, `${path}.warnings`),
+  };
+}
+
 export function decodeImportClientServersResult(
   value: unknown,
   path = 'import_client_servers',
@@ -1213,6 +1259,8 @@ export const RPC_RESULT_DECODERS: { readonly [K in RpcMethod]: Decoder<RpcMethod
   connect_client: decodeConnectClientResult,
   disconnect_client: decodeDisconnectClientResult,
   restore_client_backup: decodeRestoreClientBackupResult,
+  preview_codex_recovery: decodePreviewCodexRecoveryResult,
+  recover_codex_servers: decodeRecoverCodexServersResult,
   import_client_servers: decodeImportClientServersResult,
   list_connections: decodeListConnectionsResult,
   probe_url: decodeProbeUrlResult,

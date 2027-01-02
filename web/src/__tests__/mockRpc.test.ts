@@ -47,6 +47,14 @@ describe('Mock RPC round-trips across all control-plane workflows', () => {
 
     const disc = await rpc.call('disconnect_client', { client_slug: 'codex' });
     expect(disc.changed).toBe(true);
+
+    const recPreview = await rpc.call('preview_codex_recovery', {});
+    expect(recPreview.needs_recovery).toBe(false);
+    expect(recPreview.restorable_server_ids).toEqual([]);
+
+    const recApplied = await rpc.call('recover_codex_servers', {});
+    expect(recApplied.changed).toBe(false);
+    expect(recApplied.removed_gateway_server_ids).toEqual([]);
   });
 
   test('server add, delete, undo, missing-command repair, and OAuth round-trip', async () => {

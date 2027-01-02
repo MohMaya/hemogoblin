@@ -48,7 +48,7 @@ COMMANDS:
   doctor       Diagnose config, permissions, OAuth store, PATH, CLI symlink, and AI clients
   logs         Show recent structured daemon/debug log lines
   restart      Restart the running daemon cleanly for this config directory
-  clients      Inspect, connect/migrate, disconnect, or restore AI client configs (9 clients)
+  clients      Inspect, connect/migrate, disconnect, recover, or restore AI client configs (9 clients)
   import       Import MCP servers from OpenCode, Claude, Cursor, VS Code, Codex, Windsurf, Zed, Antigravity
   auth         Manage OAuth 2.1 authentication (status | login <id> | logout <id>)
   inspect      Show configured servers and RSS without starting them (add --connect to probe)
@@ -1486,11 +1486,15 @@ priv fn cmd_doctor(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs,
     let kc_ok = keychain_is_available()
     checks.push(("keychain", true, if kc_ok { "Developer ID signed — macOS Keychain enabled" } else { "dev/unsigned build — using 0600 private file store" }))
 
-    // 7. Client discovery (flag mixed / duplicate servers).
+    // 7. Client discovery (flag mixed / duplicate servers & missing Codex-managed MCP entries).
     let clients = discover_all_clients_from_env()
     let mixed_count: u64 = 0u64
     let connected_count: u64 = 0u64
+    let codex_found = false
     for c in clients {
+        if c.client == .Codex && c.found {
+            codex_found = true
+        }
         if c.has_hemogoblin && !c.servers.is_empty() {
             mixed_count = mixed_count + 1u64
             issues.push("client ${c.client.label()} has both Hemogoblin and ${c.servers.len()} standalone server(s) (duplicate servers)")
@@ -1499,6 +1503,37 @@ priv fn cmd_doctor(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs,
         }
     }
     checks.push(("clients", mixed_count == 0u64, "$connected_count connected, $mixed_count mixed"))
+
+    let gw_servers: Vec<ServerConfig> = match cfg_loaded {
+        .Some(cfg) => {
+            let cp: Vec<ServerConfig> = []
+            for s in cfg.servers { cp.push(s.clone_val()) }
+            cp
+        }
+        .None => []
+    }
+    let codex_home = codex_home_from_env()
+    let global_codex_path = default_client_target_path(.Codex, home, .None, .Global, codex_home)
+    let global_codex_found = std.sys.Fs.exists(global_codex_path) ?? false
+    if global_codex_found || codex_found || !gw_servers.is_empty() {
+        let bdir = default_client_backup_dir(home)
+        if (try preview_codex_recovery(home, bdir, gw_servers.view_of(), .None, false, .None, codex_home)) is .Ok(rec) {
+            if rec.needs_recovery {
+                let parts: Vec<str> = []
+                if !rec.restorable_server_ids.is_empty() {
+                    parts.push("missing in config: ${std.text.join(rec.restorable_server_ids, ", ")}")
+                }
+                if !rec.stale_gateway_server_ids.is_empty() {
+                    parts.push("stale in Hemogoblin: ${std.text.join(rec.stale_gateway_server_ids, ", ")}")
+                }
+                let detail = std.text.join(parts, "; ")
+                checks.push(("codex_managed_mcp", false, detail.clone()))
+                issues.push("Codex built-in MCP servers need recovery ($detail); run 'hemogoblin clients recover codex --write'")
+            } else if global_codex_found || codex_found {
+                checks.push(("codex_managed_mcp", true, "Codex built-in MCP servers intact"))
+            }
+        }
+    }
 
     if parsed.json {
         let buf = std.bytes.Bytes.new()
@@ -1833,7 +1868,7 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
         }
         let bpath = parsed.positionals[2].clone()
         let bdir = default_client_backup_dir(home)
-        match try restore_client_sync(bpath, .None, .Some(bdir), .Some(home), .Some(".")) {
+        match try restore_client_sync(bpath, .None, .Some(bdir), .Some(home), .Some("."), codex_home_from_env()) {
             .Ok(res) => {
                 std.sys.Stdio.eprintln("restored ${res.target_path} (${res.restored_bytes} bytes)")
                 return 0u8
@@ -1870,6 +1905,7 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
             profile: parsed.profile.clone()
             launcher_path: cli_self_executable()
             config_path: parsed.config.clone()
+            codex_home: codex_home_from_env()
         }
         let plan = match try preview_client_sync_from_env(opts) {
             .Ok(p) => p
@@ -1922,7 +1958,134 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
         }
     }
 
-    std.sys.Stdio.eprintln("hemogoblin clients: unknown subcommand '$action' (expected list | connect | disconnect | backups | restore)")
+    if action == "recover" {
+        let slug_opt: Option<str> = if parsed.positionals.len() >= 3u64 {
+            .Some(parsed.positionals[2].clone())
+        } else {
+            parsed.client.clone()
+        }
+        let .Some(slug) = slug_opt else {
+            std.sys.Stdio.eprintln("usage: hemogoblin clients recover codex [--file PATH] [--write]")
+            return 2u8
+        }
+        let .Some(client) = ClientKind.from_slug(slug) else {
+            std.sys.Stdio.eprintln("hemogoblin clients recover: unknown client '$slug'")
+            return 2u8
+        }
+        if client != .Codex {
+            std.sys.Stdio.eprintln("hemogoblin clients recover: recovery is currently supported for 'codex' only (use 'hemogoblin clients restore <backup-path>' for other clients)")
+            return 2u8
+        }
+        let bdir = default_client_backup_dir(home)
+        let plan = match try preview_codex_recovery(home, bdir, cfg.servers.view_of(), parsed.file.clone(), false, .None, codex_home_from_env()) {
+            .Ok(p) => p
+            .Err(e) => {
+                std.sys.Stdio.eprintln("hemogoblin clients recover: ${e.message}")
+                return 1u8
+            }
+        }
+        if !parsed.write {
+            if parsed.json {
+                let buf = std.bytes.Bytes.new()
+                buf.push_str("{\"client\":\"codex\",\"target_path\":")
+                std.json.push_str(mut buf, plan.target_path)
+                buf.push_str(",\"needs_recovery\":")
+                buf.push_str(if plan.needs_recovery { "true" } else { "false" })
+                buf.push_str(",\"changed\":")
+                buf.push_str(if plan.changed { "true" } else { "false" })
+                buf.push_str(",\"written\":false,\"restorable_server_ids\":")
+                ctrl_push_str_array(mut buf, plan.restorable_server_ids.view_of())
+                buf.push_str(",\"stale_gateway_server_ids\":")
+                ctrl_push_str_array(mut buf, plan.stale_gateway_server_ids.view_of())
+                buf.push_str(",\"warnings\":")
+                ctrl_push_str_array(mut buf, plan.warnings.view_of())
+                buf.push_str(",\"diff\":")
+                std.json.push_str(mut buf, plan.diff)
+                buf.push_str("}\n")
+                let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")
+            } else {
+                let out = "[Codex] ${plan.target_path}\n"
+                if !plan.needs_recovery {
+                    out.push("No Codex built-in MCP server recovery needed.\n")
+                } else {
+                    if !plan.restorable_servers.is_empty() {
+                        out.push("Restorable Codex-managed servers:\n")
+                        for r in plan.restorable_servers {
+                            let mode_label = if r.lossless { "lossless" } else { "reconstructed" }
+                            out.push("  - ${r.id} ($mode_label from ${r.source})\n")
+                        }
+                    }
+                    if !plan.stale_gateway_server_ids.is_empty() {
+                        out.push("Stale Codex-managed servers to prune from $cfg_path:\n")
+                        for sid in plan.stale_gateway_server_ids {
+                            out.push("  - $sid\n")
+                        }
+                    }
+                    for w in plan.warnings {
+                        out.push("  warning: $w\n")
+                    }
+                    if !plan.diff.is_empty() {
+                        out.push("\n")
+                        out.push(plan.diff)
+                    }
+                    if plan.changed {
+                        out.push("\nRe-run with --write to apply (automatic backup created).\n")
+                    } else {
+                        out.push("\nRe-run with --write to apply.\n")
+                    }
+                }
+                let _ = try std.sys.Stdio.write_out(out)
+            }
+            return 0u8
+        }
+        let applied = match try apply_codex_recovery(plan, bdir) {
+            .Ok(a) => a
+            .Err(e) => {
+                std.sys.Stdio.eprintln("hemogoblin clients recover: ${e.message}")
+                return 1u8
+            }
+        }
+        let pruned_ids: Vec<str> = []
+        if !applied.removed_gateway_server_ids.is_empty() {
+            if load_or_default_config(cfg_path) is .Some(cur_cfg) {
+                for w in codex_prune_profile_warnings(cur_cfg, applied.removed_gateway_server_ids.view_of()) {
+                    applied.warnings.push(w.clone())
+                }
+                pruned_ids = prune_codex_managed_servers(mut cur_cfg, applied.removed_gateway_server_ids.view_of())
+                if !pruned_ids.is_empty() {
+                    if (try save_config_private(cfg_path, cur_cfg)) is .Err(e) {
+                        std.sys.Stdio.eprintln("hemogoblin clients recover: restored Codex config, but failed to save '$cfg_path': ${e.message}")
+                        return 1u8
+                    }
+                }
+            }
+        }
+        if parsed.json {
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("{\"client\":\"codex\",\"target_path\":")
+            std.json.push_str(mut buf, applied.target_path)
+            buf.push_str(",\"changed\":")
+            buf.push_str(if applied.changed { "true" } else { "false" })
+            buf.push_str(",\"backup_path\":")
+            ctrl_push_opt_str(mut buf, applied.backup_path)
+            buf.push_str(",\"restored_server_ids\":")
+            ctrl_push_str_array(mut buf, applied.restored_server_ids.view_of())
+            buf.push_str(",\"removed_gateway_server_ids\":")
+            ctrl_push_str_array(mut buf, pruned_ids.view_of())
+            buf.push_str(",\"warnings\":")
+            ctrl_push_str_array(mut buf, applied.warnings.view_of())
+            buf.push_str("}\n")
+            let _ = try std.sys.Stdio.write_out(buf.to_str() ?? "{}\n")
+        } else {
+            for w in applied.warnings {
+                std.sys.Stdio.eprintln("warning: $w")
+            }
+            std.sys.Stdio.eprintln("recovered ${applied.target_path}: restored ${applied.restored_server_ids.len()} server(s), pruned ${pruned_ids.len()} stale server(s) from $cfg_path")
+        }
+        return 0u8
+    }
+
+    std.sys.Stdio.eprintln("hemogoblin clients: unknown subcommand '$action' (expected list | connect | disconnect | recover | backups | restore)")
     2u8
 }
 

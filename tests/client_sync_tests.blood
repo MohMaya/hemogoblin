@@ -198,25 +198,66 @@ test "Codex TOML patcher preserves comments, unrelated tables, subtable cleanup,
     assert client_connection_status(.Codex, disconnected, "config.toml") == .Empty
 }
 
-test "Codex migration preserves host-managed node_repl and reports Connected cleanly" {
-    provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("hemo_codex_cua_")?
+test "Codex migration preserves all Codex-managed servers, enabled states, and subtables across repeated syncs and mode changes" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo_codex_mixed_")?
         defer dir.close_quiet()
         let home = "${dir.path()}/home"
-        std.sys.Fs.make_dir_all("$home/.codex")?
-        let cfg_path = "$home/.codex/config.toml"
-        let original = r#"[mcp_servers]
-  [mcp_servers.node_repl]
-    args = []
-    command = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
-    env_vars = ["BROWSER_USE_ACCESS_EXECUTOR_ID", "CODEX_APP_RUNTIME_CLI_PATH"]
-    [mcp_servers.node_repl.env]
-      NODE_REPL_NODE_PATH = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node"
-      SKY_CUA_SERVICE_PATH = "/Users/alice/.codex/computer-use/Codex Computer Use.app"
+        let backup_dir = "${dir.path()}/backups"
+        let codex_home = "$home/.codex"
+        let bundled_dir = "$codex_home/plugins/cache/openai-bundled/ext-plugin/1.0.0"
+        std.sys.Fs.make_dir_all(bundled_dir)?
+        std.sys.write_text("$bundled_dir/.mcp.json", r#"{"mcpServers":{"bundled_ext":{"command":"./run"}}}"#)?
 
-  [mcp_servers.github]
-    command = "gh-mcp"
-    args = ["--readonly"]
+        let cfg_path = "$codex_home/config.toml"
+        let original = r#"# User header comment
+model = "gpt-6.3"
+
+[mcp_servers.codex_app]
+command = "/Users/alice/.codex/plugins/cache/openai-bundled/codex-app-tools/26.1218.151242/scripts/launch_codex_app_tools_mcp"
+args = ["./server.mjs"]
+cwd = "/Users/alice/.codex/plugins/cache/openai-bundled/codex-app-tools/26.1218.151242"
+enabled = false
+default_tools_approval_mode = "approve"
+env_vars = ["CODEX_APP_TOOLS_PIPE_PATH", "CODEX_MCP_NODE_PATH"]
+
+[mcp_servers.codex_app.env]
+CODEX_MCP_PARENT_BINDING_ID = "app-tools-v1"
+
+[mcp_servers.codex_app.tools.create_thread]
+approval_mode = "prompt"
+
+[mcp_servers.cua_repl]
+command = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
+args = ["--require-browser-access"]
+enabled = true
+enabled_tools = ["js", "js_reset"]
+
+[mcp_servers.node_repl]
+command = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
+args = []
+enabled = true
+env_vars = ["BROWSER_USE_ACCESS_EXECUTOR_ID", "CODEX_APP_RUNTIME_CLI_PATH"]
+
+[mcp_servers.node_repl.env]
+SKY_CUA_SERVICE_PATH = "/Users/alice/.codex/computer-use/Codex Computer Use.app"
+
+[mcp_servers.bundled_ext]
+command = "custom-bundled-bin"
+enabled = false
+
+[mcp_servers.github]
+command = "gh-mcp"
+args = ["--readonly"]
+
+[mcp_servers.linear]
+url = "https://mcp.linear.app/mcp"
+
+[mcp_servers.mcpproxy]
+url = "http://127.0.0.1:8080/mcp"
+
+[mcp_servers.my_hemo]
+url = "http://127.0.0.1:7420/mcp"
 "#
         std.sys.write_text(cfg_path, original)?
 
@@ -224,33 +265,469 @@ test "Codex migration preserves host-managed node_repl and reports Connected cle
             client: .Codex
             mode: .ConnectAndMigrate
         }
-        let plan = preview_client_sync(opts, home)?
-        assert plan.status == .Standalone
-        assert plan.migrated_server_ids == ["github"]
-        assert plan.skipped_server_ids == ["node_repl"]
-        assert plan.warnings.len() == 1
-        assert plan.warnings[0].contains("node_repl")
-        assert plan.warnings[0].contains("Codex host runtime")
-        assert plan.patched_text.contains("[mcp_servers.node_repl]")
-        assert plan.patched_text.contains("[mcp_servers.node_repl.env]")
-        assert plan.patched_text.contains("SKY_CUA_SERVICE_PATH")
-        assert !plan.patched_text.contains("mcp_servers.github")
-        assert plan.patched_text.contains("mcp_servers.hemogoblin")
-        assert client_connection_status(.Codex, plan.patched_text, cfg_path) == .Connected
+        let plan1 = preview_client_sync(opts, home)?
+        assert plan1.status == .Mixed
+        assert plan1.migrated_server_ids == ["github", "linear", "mcpproxy"]
+        assert plan1.skipped_server_ids == ["codex_app", "cua_repl", "node_repl", "bundled_ext"]
+        assert plan1.warnings.len() == 4
+        assert !plan1.patched_text.contains("[mcp_servers.github]")
+        assert !plan1.patched_text.contains("[mcp_servers.linear]")
+        assert !plan1.patched_text.contains("[mcp_servers.mcpproxy]")
+        assert !plan1.patched_text.contains("[mcp_servers.my_hemo]")
+        assert plan1.patched_text.contains("[mcp_servers.hemogoblin]")
+        assert plan1.patched_text.contains("# User header comment")
 
-        // Second preview against the patched file is a clean no-op with Connected status.
-        std.sys.write_text(cfg_path, plan.patched_text)?
-        let second = preview_client_sync(opts, home)?
-        assert second.status == .Connected
-        assert !second.changed
-        assert second.migrated_server_ids.is_empty()
-        assert second.skipped_server_ids == ["node_repl"]
+        let applied1 = apply_client_sync(plan1, backup_dir)?
+        assert applied1.changed
+        assert applied1.backup_path.is_some()
 
-        // Disconnect removes only hemogoblin and leaves node_repl intact.
-        let disc = preview_client_sync(ClientSyncOptions { client: .Codex, mode: .Disconnect }, home)?
-        assert !disc.patched_text.contains("mcp_servers.hemogoblin")
-        assert disc.patched_text.contains("[mcp_servers.node_repl]")
-        assert disc.patched_text.contains("SKY_CUA_SERVICE_PATH")
+        // Verify parsed TOML keeps every Codex-managed table and exact enabled state.
+        let doc = toml.parse(std.sys.Fs.read_text(cfg_path)?)?
+        let assert .Some(ms) = doc.get_table("mcp_servers")
+        let assert .Some(ca) = ms.get_table("codex_app")
+        assert ca.get_bool("enabled") == .Some(false)
+        let assert .Some(ca_tools) = ca.get_table("tools")
+        let assert .Some(ca_ct) = ca_tools.get_table("create_thread")
+        assert ca_ct.get_str("approval_mode") == .Some("prompt")
+        let assert .Some(cr) = ms.get_table("cua_repl")
+        assert cr.get_bool("enabled") == .Some(true)
+        let assert .Some(nr) = ms.get_table("node_repl")
+        assert nr.get_bool("enabled") == .Some(true)
+        let assert .Some(be) = ms.get_table("bundled_ext")
+        assert be.get_bool("enabled") == .Some(false)
+        let assert .Some(hg) = ms.get_table("hemogoblin")
+        assert hg.get_str("url") == .Some("http://127.0.0.1:7420/mcp")
+        assert ms.get_table("github").is_none()
+        assert ms.get_table("linear").is_none()
+        assert ms.get_table("mcpproxy").is_none()
+        assert ms.get_table("my_hemo").is_none()
+
+        // Repeated ConnectAndMigrate (2nd & 3rd runs) are clean no-ops with zero new backups.
+        let patched_once = std.sys.Fs.read_text(cfg_path)?
+        let plan2 = preview_client_sync(opts, home)?
+        assert plan2.status == .Connected
+        assert !plan2.changed
+        assert plan2.migrated_server_ids.is_empty()
+        assert plan2.skipped_server_ids == ["codex_app", "cua_repl", "node_repl", "bundled_ext"]
+        let applied2 = apply_client_sync(plan2, backup_dir)?
+        assert !applied2.changed
+        assert applied2.backup_path.is_none()
+        let plan3 = preview_client_sync(opts, home)?
+        assert plan3.status == .Connected
+        assert !plan3.changed
+        assert std.sys.Fs.read_text(cfg_path)? == patched_once
+        assert list_client_backups(backup_dir, .Some(.Codex))?.len() == 1
+
+        // Switching HTTP -> stdio and back, then Disconnect -> re-Connect preserves all Codex-managed servers.
+        let stdio_plan = preview_client_sync(ClientSyncOptions {
+            client: .Codex
+            mode: .ConnectOnly
+            use_stdio: true
+            launcher_path: "/usr/local/bin/hemogoblin"
+        }, home)?
+        let _ = apply_client_sync(stdio_plan, backup_dir)?
+        let disc_plan = preview_client_sync(ClientSyncOptions { client: .Codex, mode: .Disconnect }, home)?
+        assert !disc_plan.patched_text.contains("mcp_servers.hemogoblin")
+        let _ = apply_client_sync(disc_plan, backup_dir)?
+        let disc_doc = toml.parse(std.sys.Fs.read_text(cfg_path)?)?
+        let assert .Some(disc_ms) = disc_doc.get_table("mcp_servers")
+        let assert .Some(disc_ca) = disc_ms.get_table("codex_app")
+        assert disc_ca.get_bool("enabled") == .Some(false)
+        let assert .Some(disc_cr) = disc_ms.get_table("cua_repl")
+        assert disc_cr.get_bool("enabled") == .Some(true)
+        let assert .Some(disc_nr) = disc_ms.get_table("node_repl")
+        assert disc_nr.get_bool("enabled") == .Some(true)
+        let assert .Some(disc_be) = disc_ms.get_table("bundled_ext")
+        assert disc_be.get_bool("enabled") == .Some(false)
+
+        let reconn_plan = preview_client_sync(opts, home)?
+        let _ = apply_client_sync(reconn_plan, backup_dir)?
+        let reconn_doc = toml.parse(std.sys.Fs.read_text(cfg_path)?)?
+        let assert .Some(reconn_ms) = reconn_doc.get_table("mcp_servers")
+        let assert .Some(reconn_ca) = reconn_ms.get_table("codex_app")
+        assert reconn_ca.get_bool("enabled") == .Some(false)
+        let assert .Some(reconn_cr) = reconn_ms.get_table("cua_repl")
+        assert reconn_cr.get_bool("enabled") == .Some(true)
+        let assert .Some(reconn_nr) = reconn_ms.get_table("node_repl")
+        assert reconn_nr.get_bool("enabled") == .Some(true)
+        let assert .Some(reconn_be) = reconn_ms.get_table("bundled_ext")
+        assert reconn_be.get_bool("enabled") == .Some(false)
+        assert reconn_ms.get_table("hemogoblin").is_some()
+    }
+}
+
+test "Codex surgical recovery restores built-ins losslessly from backups, handles sibling bak and gateway fallback, and prunes stale entries" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo_codex_recover_")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let backup_dir = "${dir.path()}/backups"
+        let codex_home = "$home/.codex"
+        std.sys.Fs.make_dir_all(codex_home)?
+        std.sys.Fs.make_dir_all(backup_dir)?
+
+        let cfg_path = "$codex_home/config.toml"
+        // Live file reflects post-migration edits we MUST preserve.
+        let broken_live = r#"model = "gpt-6.3"
+
+[projects."/tmp/new-proj"]
+trust_level = "trusted"
+
+[mcp_servers.hemogoblin]
+url = "http://127.0.0.1:7420/mcp"
+"#
+        std.sys.write_text(cfg_path, broken_live)?
+
+        // Hemogoblin backup holds codex_app (disabled + nested tools) and node_repl.
+        let hemo_bak = "$backup_dir/codex-20261231T055132-000000000Z.bak"
+        let hemo_bak_text = r#"[mcp_servers.codex_app]
+command = "/Users/alice/.codex/plugins/cache/openai-bundled/codex-app-tools/1.0/scripts/launch_codex_app_tools_mcp"
+enabled = false
+default_tools_approval_mode = "approve"
+
+[mcp_servers.codex_app.tools.create_thread]
+approval_mode = "prompt"
+
+[mcp_servers.node_repl]
+command = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
+enabled = true
+env_vars = ["CODEX_APP_RUNTIME_CLI_PATH"]
+
+[mcp_servers.github]
+command = "gh-mcp"
+"#
+        std.sys.write_text(hemo_bak, hemo_bak_text)?
+        std.sys.write_text(
+            "$backup_dir/codex-20261231T055132-000000000Z.meta",
+            "{\"client\":\"codex\",\"target_path\":\"$cfg_path\",\"timestamp\":\"20261231T055132-000000000Z\",\"size_bytes\":100}\n",
+        )?
+
+        // Sibling Codex backup holds cua_repl (missing from the Hemogoblin backup above).
+        let sib_bak = "$codex_home/config.toml.bak.20261224-100629"
+        std.sys.write_text(sib_bak, r#"[mcp_servers.cua_repl]
+command = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
+args = ["--require-browser-access"]
+enabled = true
+"#)?
+
+        // GatewayConfig has bogus staged codex_app, node_repl, cua_repl plus legitimate github.
+        let gw_cfg = GatewayConfig {
+            servers: [
+                ServerConfig { id: "codex_app", name: "codex_app", enabled: false, transport: .Stdio { command: "launch_codex_app_tools_mcp" } },
+                ServerConfig { id: "node_repl", name: "node_repl", enabled: false, transport: .Stdio { command: "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl" } },
+                ServerConfig { id: "cua_repl", name: "cua_repl", enabled: false, transport: .Stdio { command: "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl" } },
+                ServerConfig { id: "github", name: "GitHub", enabled: true, transport: .Stdio { command: "gh-mcp" } },
+            ]
+            profiles: [
+                ProfileConfig { name: "coding", servers: ["codex_app", "github"] }
+            ]
+        }
+
+        let plan = preview_codex_recovery(home, backup_dir, gw_cfg.servers.view_of())?
+        assert plan.needs_recovery
+        assert plan.changed
+        assert plan.restorable_server_ids == ["codex_app", "node_repl", "cua_repl"]
+        assert plan.stale_gateway_server_ids == ["codex_app", "node_repl", "cua_repl"]
+        assert plan.warnings.is_empty()
+        assert plan.patched_text.contains("model = \"gpt-6.3\"")
+        assert plan.patched_text.contains("[projects.\"/tmp/new-proj\"]")
+        assert plan.patched_text.contains("[mcp_servers.hemogoblin]")
+        assert !plan.patched_text.contains("[mcp_servers.github]")
+
+        let applied = apply_codex_recovery(plan, backup_dir)?
+        assert applied.changed
+        assert applied.backup_path.is_some()
+        let pruned = prune_codex_managed_servers(mut gw_cfg, applied.removed_gateway_server_ids.view_of())
+        assert pruned == ["codex_app", "node_repl", "cua_repl"]
+        assert gw_cfg.servers.len() == 1
+        assert gw_cfg.servers[0].id == "github"
+        assert gw_cfg.profiles[0].servers == ["github"]
+
+        // Restored config keeps exact settings & enabled states.
+        let doc = toml.parse(std.sys.Fs.read_text(cfg_path)?)?
+        let assert .Some(ms) = doc.get_table("mcp_servers")
+        let assert .Some(ca) = ms.get_table("codex_app")
+        assert ca.get_bool("enabled") == .Some(false)
+        let assert .Some(ca_tools) = ca.get_table("tools")
+        let assert .Some(ca_ct) = ca_tools.get_table("create_thread")
+        assert ca_ct.get_str("approval_mode") == .Some("prompt")
+        let assert .Some(nr) = ms.get_table("node_repl")
+        assert nr.get_bool("enabled") == .Some(true)
+        let assert .Some(cr) = ms.get_table("cua_repl")
+        assert cr.get_bool("enabled") == .Some(true)
+        assert ms.get_table("hemogoblin").is_some()
+
+        // Second recovery preview is a clean no-op.
+        let plan2 = preview_codex_recovery(home, backup_dir, gw_cfg.servers.view_of())?
+        assert !plan2.needs_recovery
+        assert !plan2.changed
+
+        // Fallback test: no backups exist -> reconstruct missing server from hemogoblin.toml with warning.
+        let dir2 = std.r#test.TempDir.with_prefix("hemo_codex_fallback_")?
+        defer dir2.close_quiet()
+        let home2 = "${dir2.path()}/home"
+        let bdir2 = "${dir2.path()}/backups"
+        std.sys.Fs.make_dir_all("$home2/.codex")?
+        std.sys.write_text("$home2/.codex/config.toml", "[mcp_servers.hemogoblin]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
+        let fb_servers: Vec<ServerConfig> = [
+            ServerConfig {
+                id: "node_repl"
+                name: "node_repl"
+                enabled: false
+                transport: .Stdio { command: "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl" }
+            }
+        ]
+        let fb_plan = preview_codex_recovery(home2, bdir2, fb_servers.view_of())?
+        assert fb_plan.needs_recovery
+        assert fb_plan.restorable_server_ids == ["node_repl"]
+        assert fb_plan.restorable_servers.len() == 1
+        assert !fb_plan.restorable_servers[0].lossless
+        assert fb_plan.warnings.len() == 1
+        assert fb_plan.warnings[0].contains("env_vars")
+        assert fb_plan.patched_text.contains("enabled = false")
+        assert (try toml.parse(fb_plan.patched_text)).is_ok()
+
+        // Dotted keys inside [mcp_servers] + nested subtable must NOT drop scalar/enabled fields.
+        let dotted_bak = r#"[mcp_servers]
+codex_app.command = "/Users/alice/.codex/plugins/cache/openai-bundled/codex-app-tools/1.0/scripts/launch_codex_app_tools_mcp"
+codex_app.enabled = false
+
+[mcp_servers.codex_app.tools.create_thread]
+approval_mode = "prompt"
+"#
+        let assert .Some(dotted_snip) = extract_codex_server_toml_snippet(dotted_bak, "codex_app")
+        let dotted_doc = toml.parse(dotted_snip)?
+        let assert .Some(dms) = dotted_doc.get_table("mcp_servers")
+        let assert .Some(dca) = dms.get_table("codex_app")
+        assert dca.get_bool("enabled") == .Some(false)
+        assert dca.get_str("command") == .Some("/Users/alice/.codex/plugins/cache/openai-bundled/codex-app-tools/1.0/scripts/launch_codex_app_tools_mcp")
+        let assert .Some(dtools) = dca.get_table("tools")
+        let assert .Some(dct) = dtools.get_table("create_thread")
+        assert dct.get_str("approval_mode") == .Some("prompt")
+
+        // Case-insensitive present_ids prevents restoring a duplicate with different casing, and
+        // backups with mismatched target_path metadata are ignored.
+        let dir3 = std.r#test.TempDir.with_prefix("hemo_codex_guards_")?
+        defer dir3.close_quiet()
+        let home3 = "${dir3.path()}/home"
+        let bdir3 = "${dir3.path()}/backups"
+        let other_target = "${dir3.path()}/other/.codex/config.toml"
+        std.sys.Fs.make_dir_all("$home3/.codex")?
+        std.sys.Fs.make_dir_all(bdir3)?
+        std.sys.write_text("$home3/.codex/config.toml", "[mcp_servers.Codex_App]\nenabled = false\n")?
+        std.sys.write_text("$bdir3/codex-20261231T055132-000000000Z.bak", "[mcp_servers.codex_app]\ncommand = \"launch_codex_app_tools_mcp\"\nenabled = false\n\n[mcp_servers.node_repl]\ncommand = \"/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl\"\n")?
+        std.sys.write_text(
+            "$bdir3/codex-20261231T055132-000000000Z.meta",
+            "{\"client\":\"codex\",\"target_path\":\"$other_target\",\"timestamp\":\"20261231T055132-000000000Z\",\"size_bytes\":100}\n",
+        )?
+        let guarded_plan = preview_codex_recovery(home3, bdir3, [])?
+        assert !guarded_plan.needs_recovery
+        assert guarded_plan.restorable_server_ids.is_empty()
+
+        // Priority 3 picks up bundled IDs discovered from backup marketplace sources.
+        let dir4 = std.r#test.TempDir.with_prefix("hemo_codex_mkt_merge_")?
+        defer dir4.close_quiet()
+        let home4 = "${dir4.path()}/home"
+        let bdir4 = "${dir4.path()}/backups"
+        let mkt4 = "${dir4.path()}/custom-bundled/plugins/ext-voice"
+        std.sys.Fs.make_dir_all("$home4/.codex")?
+        std.sys.Fs.make_dir_all(bdir4)?
+        std.sys.Fs.make_dir_all(mkt4)?
+        std.sys.write_text("$mkt4/.mcp.json", r#"{"mcpServers":{"mkt_voice":{"command":"./voice"}}}"#)?
+        let cfg4 = "$home4/.codex/config.toml"
+        std.sys.write_text(cfg4, "[mcp_servers.hemogoblin]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
+        std.sys.write_text(
+            "$bdir4/codex-20261231T055132-000000000Z.bak",
+            "[marketplaces.openai-bundled-custom]\nsource = \"${dir4.path()}/custom-bundled\"\n\n[mcp_servers.mkt_voice]\ncommand = \"custom\"\nenabled = false\n",
+        )?
+        std.sys.write_text(
+            "$bdir4/codex-20261231T055132-000000000Z.meta",
+            "{\"client\":\"codex\",\"target_path\":\"$cfg4\",\"timestamp\":\"20261231T055132-000000000Z\",\"size_bytes\":100}\n",
+        )?
+        let mkt_plan = preview_codex_recovery(home4, bdir4, [
+            ServerConfig { id: "mkt_voice", name: "mkt_voice", enabled: false, transport: .Stdio { command: "custom" } }
+        ])?
+        assert mkt_plan.restorable_server_ids == ["mkt_voice"]
+        assert mkt_plan.stale_gateway_server_ids == ["mkt_voice"]
+
+        // No double blank lines (\n\n\n) between nested CST subtable sections.
+        let nested_bak = r#"[mcp_servers.codex_app]
+command = "launch_codex_app_tools_mcp"
+enabled = false
+
+[mcp_servers.codex_app.tools.create_thread]
+approval_mode = "prompt"
+"#
+        let assert .Some(nested_snip) = extract_codex_server_toml_snippet(nested_bak, "codex_app")
+        assert !nested_snip.contains("\n\n\n")
+
+        // Mixed-case profile allowlist pruning removes Codex-managed IDs case-insensitively.
+        let mc_cfg = GatewayConfig {
+            servers: [
+                ServerConfig { id: "codex_app", name: "codex_app", enabled: false, transport: .Stdio { command: "launch_codex_app_tools_mcp" } },
+                ServerConfig { id: "github", name: "GitHub", enabled: true, transport: .Stdio { command: "gh-mcp" } },
+            ]
+            profiles: [
+                ProfileConfig { name: "coding", servers: ["Codex_App", "github"] }
+            ]
+        }
+        let mc_pruned = prune_codex_managed_servers(mut mc_cfg, ["codex_app"])
+        assert mc_pruned == ["codex_app"]
+        assert mc_cfg.profiles[0].servers == ["github"]
+
+        // Non-.codex custom CODEX_HOME config discovers bundled plugins from its parent directory.
+        let dir5 = std.r#test.TempDir.with_prefix("hemo_custom_codex_home_")?
+        defer dir5.close_quiet()
+        let home5 = "${dir5.path()}/home"
+        let custom_codex = "${dir5.path()}/custom-codex"
+        let custom_bundled = "$custom_codex/plugins/cache/openai-bundled/ext-custom/1.0.0"
+        std.sys.Fs.make_dir_all(home5)?
+        std.sys.Fs.make_dir_all(custom_bundled)?
+        std.sys.write_text("$custom_bundled/.mcp.json", r#"{"mcpServers":{"custom_bundled":{"command":"./bin/ext"}}}"#)?
+        let custom_cfg = "$custom_codex/config.toml"
+        std.sys.write_text(custom_cfg, "[mcp_servers.custom_bundled]\ncommand = \"custom-ext\"\nenabled = false\n\n[mcp_servers.github]\ncommand = \"gh-mcp\"\n")?
+        let custom_plan = preview_client_sync(ClientSyncOptions {
+            client: .Codex
+            target_path: .Some(custom_cfg.clone())
+            mode: .ConnectAndMigrate
+        }, home5)?
+        assert custom_plan.migrated_server_ids == ["github"]
+        assert custom_plan.skipped_server_ids == ["custom_bundled"]
+        assert custom_plan.patched_text.contains("[mcp_servers.custom_bundled]")
+
+        // Model-only $CODEX_HOME/config.toml must NOT fall through to populated $HOME/.codex/config.toml.
+        std.sys.Fs.make_dir_all("$home5/.codex")?
+        std.sys.write_text(
+            "$home5/.codex/config.toml",
+            "[mcp_servers.default_home_only]\ncommand = \"default-mcp\"\n",
+        )?
+        let custom_empty = "${dir5.path()}/custom-codex-empty"
+        std.sys.Fs.make_dir_all(custom_empty)?
+        std.sys.write_text("$custom_empty/config.toml", "model = \"gpt-5.4\"\n")?
+        let empty_plan = preview_client_sync(ClientSyncOptions {
+            client: .Codex
+            mode: .ConnectAndMigrate
+            codex_home: .Some(custom_empty.clone())
+        }, home5)?
+        assert empty_plan.target_path == "$custom_empty/config.toml"
+        assert empty_plan.migrated_server_ids.is_empty()
+        assert !empty_plan.patched_text.contains("default_home_only")
+
+        // Scenario 3c: intact global Codex config + workspace .codex/config.toml + stale gateway codex_app.
+        let dir_ws = std.r#test.TempDir.with_prefix("hemo_codex_ws_rec_")?
+        defer dir_ws.close_quiet()
+        let home_ws = "${dir_ws.path()}/home"
+        let bdir_ws = "${dir_ws.path()}/backups"
+        let ws_dir = "${dir_ws.path()}/repo"
+        std.sys.Fs.make_dir_all("$home_ws/.codex")?
+        std.sys.Fs.make_dir_all(bdir_ws)?
+        std.sys.Fs.make_dir_all("$ws_dir/.codex")?
+        let global_cfg = "$home_ws/.codex/config.toml"
+        let ws_cfg = "$ws_dir/.codex/config.toml"
+        std.sys.write_text(global_cfg, "[mcp_servers.codex_app]\ncommand = \"launch_codex_app_tools_mcp\"\nenabled = false\n")?
+        std.sys.write_text(ws_cfg, "[mcp_servers.repo_tool]\ncommand = \"repo-mcp\"\n")?
+        let stale_gw: Vec<ServerConfig> = [ServerConfig {
+            id: "codex_app"
+            name: "codex_app"
+            transport: .Stdio { command: "launch_codex_app_tools_mcp", args: [], env: Map.new() }
+        }]
+        let ws_plan_3c = preview_codex_recovery(
+            home_ws,
+            bdir_ws,
+            stale_gw.view_of(),
+            .Some(ws_cfg.clone()),
+            true,
+            .Some(ws_dir.clone()),
+        )?
+        assert ws_plan_3c.restorable_server_ids.is_empty()
+        assert !ws_plan_3c.changed
+        assert ws_plan_3c.stale_gateway_server_ids == ["codex_app"]
+        let global_plan_3c = preview_codex_recovery(home_ws, bdir_ws, stale_gw.view_of())?
+        assert global_plan_3c.target_path == global_cfg
+        assert global_plan_3c.restorable_server_ids.is_empty()
+        assert !global_plan_3c.changed
+        assert global_plan_3c.stale_gateway_server_ids == ["codex_app"]
+
+        // Scenario 4: broken global Codex config missing codex_app (with backup) + workspace .codex/config.toml.
+        std.sys.write_text(global_cfg, "[mcp_servers.hemogoblin]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
+        let g_bak = "$bdir_ws/codex-20261231T070000-000000000Z.bak"
+        std.sys.write_text(g_bak, "[mcp_servers.codex_app]\ncommand = \"launch_codex_app_tools_mcp\"\nenabled = false\n")?
+        std.sys.write_text(
+            "$bdir_ws/codex-20261231T070000-000000000Z.meta",
+            "{\"client\":\"codex\",\"target_path\":\"$global_cfg\",\"timestamp\":\"20261231T070000-000000000Z\",\"size_bytes\":80}\n",
+        )?
+        let global_plan_4 = preview_codex_recovery(home_ws, bdir_ws, [], .None, false, .Some(ws_dir))?
+        assert global_plan_4.target_path == global_cfg
+        assert global_plan_4.needs_recovery
+        assert global_plan_4.restorable_server_ids == ["codex_app"]
+
+        // Pruning a Codex-managed server must NOT empty an explicit profile allowlist (which means allow-all).
+        let p_cfg = GatewayConfig {
+            servers: [
+                ServerConfig {
+                    id: "codex_app"
+                    name: "codex_app"
+                    transport: .Stdio { command: "launch_codex_app_tools_mcp", args: [], env: Map.new() }
+                },
+                ServerConfig {
+                    id: "github"
+                    name: "GitHub"
+                    transport: .Stdio { command: "gh-mcp", args: [], env: Map.new() }
+                },
+            ]
+            profiles: [
+                ProfileConfig {
+                    name: "restricted"
+                    display_name: "Restricted"
+                    mode: .Explicit
+                    servers: ["codex_app"]
+                },
+                ProfileConfig {
+                    name: "mixed"
+                    display_name: "Mixed"
+                    mode: .Explicit
+                    servers: ["codex_app", "github"]
+                },
+            ]
+        }
+        let prune_warns = codex_prune_profile_warnings(p_cfg, ["codex_app"])
+        assert prune_warns.len() == 1
+        assert prune_warns[0].contains("restricted")
+        let p_removed = prune_codex_managed_servers(mut p_cfg, ["codex_app"])
+        assert p_removed == ["codex_app"]
+        assert p_cfg.servers.len() == 1
+        assert p_cfg.servers[0].id == "github"
+        assert p_cfg.profiles[0].servers == ["codex_app"]
+        assert p_cfg.profiles[1].servers == ["github"]
+        assert p_cfg.apply_profile(.Some("mixed")).servers.len() == 1
+        assert p_cfg.apply_profile(.Some("mixed")).servers[0].id == "github"
+        let p_cfg_path = "${dir_ws.path()}/hemogoblin.toml"
+        save_config_private(p_cfg_path, p_cfg)?
+        let reloaded_p_cfg = load_config(p_cfg_path)?
+        assert reloaded_p_cfg.apply_profile(.Some("restricted")).servers.is_empty()
+    }
+}
+
+test "apply_client_sync still supports symlinked non-Codex client config files" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo_cursor_symlink_")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let dotfiles = "${dir.path()}/dotfiles"
+        let backup_dir = "${dir.path()}/backups"
+        std.sys.Fs.make_dir_all("$home/.cursor")?
+        std.sys.Fs.make_dir_all(dotfiles)?
+        let real_file = "$dotfiles/mcp.json"
+        let link_file = "$home/.cursor/mcp.json"
+        std.sys.write_text(real_file, "{\n  \"mcpServers\": {\n    \"github\": { \"command\": \"gh-mcp\" }\n  }\n}\n")?
+        std.sys.Fs.symlink(real_file, link_file)?
+        let plan = preview_client_sync(ClientSyncOptions {
+            client: .Cursor
+            mode: .ConnectAndMigrate
+        }, home)?
+        let applied = apply_client_sync(plan, backup_dir)?
+        assert applied.changed
+        assert applied.migrated_server_ids == ["github"]
     }
 }
 

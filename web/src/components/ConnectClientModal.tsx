@@ -5,6 +5,7 @@ import { useAppStore } from '../lib/store';
 import type {
   ClientInfo,
   PreviewClientSyncResult,
+  PreviewCodexRecoveryResult,
   SyncMode,
   WorkspacePolicy,
 } from '../types/protocol';
@@ -32,18 +33,31 @@ export function ConnectClientModal() {
   const [mode, setMode] = useState<SyncMode>('connect_and_migrate');
   const [profile, setProfile] = useState<string>('default');
   const [workspacePolicy, setWorkspacePolicy] = useState<WorkspacePolicy>('skip_repo_local');
-  const [filePath, setFilePath] = useState<string | null>(null);
+  const [fileSelection, setFileSelection] = useState<{
+    readonly slug: ClientInfo['slug'];
+    readonly path: string | null;
+  } | null>(null);
   const [preview, setPreview] = useState<PreviewClientSyncResult | null>(null);
+  const [codexRecovery, setCodexRecovery] = useState<PreviewCodexRecoveryResult | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
+  const filePath = client
+    ? fileSelection?.slug === client.slug
+      ? fileSelection.path
+      : client.primary_path || null
+    : null;
+
   useEffect(() => {
-    if (!client) return;
+    if (!client) {
+      setFileSelection(null);
+      return;
+    }
     setCachedClient(client);
     setMode(client.importable_servers.length > 0 ? 'connect_and_migrate' : 'connect_only');
     setProfile(client.assigned_profile ?? bootstrap?.default_profile ?? 'default');
     setWorkspacePolicy('skip_repo_local');
-    setFilePath(client.primary_path || null);
+    setFileSelection({ slug: client.slug, path: client.primary_path || null });
   }, [client, bootstrap?.default_profile]);
 
   useEffect(() => {
@@ -74,6 +88,28 @@ export function ConnectClientModal() {
       cancelled = true;
     };
   }, [rpc, client, mode, profile, workspacePolicy, filePath, reportError]);
+
+  useEffect(() => {
+    if (!client || client.slug !== 'codex') {
+      setCodexRecovery(null);
+      return;
+    }
+    let cancelled = false;
+    void rpc
+      .call('preview_codex_recovery', {})
+      .then((res) => {
+        if (!cancelled) setCodexRecovery(res);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setCodexRecovery(null);
+          reportError(err, 'Could not check Codex built-in MCP recovery status.');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [rpc, client, reportError]);
 
   const activeClient = client ?? cachedClient;
   if (!activeClient) return null;
@@ -140,6 +176,38 @@ export function ConnectClientModal() {
       openConnectClientModal(null);
     } catch (err) {
       reportError(err, 'Could not restore backup.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleRecoverCodex = async () => {
+    if (!client || client.slug !== 'codex') return;
+    setSubmitting(true);
+    try {
+      const res = await rpc.call('recover_codex_servers', {});
+      await refreshAll();
+      setCodexRecovery(null);
+      const restoredCount = res.restored_server_ids.length;
+      const prunedCount = res.removed_gateway_server_ids.length;
+      const summary = [
+        restoredCount > 0 ? `restored ${pluralize(restoredCount, 'server')}` : '',
+        prunedCount > 0 ? `removed ${pluralize(prunedCount, 'stale entry', 'stale entries')}` : '',
+      ]
+        .filter((part) => part.length > 0)
+        .join(' and ');
+      const warningNote = res.warnings.length > 0 ? ` — ${res.warnings[0]}` : '';
+      showToast(
+        summary.length > 0
+          ? `Codex built-ins recovered (${summary})${warningNote}`
+          : res.warnings.length > 0
+            ? res.warnings[0] ?? 'Codex built-ins are already intact'
+            : 'Codex built-ins are already intact',
+        { tone: res.warnings.length > 0 ? 'neutral' : 'ok' },
+      );
+      openConnectClientModal(null);
+    } catch (err) {
+      reportError(err, 'Could not recover Codex built-in MCP servers.');
     } finally {
       setSubmitting(false);
     }
@@ -256,7 +324,9 @@ export function ConnectClientModal() {
               mono
               id="sync-file-select"
               value={filePath ?? ''}
-              onChange={(ev) => setFilePath(ev.target.value)}
+              onChange={(ev) =>
+                setFileSelection({ slug: activeClient.slug, path: ev.target.value })
+              }
             >
               {activeClient.files.map((f) => (
                 <option key={f.path} value={f.path}>
@@ -304,6 +374,46 @@ export function ConnectClientModal() {
                 Pin absolute paths &amp; migrate
               </button>
             </div>
+          </div>
+        )}
+
+        {/* Codex built-in recovery banner */}
+        {activeClient.slug === 'codex' && codexRecovery && codexRecovery.needs_recovery && (
+          <div className="rounded-[8px] border border-line bg-warn-bg/60 p-3 space-y-2">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle size={15} className="mt-0.5 shrink-0 text-warn" aria-hidden="true" />
+                <div className="min-w-0 type-meta">
+                  <div className="font-medium text-warn">Codex built-in MCP servers need recovery</div>
+                  {codexRecovery.restorable_server_ids.length > 0 && (
+                    <p className="mt-0.5 text-ink-secondary">
+                      Restore to Codex config: {codexRecovery.restorable_server_ids.join(', ')}
+                    </p>
+                  )}
+                  {codexRecovery.stale_gateway_server_ids.length > 0 && (
+                    <p className="mt-0.5 text-ink-secondary">
+                      Remove from Hemogoblin: {codexRecovery.stale_gateway_server_ids.join(', ')}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <Button
+                variant="primary"
+                size="xs"
+                className="shrink-0"
+                disabled={submitting}
+                onClick={() => void handleRecoverCodex()}
+              >
+                Restore Codex built-ins
+              </Button>
+            </div>
+            {codexRecovery.warnings.length > 0 && (
+              <div className="pl-6 space-y-0.5 type-caption text-ink-secondary">
+                {codexRecovery.warnings.map((w, idx) => (
+                  <p key={idx}>{w}</p>
+                ))}
+              </div>
+            )}
           </div>
         )}
 

@@ -612,6 +612,246 @@ test "list_clients, preview_client_sync, connect_client, disconnect_client, and 
     }
 }
 
+test "Codex recovery RPC surfaces warning in list_clients, previews, restores config, prunes gateway, and records undo" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-codex-rec")?
+        defer dir.close_quiet()
+        let rt = test_make_runtime(dir.path())
+        std.sys.Fs.make_dir_all("${rt.home_dir}/.codex")?
+        std.sys.Fs.make_dir_all(rt.backup_dir)?
+
+        let codex_cfg = "${rt.home_dir}/.codex/config.toml"
+        std.sys.write_text(codex_cfg, "[mcp_servers.hemogoblin]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
+        let bak_path = "${rt.backup_dir}/codex-20261231T055132-000000000Z.bak"
+        std.sys.write_text(bak_path, r#"[mcp_servers.codex_app]
+command = "/Users/alice/.codex/plugins/cache/openai-bundled/codex-app-tools/1.0/scripts/launch_codex_app_tools_mcp"
+enabled = false
+"#)?
+        std.sys.write_text(
+            "${rt.backup_dir}/codex-20261231T055132-000000000Z.meta",
+            "{\"client\":\"codex\",\"target_path\":\"$codex_cfg\",\"timestamp\":\"20261231T055132-000000000Z\",\"size_bytes\":100}\n",
+        )?
+
+        let cfg = GatewayConfig {
+            servers: [
+                ServerConfig { id: "codex_app", name: "codex_app", enabled: false, transport: .Stdio { command: "launch_codex_app_tools_mcp" } },
+                ServerConfig { id: "github", name: "GitHub", enabled: false, transport: .Stdio { command: "gh-mcp" } },
+            ]
+            profiles: [
+                ProfileConfig { name: "restricted", display_name: "Restricted", mode: .Explicit, servers: ["codex_app"] },
+            ]
+        }
+        let cfg_path = "${dir.path()}/hemogoblin.toml"
+        save_config(cfg_path, cfg)?
+        let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
+        defer eng.release()
+
+        // 1. list_clients surfaces Codex recovery warning.
+        let list_raw = test_ctrl_raw(eng, rt, "list_clients")
+        let list_doc = std.json.Doc.parse(list_raw)?
+        let clients = jget(jget(list_doc.root(), "result")?, "clients")?
+        let saw_warning = false
+        for i in 0..clients.len() {
+            let c = jat(clients, i)?
+            if jget(c, "slug")?.as_str() == .Some("codex") {
+                let ws = jget(c, "warnings")?
+                for wi in 0..ws.len() {
+                    if (jat(ws, wi)?.as_str() ?? "").contains("Codex built-in MCP servers") {
+                        saw_warning = true
+                    }
+                }
+            }
+        }
+        assert saw_warning
+
+        // 2. preview_codex_recovery reports restorable & stale entries without mutating disk.
+        let prev_raw = test_ctrl_raw(eng, rt, "preview_codex_recovery")
+        let prev_doc = std.json.Doc.parse(prev_raw)?
+        let pres = jget(prev_doc.root(), "result")?
+        assert jget(pres, "needs_recovery")?.as_bool() == .Some(true)
+        assert jget(pres, "changed")?.as_bool() == .Some(true)
+        assert jget(pres, "restorable_server_ids")?.len() == 1u64
+        assert jget(pres, "stale_gateway_server_ids")?.len() == 1u64
+        assert !std.sys.Fs.read_text(codex_cfg)?.contains("codex_app")
+
+        // 3. recover_codex_servers restores config, creates backup, prunes gateway, and records undo.
+        let rec_raw = test_ctrl_raw(eng, rt, "recover_codex_servers")
+        let rec_doc = std.json.Doc.parse(rec_raw)?
+        let rres = jget(rec_doc.root(), "result")?
+        assert jget(rres, "changed")?.as_bool() == .Some(true)
+        assert !(jget(rres, "backup_path")?.as_str() ?? "").is_empty()
+        assert jget(rres, "restored_server_ids")?.len() == 1u64
+        assert jget(rres, "removed_gateway_server_ids")?.len() == 1u64
+        assert std.sys.Fs.read_text(codex_cfg)?.contains("[mcp_servers.codex_app]")
+        assert std.sys.Fs.read_text(codex_cfg)?.contains("enabled = false")
+        assert std.sys.Fs.read_text(codex_cfg)?.contains("[mcp_servers.hemogoblin]")
+
+        let remaining = std.sync.Shared.with_mutex(eng.state) { mut st => st.config.servers.len() }
+        assert remaining == 1u64
+        let saw_prune_warn = false
+        let rwarns = jget(rres, "warnings")?
+        for wi in 0..rwarns.len() {
+            if (jat(rwarns, wi)?.as_str() ?? "").contains("restricted") {
+                saw_prune_warn = true
+            }
+        }
+        assert saw_prune_warn
+        assert eng.snapshot_meta().config.apply_profile(.Some("restricted")).servers.is_empty()
+        let undo_count = std.sync.Shared.with_mutex(eng.state) { mut st => st.undo_stack.len() }
+        assert undo_count == 1u64
+
+        // 4. Subsequent preview reports healthy.
+        let prev2_raw = test_ctrl_raw(eng, rt, "preview_codex_recovery")
+        let prev2_doc = std.json.Doc.parse(prev2_raw)?
+        assert jget(jget(prev2_doc.root(), "result")?, "needs_recovery")?.as_bool() == .Some(false)
+
+        // 5. Recovery RPC refuses non-Codex / traversal target paths.
+        let bad_raw = test_ctrl_raw(eng, rt, "recover_codex_servers", "{\"file_path\":\"${dir.path()}/../escape.toml\"}")
+        let bad_doc = std.json.Doc.parse(bad_raw)?
+        assert jget(bad_doc.root(), "ok")?.as_bool() == .Some(false)
+        assert jget(jget(bad_doc.root(), "error")?, "code")?.as_str() == .Some("invalid_params")
+
+        // 6. Custom non-.codex CODEX_HOME works end-to-end across list_clients, preview, and recover RPCs.
+        let custom_codex = "${dir.path()}/custom-codex"
+        std.sys.Fs.make_dir_all(custom_codex)?
+        let custom_cfg = "$custom_codex/config.toml"
+        std.sys.write_text(custom_cfg, "[mcp_servers.hemogoblin]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
+        let custom_bak = "${rt.backup_dir}/codex-20261231T060000-000000000Z.bak"
+        std.sys.write_text(custom_bak, "[mcp_servers.codex_app]\ncommand = \"launch_codex_app_tools_mcp\"\nenabled = false\n")?
+        std.sys.write_text(
+            "${rt.backup_dir}/codex-20261231T060000-000000000Z.meta",
+            "{\"client\":\"codex\",\"target_path\":\"$custom_cfg\",\"timestamp\":\"20261231T060000-000000000Z\",\"size_bytes\":80}\n",
+        )?
+        let rt_custom = ControlRuntime {
+            home_dir: rt.home_dir.clone()
+            workspace_dir: rt.workspace_dir.clone()
+            backup_dir: rt.backup_dir.clone()
+            executable_path: rt.executable_path.clone()
+            oauth_store_path: rt.oauth_store_path.clone()
+            parent_env: clone_str_map(rt.parent_env)
+            native_ui: false
+            allow_network_probe: true
+            codex_home: .Some(custom_codex.clone())
+        }
+        let clist_raw = test_ctrl_raw(eng, rt_custom, "list_clients")
+        let clist_doc = std.json.Doc.parse(clist_raw)?
+        let cclients = jget(jget(clist_doc.root(), "result")?, "clients")?
+        let saw_custom_warn = false
+        for i in 0..cclients.len() {
+            let c = jat(cclients, i)?
+            if jget(c, "slug")?.as_str() == .Some("codex") {
+                assert jget(c, "primary_path")?.as_str() == .Some(custom_cfg.clone())
+                let ws = jget(c, "warnings")?
+                for wi in 0..ws.len() {
+                    if (jat(ws, wi)?.as_str() ?? "").contains("Codex built-in MCP servers") {
+                        saw_custom_warn = true
+                    }
+                }
+            }
+        }
+        assert saw_custom_warn
+        let cprev_raw = test_ctrl_raw(eng, rt_custom, "preview_codex_recovery", "{\"file_path\":\"$custom_cfg\"}")
+        let cprev_doc = std.json.Doc.parse(cprev_raw)?
+        assert jget(cprev_doc.root(), "ok")?.as_bool() == .Some(true)
+        assert jget(jget(cprev_doc.root(), "result")?, "needs_recovery")?.as_bool() == .Some(true)
+        let crec_raw = test_ctrl_raw(eng, rt_custom, "recover_codex_servers", "{\"file_path\":\"$custom_cfg\"}")
+        let crec_doc = std.json.Doc.parse(crec_raw)?
+        assert jget(crec_doc.root(), "ok")?.as_bool() == .Some(true)
+        assert std.sys.Fs.read_text(custom_cfg)?.contains("[mcp_servers.codex_app]")
+
+        // get_bootstrap honors runtime.codex_home even when home_dir has no client configs.
+        let empty_home = "${dir.path()}/empty-home"
+        std.sys.Fs.make_dir_all(empty_home)?
+        let rt_custom_isolated = ControlRuntime {
+            home_dir: empty_home.clone()
+            workspace_dir: .None
+            backup_dir: rt.backup_dir.clone()
+            executable_path: rt.executable_path.clone()
+            oauth_store_path: rt.oauth_store_path.clone()
+            parent_env: clone_str_map(rt.parent_env)
+            native_ui: false
+            allow_network_probe: true
+            codex_home: .Some(custom_codex.clone())
+        }
+        let boot_raw = test_ctrl_raw(eng, rt_custom_isolated, "get_bootstrap")
+        let boot_doc = std.json.Doc.parse(boot_raw)?
+        assert jget(boot_doc.root(), "ok")?.as_bool() == .Some(true)
+        let boot_counts = jget(jget(boot_doc.root(), "result")?, "counts")?
+        assert jget(boot_counts, "clients_detected")?.as_u64() == .Some(1u64)
+        assert jget(boot_counts, "clients_connected")?.as_u64() == .Some(1u64)
+
+        // import_client_servers honors runtime.codex_home and does not fall through to $HOME/.codex/config.toml.
+        std.sys.Fs.make_dir_all("$empty_home/.codex")?
+        std.sys.write_text(
+            "$empty_home/.codex/config.toml",
+            "[mcp_servers.default_only_srv]\ncommand = \"def-mcp\"\n",
+        )?
+        std.sys.write_text(
+            custom_cfg,
+            "[mcp_servers.hemogoblin]\nurl = \"http://127.0.0.1:7420/mcp\"\n\n[mcp_servers.custom_only_srv]\ncommand = \"cust-mcp\"\n",
+        )?
+        let imp_raw = test_ctrl_raw(eng, rt_custom_isolated, "import_client_servers", "{\"client_slug\":\"codex\"}")
+        let imp_doc = std.json.Doc.parse(imp_raw)?
+        assert jget(imp_doc.root(), "ok")?.as_bool() == .Some(true)
+        let added = jget(jget(imp_doc.root(), "result")?, "added")?
+        let saw_custom_only = false
+        let saw_default_only = false
+        for ai in 0..added.len() {
+            let aid = jat(added, ai)?.as_str() ?? ""
+            if aid == "custom_only_srv" { saw_custom_only = true }
+            if aid == "default_only_srv" { saw_default_only = true }
+        }
+        assert saw_custom_only
+        assert !saw_default_only
+
+        // Workspace .codex/config.toml must not hide global recovery warnings in list_clients,
+        // and preview_codex_recovery must honor params.workspace_dir without injecting global built-ins into workspace config.
+        let ws_dir = "${dir.path()}/repo-ws"
+        std.sys.Fs.make_dir_all("$ws_dir/.codex")?
+        let ws_cfg = "$ws_dir/.codex/config.toml"
+        std.sys.write_text(ws_cfg, "[mcp_servers.repo_tool]\ncommand = \"repo-mcp\"\n")?
+        std.sys.write_text(custom_cfg, "[mcp_servers.hemogoblin]\nurl = \"http://127.0.0.1:7420/mcp\"\n")?
+        let wlist_raw = test_ctrl_raw(eng, rt_custom, "list_clients", "{\"workspace_dir\":\"$ws_dir\"}")
+        let wlist_doc = std.json.Doc.parse(wlist_raw)?
+        let wclients = jget(jget(wlist_doc.root(), "result")?, "clients")?
+        let saw_ws_primary = false
+        let saw_global_rec_warn = false
+        for i in 0..wclients.len() {
+            let c = jat(wclients, i)?
+            if jget(c, "slug")?.as_str() == .Some("codex") {
+                saw_ws_primary = jget(c, "primary_path")?.as_str() == .Some(ws_cfg.clone())
+                let ws_warns = jget(c, "warnings")?
+                for wi in 0..ws_warns.len() {
+                    if (jat(ws_warns, wi)?.as_str() ?? "").contains("Codex built-in MCP servers") {
+                        saw_global_rec_warn = true
+                    }
+                }
+            }
+        }
+        assert saw_ws_primary
+        assert saw_global_rec_warn
+
+        // Seed stale codex_app in gateway config and preview against workspace file with explicit workspace_dir.
+        let stale_cfg = eng.snapshot_meta().config.clone_val()
+        stale_cfg.servers.push(ServerConfig {
+            id: "codex_app"
+            name: "codex_app"
+            transport: .Stdio { command: "launch_codex_app_tools_mcp", args: [], env: Map.new() }
+        })
+        eng.apply_config_persisted_with_env(move stale_cfg, rt_custom.parent_env)?
+        let wprev_raw = test_ctrl_raw(
+            eng,
+            rt_custom,
+            "preview_codex_recovery",
+            "{\"file_path\":\"$ws_cfg\",\"workspace_dir\":\"$ws_dir\"}",
+        )
+        let wprev_doc = std.json.Doc.parse(wprev_raw)?
+        assert jget(wprev_doc.root(), "ok")?.as_bool() == .Some(true)
+        assert jget(jget(wprev_doc.root(), "result")?, "restorable_server_ids")?.len() == 0u64
+        assert jget(jget(wprev_doc.root(), "result")?, "stale_gateway_server_ids")?.len() == 1u64
+    }
+}
+
 // ============================================================================
 // 5. Tools, Bulk Presets, Rug-Pull Schema Approval, Client Cap Warnings & Playground
 // ============================================================================
