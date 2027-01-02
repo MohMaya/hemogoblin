@@ -191,6 +191,7 @@ pub struct ClientImportResult {
     pub servers: Vec<ServerConfig> = []
     pub warnings: Vec<str> = []
     pub hemogoblin_ids: Vec<str> = []
+    pub client_managed_ids: Vec<str> = []
     pub missing_container: bool = false
 }
 
@@ -911,6 +912,40 @@ priv fn imp_toml_str_map(tbl: toml.Value, key: str) -> Map<str, str> {
     out
 }
 
+priv fn is_codex_host_managed_server(
+    id: str,
+    command: str,
+    env_vars: Vec<str>,
+    env: Map<str, str>,
+) -> bool {
+    for ev in env_vars {
+        let low_ev = std.text.ascii_lower_str(ev.trim())
+        if low_ev.starts_with("browser_use_access_") || low_ev.starts_with("codex_app_runtime_") {
+            return true
+        }
+    }
+    let low_cmd = std.text.ascii_lower_str(command.trim())
+    if low_cmd.contains("chatgpt.app/contents/resources/")
+        || low_cmd.contains("codex.app/contents/resources/")
+        || low_cmd.contains("/cua_node/")
+        || low_cmd.contains("\\cua_node\\")
+    {
+        return true
+    }
+    let low_id = std.text.ascii_lower_str(id.trim())
+    let base = basename_of_command(command)
+    if low_id == "node_repl" || low_id == "cua_repl" || base == "node_repl" || base == "cua_repl" {
+        if env.contains("NODE_REPL_TRUSTED_SERVICES")
+            || env.contains("SKY_CUA_SERVICE_PATH")
+            || env.contains("BROWSER_USE_CODEX_APP_VERSION")
+            || env.contains("CODEX_HOME")
+        {
+            return true
+        }
+    }
+    false
+}
+
 priv fn parse_codex_raw(text: str, source_path: str, scope: ConfigScope) -> ClientImportResult {
     let res = ClientImportResult { client: .Codex, source_path: source_path.clone(), scope }
     let doc = match try toml.parse(text) {
@@ -983,6 +1018,11 @@ priv fn parse_codex_raw(text: str, source_path: str, scope: ConfigScope) -> Clie
             let args = imp_toml_str_array(tbl, "args")
             let cwd = tbl.get_str("cwd")
             let env = imp_toml_str_map(tbl, "env")
+            let env_vars = imp_toml_str_array(tbl, "env_vars")
+            if is_codex_host_managed_server(id, cmd, env_vars, env) {
+                res.client_managed_ids.push(id.clone())
+                continue
+            }
             let sc = ServerConfig {
                 id: id.clone()
                 name: id.clone()
@@ -1488,7 +1528,7 @@ priv fn probe_client(
             picked_primary_any = true
         }
         let parsed = parse_client_config(client, read_res, cand.path, cand.scope, gateway_host, gateway_port, gateway_endpoint)
-        let has_mcp_content = !parsed.servers.is_empty() || !parsed.hemogoblin_ids.is_empty()
+        let has_mcp_content = !parsed.servers.is_empty() || !parsed.hemogoblin_ids.is_empty() || !parsed.client_managed_ids.is_empty()
         if has_mcp_content && !picked_primary_with_mcp {
             disc.primary_path = cand.path.clone()
             disc.primary_scope = cand.scope

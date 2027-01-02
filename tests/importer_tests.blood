@@ -588,6 +588,43 @@ X-Api-Key = "EXTRA_KEY"
     }
 }
 
+test "parse_codex_toml keeps ChatGPT/Codex host-managed CUA runtime servers out of importable servers" {
+    let codex = parse_codex_toml(r#"
+[mcp_servers]
+  [mcp_servers.node_repl]
+    args = []
+    command = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
+    env_vars = ["BROWSER_USE_ACCESS_EXECUTOR_ID", "BROWSER_USE_ACCESS_PIPE_PATH", "CODEX_APP_RUNTIME_CLI_PATH"]
+    startup_timeout_sec = 120
+    [mcp_servers.node_repl.env]
+      NODE_REPL_TRUSTED_SERVICES = '{"browser":"/tmp/browser.mjs","sky":"@oai/sky/service"}'
+      SKY_CUA_SERVICE_PATH = "/Users/alice/.codex/computer-use/Codex Computer Use.app"
+
+  [mcp_servers.cua_repl]
+    command = "/usr/local/bin/cua_repl"
+    [mcp_servers.cua_repl.env]
+      SKY_CUA_SERVICE_PATH = "/Users/alice/.codex/computer-use/Codex Computer Use.app"
+
+  [mcp_servers.github]
+    command = "gh-mcp"
+    args = ["--readonly"]
+"#)
+    assert codex.client_managed_ids == ["node_repl", "cua_repl"]
+    assert codex.servers.len() == 1
+    assert codex.servers[0].id == "github"
+    assert codex.warnings.is_empty()
+
+    // An unrelated user-authored server named node_repl without host runtime markers still imports normally.
+    let custom = parse_codex_toml(r#"
+[mcp_servers.node_repl]
+command = "node"
+args = ["my-repl.js"]
+"#)
+    assert custom.client_managed_ids.is_empty()
+    assert custom.servers.len() == 1
+    assert custom.servers[0].id == "node_repl"
+}
+
 test "discover_all_clients merges all candidate paths across all 9 clients and theme-only opencode.jsonc does not hide opencode.json" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("hemo_imp_all9")?
