@@ -261,8 +261,7 @@ pub fn catalog_match_url(url: str) -> Option<CatalogConnector> {
 priv fn is_paper_local_stdio(command: str, args: Vec<str>) -> bool {
     if !args.contains("mcp") { return false }
     let cmd = std.text.ascii_lower_str(command.trim())
-    cmd == "~/.paper/bin/paper"
-        || cmd == "paper"
+    cmd == "paper"
         || cmd.ends_with("/.paper/bin/paper")
         || cmd.ends_with("\\.paper\\bin\\paper")
         || cmd.ends_with("\\.paper\\bin\\paper.exe")

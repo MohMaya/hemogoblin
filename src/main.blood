@@ -1369,23 +1369,14 @@ priv fn cmd_status(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs,
     0u8
 }
 
-priv fn cli_command_exists_in_path(command: str, path_env: str) -> bool needs { ProcessMetricsSys } {
-    let cmd = command.trim()
-    if cmd.is_empty() { return false }
-    if cmd.contains("/") {
-        let cb: [u8] = cmd
-        return ProcessMetricsSys.is_executable(cb) == 1i32
-    }
-    for dir in path_env.split(":") {
-        let d = dir.trim()
-        if d.is_empty() { continue }
-        let cand = "$d/$cmd"
-        let cb: [u8] = cand
-        if ProcessMetricsSys.is_executable(cb) == 1i32 {
-            return true
-        }
-    }
-    false
+pub fn cli_stdio_command_available(
+    command: str,
+    cwd: Option<str>,
+    env: Map<str, str>,
+    parent_env: Map<str, str>,
+    login_shell_path: Option<str>,
+) -> bool needs { ProcessMetricsSys } {
+    (try build_stdio_command_with_env(command, [], cwd, env, parent_env, login_shell_path)).is_ok()
 }
 
 priv fn cmd_doctor(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ProcessMetricsSys, DaemonIpcSys } {
@@ -1476,13 +1467,15 @@ priv fn cmd_doctor(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs,
         }
     }
 
-    // 5. Stdio server executables on resolved login-shell PATH.
+    // 5. Stdio server executables resolved identically to runtime startup.
     let resolved_path = resolve_login_shell_path(1500u32)
+    let login_path: Option<str> = if resolved_path.trim().is_empty() { .None } else { .Some(resolved_path) }
+    let parent_env = snapshot_env()
     if cfg_loaded is .Some(cfg) {
         for s in cfg.servers {
             if !s.enabled { continue }
-            if s.transport is .Stdio { command, .. } {
-                let ok = cli_command_exists_in_path(command, resolved_path)
+            if s.transport is .Stdio { command, cwd, env, .. } {
+                let ok = cli_stdio_command_available(command, cwd, env, parent_env, login_path)
                 checks.push(("server:${s.id}", ok, if ok { "executable '$command' found" } else { "executable '$command' not found in PATH" }))
                 if !ok { issues.push("server '${s.id}': command '$command' not found") }
             }

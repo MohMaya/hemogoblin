@@ -92,7 +92,6 @@ function isPaperLocalCommand(command: string, args: readonly string[]): boolean 
   if (!args.includes('mcp')) return false;
   const cmd = command.trim().toLowerCase();
   return (
-    cmd === '~/.paper/bin/paper' ||
     cmd === 'paper' ||
     cmd.endsWith('/.paper/bin/paper') ||
     cmd.endsWith('\\.paper\\bin\\paper') ||
