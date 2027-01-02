@@ -2242,6 +2242,35 @@
       "already_configured": false
     },
     {
+      "slug": "paper-local",
+      "name": "Paper (local)",
+      "category": "local",
+      "description": "Read and edit designs through the Paper Desktop app.",
+      "icon_slug": "paper-local",
+      "official": true,
+      "verified_url": null,
+      "transport_kind": "stdio",
+      "default_url": null,
+      "default_command": "~/.paper/bin/paper",
+      "default_args": [
+        "mcp"
+      ],
+      "auth_hint": "none",
+      "auth_env_hint": null,
+      "sign_in_verified": false,
+      "auth_header": null,
+      "credential_label": null,
+      "credential_required": false,
+      "setup_hint": "Requires Paper Desktop. Open the app once to install its local CLI, and keep a file open while an agent edits it. The account label only names the connection.",
+      "endpoints": [],
+      "file_arg_placeholder": null,
+      "folder_env": null,
+      "needs_folder_picker": false,
+      "folder_arg_placeholder": null,
+      "docs_url": "https://paper.design/docs/mcp",
+      "already_configured": false
+    },
+    {
       "slug": "firebase",
       "name": "Firebase",
       "category": "cloud",

@@ -107,6 +107,38 @@ test "local catalog servers keep their icons under custom names and ids" {
     assert checked_azure
 }
 
+test "paper-local matches desktop CLI paths without matching unrelated commands" {
+    let found = false
+    for connector in official_connector_catalog() {
+        if connector.slug != "paper-local" { continue }
+        found = true
+        for cmd in ["~/.paper/bin/paper", "/Users/alice/.paper/bin/paper", "paper"] {
+            let server = ServerConfig {
+                id: "my_paper"
+                name: "Paper Desktop"
+                transport: .Stdio { command: cmd.clone(), args: ["mcp"] }
+            }
+            assert catalog_is_configured(connector, GatewayConfig { servers: [server.clone()] })
+            assert catalog_icon_for_server(server) == "paper-local"
+        }
+        let wrong_cmd = ServerConfig {
+            id: "wallpaper"
+            name: "Wallpaper"
+            transport: .Stdio { command: "/usr/local/bin/wallpaper", args: ["mcp"] }
+        }
+        assert !catalog_is_configured(connector, GatewayConfig { servers: [wrong_cmd.clone()] })
+        assert catalog_icon_for_server(wrong_cmd) != "paper-local"
+        let wrong_arg = ServerConfig {
+            id: "paper_ver"
+            name: "Paper Version"
+            transport: .Stdio { command: "~/.paper/bin/paper", args: ["--version"] }
+        }
+        assert !catalog_is_configured(connector, GatewayConfig { servers: [wrong_arg.clone()] })
+        assert catalog_icon_for_server(wrong_arg) != "paper-local"
+    }
+    assert found
+}
+
 test "list_catalog offers usable transports, credentials and configured state" {
     provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
         let dir = std.r#test.TempDir.with_prefix("hemo-ctrl-cat")?

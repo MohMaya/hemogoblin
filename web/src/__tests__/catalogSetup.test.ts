@@ -92,6 +92,25 @@ describe('catalog setup', () => {
     });
   });
 
+  test('distinguishes remote Paper from local Paper Desktop', () => {
+    const matches = searchCatalog(connectors, 'paper').map((c) => c.slug);
+    expect(matches[0]).toBe('paper');
+    expect(matches).toContain('paper-local');
+    const paperLocal = connector('paper-local');
+    expect(catalogAuthSummary(paperLocal)).toBe('Local');
+    expect(buildCatalogSetup(paperLocal, '', '', '')).toMatchObject({
+      name: 'Paper (local)',
+      start_oauth: false,
+      transport: {
+        kind: 'stdio',
+        command: '~/.paper/bin/paper',
+        args: ['mcp'],
+        cwd: null,
+        env: undefined,
+      },
+    });
+  });
+
   test('uses the published native identity and its exact callback for metadata clients', () => {
     expect(client.redirect_uris).toEqual(['http://127.0.0.1:43123/callback']);
     expect(client.token_endpoint_auth_method).toBe('none');

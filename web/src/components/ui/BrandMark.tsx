@@ -224,6 +224,7 @@ const providerMarks = new Map<string, string>([
   ['parallel', parallelMark],
   ['launchdarkly', launchdarklyMark],
   ['superlogical', superlogicalMark],
+  ['paper-local', paperMark],
   ['paper', paperMark],
   ['mobbin', mobbinMark],
 ]);

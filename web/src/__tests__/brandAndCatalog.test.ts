@@ -51,7 +51,8 @@ describe('brand icons and catalog grouping', () => {
       if (icon.includes('<img')) {
         const asset = icon.match(/<img src="([^"]+)"/)?.[1] ?? '';
         const extension = asset.endsWith('.png') ? 'png' : 'svg';
-        expect(asset).toBe(resolve(WEB_SRC, 'components/ui/brands', `${connector.icon_slug}.${extension}`));
+        const expectedAsset = connector.icon_slug.replace(/-local$/, '');
+        expect(asset).toBe(resolve(WEB_SRC, 'components/ui/brands', `${expectedAsset}.${extension}`));
         const data = readFileSync(asset);
         if (extension === 'svg') expect(data.toString()).toContain('<path');
         else expect(data.subarray(1, 4).toString()).toBe('PNG');

@@ -167,6 +167,18 @@ pub fn local_connectors() -> Vec<CatalogConnector> {
             docs_url: "https://github.com/jgraph/drawio-mcp/tree/main/mcp-tool-server"
         },
         CatalogConnector {
+            slug: "paper-local"
+            name: "Paper (local)"
+            category: "local"
+            description: "Read and edit designs through the Paper Desktop app."
+            transport_kind: "stdio"
+            default_command: .Some("~/.paper/bin/paper")
+            default_args: ["mcp"]
+            auth_hint: "none"
+            setup_hint: .Some("Requires Paper Desktop. Open the app once to install its local CLI, and keep a file open while an agent edits it. The account label only names the connection.")
+            docs_url: "https://paper.design/docs/mcp"
+        },
+        CatalogConnector {
             slug: "firebase"
             name: "Firebase"
             category: "cloud"
