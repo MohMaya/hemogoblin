@@ -1,6 +1,6 @@
 Package {
     name: "hemogoblin"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "hemogoblin.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

@@ -1,6 +1,6 @@
 namespace hemogoblin
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 pub const DEFAULT_CONFIG_PATH: str = "hemogoblin.toml"
 
 /// Parsed CLI command, positional arguments, and global/command options.
