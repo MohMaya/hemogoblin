@@ -1,0 +1,113 @@
+namespace linetap
+
+// Grok Build namespaces tools as `<server>__<tool>` and silently skips any tool whose name
+// contains `__`, starts with `_`, or uses characters outside `[A-Za-z0-9_-]`. Linetap's default
+// `__` separator hits that rule, so connections that opt in with `?client=grok-build` (HTTP) or
+// `--client grok-build` (stdio) see aliased names. Aliases exist only at the downstream edge:
+// routes, schema hashes, usage stats, and telemetry keep the canonical public name.
+
+/// Prefix of an internal bridge key selecting Grok Build tool names. `@` and `:` are invalid in
+/// profile names, so the key travels through the existing per-profile plumbing without collisions.
+priv const GROK_BRIDGE_PREFIX: str = "@grok-build:"
+
+/// Grok Build caps `<server>__<tool>` at 256 characters; leave room for the prefix and a suffix.
+priv const GROK_TOOL_NAME_MAX: u64 = 230u64
+
+/// Returns the bridge key for `profile` when `client` needs aliased tool names, else `profile` unchanged.
+pub fn client_bridge_key(profile: Option<str>, client: Option<str>) -> Option<str> {
+    let .Some(raw) = client else { return profile.clone() }
+    if ClientKind.from_slug(raw) != .Some(.GrokBuild) {
+        return profile.clone()
+    }
+    let name = (profile ?? "").trim()
+    .Some("$GROK_BRIDGE_PREFIX$name")
+}
+
+/// Returns whether `key` selects Grok Build tool names.
+pub fn is_grok_bridge_key(key: Option<str>) -> bool {
+    match key {
+        .Some(k) => k.starts_with(GROK_BRIDGE_PREFIX)
+        .None => false
+    }
+}
+
+/// Recovers the requested profile from a bridge key (plain profile names pass through).
+pub fn bridge_key_profile(key: Option<str>) -> Option<str> {
+    match key {
+        .Some(k) if k.starts_with(GROK_BRIDGE_PREFIX) => {
+            if k.len() == GROK_BRIDGE_PREFIX.len() {
+                .None
+            } else {
+                .Some(k[GROK_BRIDGE_PREFIX.len()..k.len()].clone())
+            }
+        }
+        _ => key.clone()
+    }
+}
+
+/// Labels a session opened through the Grok Build bridge so it is attributed to that client
+/// even when its runtime reports a generic `clientInfo.name`.
+pub fn bridge_session_client_name(key: Option<str>, client_name: str) -> str {
+    if !is_grok_bridge_key(key) || std.text.ascii_lower_str(client_name).contains("grok") {
+        return client_name.clone()
+    }
+    if client_name.trim().is_empty() { "Grok Build" } else { "Grok Build ($client_name)" }
+}
+
+/// Rewrites one tool name into the form Grok Build admits.
+pub fn grok_safe_tool_name(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let pending_sep = false
+    for i in 0..name.len() {
+        if out.len() >= GROK_TOOL_NAME_MAX { break }
+        let b = name.byte(i)
+        let keep = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+        if !keep {
+            pending_sep = !out.is_empty()
+            continue
+        }
+        if pending_sep {
+            out.push_byte('_')
+            pending_sep = false
+        }
+        out.push_byte(b)
+    }
+    if out.is_empty() { return "tool" }
+    out.to_str() ?? "tool"
+}
+
+/// Maps each Grok Build alias to its canonical public name for every route in `routes`.
+/// Names that are already valid keep priority; disabled routes still reserve their alias so
+/// toggling one tool does not rename another.
+pub fn build_grok_tool_aliases(routes: RouteTable) -> Map<str, str> {
+    let used: Map<str, bool> = Map.new()
+    used.insert(DYNAMIC_SEARCH_TOOL.clone(), true)
+    used.insert(DYNAMIC_CALL_TOOL.clone(), true)
+    let aliases: Map<str, str> = Map.new()
+    for tr in routes.tool_list {
+        if !used.contains(tr.public_name) && grok_safe_tool_name(tr.public_name) == tr.public_name {
+            used.insert(tr.public_name.clone(), true)
+            aliases.insert(tr.public_name.clone(), tr.public_name.clone())
+        }
+    }
+    for tr in routes.tool_list {
+        if aliases.contains(tr.public_name) { continue }
+        let alias = disambiguate_name(grok_safe_tool_name(tr.public_name), used)
+        used.insert(alias.clone(), true)
+        aliases.insert(move alias, tr.public_name.clone())
+    }
+    aliases
+}
+
+/// Renames advertised tools to their Grok Build aliases.
+priv fn apply_grok_tool_aliases(routes: RouteTable, mut tools: Vec<mcp.Tool>) {
+    let by_public: Map<str, str> = Map.new()
+    for (alias, public_name) in build_grok_tool_aliases(routes).entries() {
+        by_public.insert(public_name.clone(), alias.clone())
+    }
+    for t in mut tools {
+        if by_public.get_view(t.name) is .Some(alias) {
+            t.name = alias.to_owned()
+        }
+    }
+}

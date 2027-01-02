@@ -10,4 +10,5 @@ namespace linetap
 // - oauth_worker.blood  — interactive OAuth 2.1 browser worker threads & sign-out
 // - http_server.blood   — GatewayHttpApp, /health, /api/*, Streamable HTTP listener
 // - stdio_server.blood  — downstream stdio MCP bridge & watched stdin pump
+// - tool_aliases.blood  — Grok Build-compatible tool names for opted-in connections
 // - watcher.blood       — pkg/watch config hot-reload loop & worker entrypoint

@@ -465,6 +465,7 @@ priv fn build_route_table_inner(
     approved_hashes: Map<str, ApprovedToolSchema>,
     tool_usage: Map<str, ToolUsageStats>,
     include_catalog: bool,
+    grok_aliases: bool = false,
 ) -> (RouteTable, Option<mcp.Catalog>) fails { mcp.Error } {
     let routes = RouteTable {}
     let used_tools: Map<str, bool> = Map.new()
@@ -695,6 +696,10 @@ priv fn build_route_table_inner(
         return (routes, .None)
     }
 
+    if grok_aliases {
+        apply_grok_tool_aliases(routes, mut catalog_tools)
+    }
+
     let resource_src: mcp.Resource.Source = if catalog_resources.is_empty() && catalog_templates.is_empty() {
         .Disabled
     } else {
@@ -734,8 +739,9 @@ pub fn build_route_table_with_state(
     inventories: Map<str, ServerInventory>,
     approved_hashes: Map<str, ApprovedToolSchema>,
     tool_usage: Map<str, ToolUsageStats>,
+    grok_aliases: bool = false,
 ) -> BuiltCatalog fails { mcp.Error } {
-    let (routes, cat_opt) = build_route_table_inner(cfg, inventories, approved_hashes, tool_usage, true)?
+    let (routes, cat_opt) = build_route_table_inner(cfg, inventories, approved_hashes, tool_usage, true, grok_aliases)?
     let .Some(catalog) = cat_opt else {
         fail mcp.Error { kind: .InvalidConfig, message: "missing catalog from route table build" }
     }

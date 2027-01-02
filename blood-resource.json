@@ -4,7 +4,7 @@
   "name": "Linetap",
   "version": "0.2.0",
   "kind": "cli-tool",
-  "summary": "Native macOS desktop app and CLI local MCP gateway written in Blood (pre-alpha, AWS-LC TLS) that connects and migrates 9 AI apps through one shared daemon with OAuth 2.1, profiles, and dynamic tool discovery.",
+  "summary": "Native macOS desktop app and CLI local MCP gateway written in Blood (pre-alpha, AWS-LC TLS) that connects and migrates 10 AI apps through one shared daemon with OAuth 2.1, profiles, and dynamic tool discovery.",
   "url": "https://github.com/MohMaya/linetap",
   "repository": {
     "type": "git",

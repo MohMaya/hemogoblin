@@ -57,8 +57,8 @@ See [`docs/architecture.md`](docs/architecture.md) for the full diagram and modu
 | Directory | Responsibility |
 | --- | --- |
 | `src/main.blood` | CLI entrypoint (`ui`, `serve`, `stdio`, `status`, `doctor`, `logs`, `restart`, `clients`, `import`, `auth`, `inspect`, `init`, `install-cli`) |
-| `src/config/` | `config.blood`, `importer.blood`, `client_sync.blood` (9-client discovery & comment-preserving sync) |
-| `src/gateway/` | Modular MCP gateway engine (`engine`, `dispatch`, `router`, `profiles`, `catalog`, `control_api`, `http_server`, `streams`, `stdio_server`, `upstream`, `connect`, `mutations`, `oauth`, `oauth_worker`, `telemetry`, `debug`, `watcher`) |
+| `src/config/` | `config.blood`, `importer.blood`, `client_sync.blood` (10-client discovery & comment-preserving sync) |
+| `src/gateway/` | Modular MCP gateway engine (`engine`, `dispatch`, `router`, `profiles`, `tool_aliases`, `catalog`, `control_api`, `http_server`, `streams`, `stdio_server`, `upstream`, `connect`, `mutations`, `oauth`, `oauth_worker`, `telemetry`, `debug`, `watcher`) |
 | `native/` | Native macOS `WKWebView`/`NSPopover`/AppKit/Keychain shell (`*.m`) + cross-platform C23 helpers (`daemon_ipc.c`, `executable.c`, `private_file.c`) |
 | `web/` | Strict TypeScript / React 19 / Vite 8 / Tailwind CSS v4 frontend + 17 Bun test files |
 | `tests/` | 169 Blood unit, security, integration, and E2E tests + 7 hot-path benchmarks (`bench_hotpaths.blood`) |

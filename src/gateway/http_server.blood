@@ -697,7 +697,7 @@ pub fn GatewayEngine.sync_http_catalog(
         let updates: Vec<(str, Option<mcp.Catalog>)> = []
         if st.catalog_revision > rev {
             for pname in stale_profiles {
-                if st.config.effective_profile(.Some(pname.clone())).is_some() {
+                if st.config.effective_profile(bridge_key_profile(.Some(pname.clone()))).is_some() {
                     let pcat: Option<mcp.Catalog> = match try build_profile_catalog_with_state(
                         st.config, st.inventories, st.approved_tool_hashes, st.tool_usage, .Some(pname.clone())
                     ) {
@@ -756,8 +756,9 @@ pub fn GatewayEngine.ensure_profile_http_server(
     }
     let build_res: Result<Option<(u64, mcp.http.Server.Config, mcp.Catalog)>, (u16, str)> =
         std.sync.Shared.with_mutex(eng.state) { mut st =>
-            if st.config.effective_profile(.Some(pname.clone())).is_none() {
-                return .Err((404u16, "Unknown profile '$pname'"))
+            if st.config.effective_profile(bridge_key_profile(.Some(pname.clone()))).is_none() {
+                let shown = bridge_key_profile(.Some(pname.clone())) ?? ""
+                return .Err((404u16, "Unknown profile '$shown'"))
             }
             if existing_rev == .Some(st.catalog_revision) {
                 return .Ok(.None)

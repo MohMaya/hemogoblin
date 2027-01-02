@@ -81,7 +81,7 @@ COMMANDS:
   doctor       Diagnose config, 0600 permissions, OAuth store, PATH, CLI symlink, and AI clients
   logs         Show recent structured daemon/debug log lines (--lines N, default 50)
   restart      Restart the running daemon cleanly for this config directory
-  clients      Inspect, connect/migrate, disconnect, list backups, or restore AI client configs (9 clients)
+  clients      Inspect, connect/migrate, disconnect, list backups, or restore AI client configs (10 clients)
   import       Import MCP servers from OpenCode, Claude, Cursor, VS Code, Codex, Windsurf, Zed, Antigravity
   auth         Manage OAuth 2.1 authentication (status | login <id> | logout <id> | refresh <id>)
   inspect      Show configured servers and RSS offline (add --connect to probe live upstreams)
@@ -93,6 +93,7 @@ OPTIONS (accepted before or after subcommand; --flag=value supported):
   --host HOST       Override bind host (127.0.0.1, ::1, or 0.0.0.0 with bearer token)
   --port PORT       Override bind port (default: 7420)
   --profile NAME    Select a named client profile for `stdio` or `clients connect`
+  --client SLUG     With `stdio`, adapt tool names for a client (e.g. `grok-build`)
   --web             Opt-in browser Control UI (prints tokenized http://127.0.0.1:<port>/?token=... URL)
   --require-auth    Require Authorization: Bearer <token> even on loopback HTTP
   --standalone      Run `stdio` as an isolated in-process gateway instead of bridging to the daemon
@@ -128,7 +129,7 @@ OPTIONS (accepted before or after subcommand; --flag=value supported):
 
 ## Manual Client Setup
 
-In most cases use **Clients → Connect & migrate** in the desktop app or `linetap clients connect <slug> --write` (supported slugs: `opencode`, `claude-desktop`, `claude-code`, `cursor`, `vscode`, `codex`, `windsurf`, `zed`, `antigravity`).
+In most cases use **Clients → Connect & migrate** in the desktop app or `linetap clients connect <slug> --write` (supported slugs: `opencode`, `claude-desktop`, `claude-code`, `cursor`, `vscode`, `codex`, `windsurf`, `zed`, `antigravity`, `grok-build`).
 
 For manual edits, point HTTP clients at `http://127.0.0.1:7420/mcp` (append `/<profile>` for a named profile) and `stdio` clients at `linetap stdio` (add `"--profile", "<name>"` to bind a profile):
 
@@ -154,6 +155,20 @@ For manual edits, point HTTP clients at `http://127.0.0.1:7420/mcp` (append `/<p
   }
 }
 ```
+
+### Grok Build
+
+Linetap edits `$GROK_HOME/config.toml` (default `~/.grok/config.toml`) and also discovers `<repo>/.grok/config.toml`.
+
+```toml
+[mcp_servers.linetap]
+url = "http://127.0.0.1:7420/mcp?client=grok-build"
+enabled = true
+```
+
+Grok Build drops tools whose names contain `__`, so keep the `?client=grok-build` query (or pass `--client grok-build` to `linetap stdio`). With it, Linetap advertises compatible names such as `fs_read_file` for `fs__read_file` and routes calls back to the original tool. Other clients keep their usual names.
+
+Migration honors `enabled = false`, `disabled_mcp_servers`, and `disabled_mcp_tools`, and carries over OAuth settings. Servers that rely on Grok-only features (`bearer_token_file`, `headers_helper`, setup templates, custom OAuth redirect hosts, or `${VAR:-default}` expansion) stay in `config.toml`.
 
 ## Configuration (`linetap.toml`)
 

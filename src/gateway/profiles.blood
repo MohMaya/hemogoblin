@@ -83,12 +83,12 @@ pub fn build_profile_catalog_with_state(
     tool_usage: Map<str, ToolUsageStats>,
     requested_profile: Option<str> = .None,
 ) -> BuiltProfileCatalog fails { mcp.Error } {
-    let .Some(prof) = cfg.effective_profile(requested_profile) else {
+    let .Some(prof) = cfg.effective_profile(bridge_key_profile(requested_profile)) else {
         let want = requested_profile ?? ""
         fail mcp.Error { kind: .InvalidConfig, message: "unknown profile '$want'" }
     }
     let projected = cfg.apply_profile(.Some(prof.name.clone()))
-    let built = build_route_table_with_state(projected, inventories, approved_hashes, tool_usage)?
+    let built = build_route_table_with_state(projected, inventories, approved_hashes, tool_usage, is_grok_bridge_key(requested_profile))?
     if prof.mode == .Explicit {
         return BuiltProfileCatalog {
             profile: prof
@@ -242,6 +242,8 @@ pub struct CachedProfileView {
     pub routes: RouteTable
     pub search_index: Vec<SearchToolEntry>
     pub total_enabled: u64
+    /// Grok Build alias -> canonical public name (empty for ordinary views).
+    pub tool_aliases: Map<str, str> = Map.new()
 }
 
 priv fn prof_encode_tool_search_json(tr: ToolRoute) -> str {
@@ -318,19 +320,21 @@ pub fn build_cached_profile_view(
     catalog_revision: u64,
     requested_profile: Option<str> = .None,
 ) -> CachedProfileView fails { mcp.Error } {
-    let .Some(prof) = cfg.effective_profile(requested_profile) else {
+    let .Some(prof) = cfg.effective_profile(bridge_key_profile(requested_profile)) else {
         let want = requested_profile ?? ""
         fail mcp.Error { kind: .InvalidConfig, message: "unknown profile '$want'" }
     }
     let projected = cfg.apply_profile(.Some(prof.name.clone()))
     let routes = build_routes_only_with_state(projected, inventories, approved_hashes, tool_usage)
     let (search_index, total_enabled) = build_search_index(routes)
+    let tool_aliases: Map<str, str> = if is_grok_bridge_key(requested_profile) { build_grok_tool_aliases(routes) } else { Map.new() }
     CachedProfileView {
         catalog_revision
         profile: prof
         routes
         search_index
         total_enabled
+        tool_aliases
     }
 }
 
@@ -340,11 +344,15 @@ pub fn ensure_cached_profile_view(
     mut st: GatewayState,
     requested_profile: Option<str>,
 ) -> Result<str, mcp.Error> {
-    let .Some(prof) = st.config.effective_profile(requested_profile) else {
+    let .Some(prof) = st.config.effective_profile(bridge_key_profile(requested_profile)) else {
         let want = requested_profile ?? ""
         return .Err(mcp.Error { kind: .InvalidConfig, message: "unknown profile '$want'" })
     }
-    let key = prof.name.clone()
+    let key = if is_grok_bridge_key(requested_profile) {
+        client_bridge_key(.Some(prof.name.clone()), .Some("grok-build")) ?? prof.name.clone()
+    } else {
+        prof.name.clone()
+    }
     if st.profile_cache.get_view(key) is .Some(existing) && existing.catalog_revision == st.catalog_revision {
         return .Ok(key)
     }
@@ -670,6 +678,48 @@ pub fn GatewayEngine.dispatch_profile_tool_call_checked(
     client_name: Option<str> = .None,
     move progress_tx: Option<std.sync.Sink<mcp.Progress>> = .None,
     move cancel_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys } fails { UpstreamError } {
+    if !is_grok_bridge_key(profile) {
+        return eng.dispatch_canonical_profile_call(transport, profile, public_name, arguments_raw, client_name, move progress_tx, move cancel_flag)?
+    }
+    // Dynamic meta-tools exchange canonical names inside their payloads, so only direct calls are aliased.
+    let resolved: Result<str, str> = if is_dynamic_meta_tool(public_name) {
+        .Ok(public_name.clone())
+    } else {
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            match ensure_cached_profile_view(mut st, profile) {
+                .Err(e) => .Err(e.message)
+                .Ok(pkey) => match st.profile_cache.get_view(pkey) {
+                    .Some(view) => match view.tool_aliases.get_view(public_name) {
+                        .Some(canonical) => .Ok(canonical.to_owned())
+                        .None => .Err("Tool '$public_name' is not available in profile '${view.profile.name}'.")
+                    }
+                    .None => .Err("Profile '$pkey' is unavailable.")
+                }
+            }
+        }
+    }
+    match resolved {
+        .Err(msg) => {
+            if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }
+            if move cancel_flag is .Some(cf) { std.sync.Shared.release_atomic(move cf) }
+            mcp.Tool.Result.error(msg)
+        }
+        .Ok(canonical) => eng.dispatch_canonical_profile_call(
+            transport, bridge_key_profile(profile), canonical, arguments_raw, client_name, move progress_tx, move cancel_flag,
+        )?
+    }
+}
+
+priv fn GatewayEngine.dispatch_canonical_profile_call(
+    eng: GatewayEngine,
+    transport: ClientTransport,
+    profile: Option<str>,
+    public_name: str,
+    arguments_raw: str,
+    client_name: Option<str>,
+    move progress_tx: Option<std.sync.Sink<mcp.Progress>>,
+    move cancel_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
 ) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, http.Client, ProcessMetricsSys } fails { UpstreamError } {
     if public_name == DYNAMIC_SEARCH_TOOL {
         if move progress_tx is .Some(ptx) { std.sync.Sink.release(move ptx) }

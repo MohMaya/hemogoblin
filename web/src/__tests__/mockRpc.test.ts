@@ -5,10 +5,10 @@ import type { PushEvent, ServerTransportInput } from '../types/protocol';
 import { RpcClientError } from '../types/protocol';
 
 describe('Mock RPC round-trips across all control-plane workflows', () => {
-  test('all 9 AI clients, diff preview, connect, disconnect, and backup restore', async () => {
+  test('all 10 AI clients, diff preview, connect, disconnect, and backup restore', async () => {
     const rpc = createRpcClient(createMockRawTransport());
     const { clients } = await rpc.call('list_clients', {});
-    expect(clients.length).toBe(9);
+    expect(clients.length).toBe(10);
     const slugs = clients.map((c) => c.slug);
     expect(slugs).toContain('opencode');
     expect(slugs).toContain('claude-desktop');
@@ -19,6 +19,7 @@ describe('Mock RPC round-trips across all control-plane workflows', () => {
     expect(slugs).toContain('windsurf');
     expect(slugs).toContain('zed');
     expect(slugs).toContain('antigravity');
+    expect(slugs).toContain('grok-build');
 
     const preview = await rpc.call('preview_client_sync', {
       client_slug: 'vscode',

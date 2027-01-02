@@ -32,7 +32,7 @@
 Linetap runs natively on **Apple Silicon Macs (`macOS 15+`)**. The **10.3 MiB** `Linetap.app` bundle ships the compiled **7.9 MiB** Blood gateway, native `WKWebView` + `NSPopover` shell, offline **Inter Variable** & **Geist Mono** fonts, and the bundled React 19 UI — no toolchain or Terminal required.
 
 1. Download `Linetap.dmg` from [GitHub Releases](https://github.com/MohMaya/linetap/releases/latest), drag **Linetap** to **Applications**, and launch it. *(A Homebrew Cask template is in [`packaging/homebrew/linetap.rb`](packaging/homebrew/linetap.rb).)*
-2. Open **Clients** and click **Connect & migrate** next to **OpenCode**, **Claude Desktop**, **Claude Code**, **Cursor**, **VS Code**, **Codex**, **Windsurf**, **Zed**, or **Antigravity**. Linetap previews a comment-preserving diff, writes a `0600` `.bak` backup, and moves existing MCP servers into the shared gateway so nothing runs twice.
+2. Open **Clients** and click **Connect & migrate** next to **OpenCode**, **Claude Desktop**, **Claude Code**, **Cursor**, **VS Code**, **Codex**, **Windsurf**, **Zed**, **Antigravity**, or **Grok Build**. Linetap previews a comment-preserving diff, writes a `0600` `.bak` backup, and moves existing MCP servers into the shared gateway so nothing runs twice.
 3. *(Optional)* Run `linetap install-cli` (or click **Install CLI** in Settings) to symlink `~/.local/bin/linetap` to the app binary.
 
 **Closing the window keeps the gateway live.** WebKit helpers tear down (`~95 MiB` open → `~52.5 MiB` closed) while the shared daemon stays active in the menu-bar popover. Press **⌘Q** to stop the gateway.
@@ -100,7 +100,7 @@ Measured on Apple Silicon (`arm64`, macOS 15) with Blood `v0.0.28` release build
 
 ## Why Linetap
 
-- **Connect once, sync 9 AI apps** — Comment-preserving edits for OpenCode, Claude Desktop, Claude Code, Cursor, VS Code, Codex, Windsurf, Zed, and Antigravity with automatic `0600` `.bak` backups and 1-click restore.
+- **Connect once, sync 10 AI apps** — Comment-preserving edits for OpenCode, Claude Desktop, Claude Code, Cursor, VS Code, Codex, Windsurf, Zed, Antigravity, and Grok Build with automatic `0600` `.bak` backups and 1-click restore.
 - **One shared daemon for HTTP and `stdio`** — `linetap stdio` bridges over a private `0600` Unix socket (`daemon.sock`) to the running gateway, sharing pooled upstreams, OAuth sessions, and hot reloads (`--standalone` opts out).
 - **Profiles & Dynamic Discovery** — Route any client to `/mcp/<profile>` or `--profile <name>`. Switch a profile to `mode = "dynamic"` to expose only `linetap_search_tools` and `linetap_call_tool` (~357 prompt tokens regardless of catalog size).
 - **Pooled, low-churn engine** — Derived `CachedProfileView` keyed by `catalog_revision`, pre-lowercased search index, `SafePooledHttpClient` keep-alive reactor pool, bounded 4-session/server upstream pool, 24-worker dispatch pool, and zero UI reload storms on routine `.Ok` calls.

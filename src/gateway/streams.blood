@@ -797,7 +797,8 @@ pub layer GatewayStreamsAsync(
             return .Respond
         }
 
-        let profile_opt: Option<str> = if req.route_id >= 4u32 { req.param(0u64) } else { .None }
+        let route_profile: Option<str> = if req.route_id >= 4u32 { req.param(0u64) } else { .None }
+        let profile_opt = client_bridge_key(route_profile, httpweb_extract_query_param(req.query(), "client"))
         let is_post = req.route_id == 1u32 || req.route_id == 4u32
         let is_get = req.route_id == 2u32 || req.route_id == 5u32
         let is_delete = req.route_id == 3u32 || req.route_id == 6u32
@@ -933,7 +934,7 @@ pub layer GatewayStreamsAsync(
         let skip_ok_debug = false
         match (move event, stream_id) {
             (.Some(.Initialized { client, .. }), _) => {
-                eng.record_client_session(effective_sid, client.name, client.version, .Http)
+                eng.record_client_session(effective_sid, bridge_session_client_name(profile_opt, client.name), client.version, .Http)
             }
             (.Some(.Cancelled { request_id, .. }), _) => {
                 let matching: Vec<(Option<str>, u64)> = []

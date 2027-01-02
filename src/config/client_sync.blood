@@ -76,6 +76,8 @@ pub struct ClientSyncOptions {
     pub workspace_dir: Option<str> = .None
     /// Optional explicit `CODEX_HOME` directory override for Codex discovery and sync.
     pub codex_home: Option<str> = .None
+    /// Optional explicit `GROK_HOME` directory override for Grok Build discovery and sync.
+    pub grok_home: Option<str> = .None
 }
 
 /// Dry-run preview plan produced before touching any file on disk.
@@ -290,7 +292,7 @@ priv fn resolve_workspace_root_from_target(target_path: str, explicit_ws: Option
         }
     }
     let base1 = sync_path_basename(parent1)
-    if base1 == ".vscode" || base1 == ".cursor" || base1 == ".zed" || base1 == ".codex" {
+    if base1 == ".vscode" || base1 == ".cursor" || base1 == ".zed" || base1 == ".codex" || base1 == ".grok" {
         let parent2 = match try std.path.parent(parent1) {
             .Ok(p) => p
             .Err(_) => parent1
@@ -1175,12 +1177,50 @@ priv fn toml_str_array_literal(items: [str]) -> str {
     out.to_str() ?? "[]"
 }
 
-priv fn patch_codex_toml_text(
+/// Grok-specific edits: drop removed servers from `disabled_mcp_servers` and clear stale
+/// transport or disabled state on the `linetap` entry before it is (re)connected.
+priv fn push_grok_toml_ops(raw: str, remove_ids: [str], mode: SyncMode, mut ops: Vec<toml.EditOp>) {
+    let .Ok(doc) = try toml.parse(raw) else { return }
+    let disabled = imp_toml_str_array(doc, "disabled_mcp_servers")
+    let kept: Vec<str> = []
+    for id in disabled {
+        if id != "linetap" && !contains_str(remove_ids, id) {
+            kept.push(id.clone())
+        }
+    }
+    if kept.len() != disabled.len() {
+        if kept.is_empty() {
+            ops.push(.Del { path: "disabled_mcp_servers", if_exists: true })
+        } else {
+            ops.push(.Set { path: "disabled_mcp_servers", raw_value: toml_str_array_literal(kept.view_of()), as_string: false })
+        }
+    }
+    if mode == .Disconnect { return }
+    let stale: Vec<str> = [
+        "type", "bearer_token_env_var", "bearer_token_file", "headers_helper", "headersHelper",
+        "oauth", "oauth_client_id", "oauth_client_secret_env_var", "oauth_scopes", "setup", "urlTemplate",
+    ]
+    if doc.get_table("mcp_servers") is .Some(ms) && ms.get_table("linetap") is .Some(entry) {
+        for key in stale {
+            if entry.get(key).is_some() {
+                ops.push(.Del { path: "mcp_servers.linetap.$key", if_exists: true })
+            }
+        }
+    }
+}
+
+priv fn patch_toml_client_text(
+    client: ClientKind,
     raw: str,
     remove_ids: [str],
     opts: ClientSyncOptions,
 ) -> str fails { ClientSyncError } {
+    let label = client.label()
+    let headers_key = client_toml_headers_key(client)
     let ops: Vec<toml.EditOp> = []
+    if client == .GrokBuild {
+        push_grok_toml_ops(raw, remove_ids, opts.mode, mut ops)
+    }
     for id in remove_ids {
         if opts.mode != .Disconnect && id == "linetap" {
             continue
@@ -1197,31 +1237,37 @@ priv fn patch_codex_toml_text(
         ops.push(.Del { path: "mcp_servers.linetap.bearer_token_env_var", if_exists: true })
         ops.push(.Del { path: "mcp_servers.linetap.env_http_headers", if_exists: true })
         ops.push(.Set { path: "mcp_servers.linetap.command", raw_value: opts.launcher_path.clone(), as_string: true })
-        let args = build_stdio_launcher_args(opts.config_path, opts.profile)
+        let args = client_stdio_launcher_args(client, opts.config_path, opts.profile)
         ops.push(.Set { path: "mcp_servers.linetap.args", raw_value: toml_str_array_literal(args.view_of()), as_string: false })
+        if client == .GrokBuild {
+            ops.push(.Set { path: "mcp_servers.linetap.enabled", raw_value: "true", as_string: false })
+        }
     } else {
         ops.push(.Del { path: "mcp_servers.linetap.command", if_exists: true })
         ops.push(.Del { path: "mcp_servers.linetap.args", if_exists: true })
         ops.push(.Del { path: "mcp_servers.linetap.cwd", if_exists: true })
         ops.push(.Del { path: "mcp_servers.linetap.env", if_exists: true })
-        let url = effective_gateway_url(opts.gateway_host, opts.gateway_port, opts.gateway_endpoint, opts.profile)
+        let url = client_gateway_url(client, opts.gateway_host, opts.gateway_port, opts.gateway_endpoint, opts.profile)
         ops.push(.Set { path: "mcp_servers.linetap.url", raw_value: move url, as_string: true })
+        if client == .GrokBuild {
+            ops.push(.Set { path: "mcp_servers.linetap.enabled", raw_value: "true", as_string: false })
+        }
         match opts.bearer_token {
             .Some(tok) if !tok.trim().is_empty() => {
                 ops.push(.Set {
-                    path: "mcp_servers.linetap.http_headers.Authorization"
+                    path: "mcp_servers.linetap.$headers_key.Authorization"
                     raw_value: "Bearer ${tok.trim()}"
                     as_string: true
                 })
             }
             _ => {
-                ops.push(.Del { path: "mcp_servers.linetap.http_headers.Authorization", if_exists: true })
+                ops.push(.Del { path: "mcp_servers.linetap.$headers_key.Authorization", if_exists: true })
             }
         }
     }
 
     let patched = try { toml.edit(raw, ops.view_of())? } catch {
-        e => fail sync_err("failed to patch Codex TOML: $e")
+        e => fail sync_err("failed to patch $label TOML: $e")
     }
 
     // If disconnecting or clearing Authorization left an empty `[mcp_servers.linetap.http_headers]`, prune it.
@@ -1234,13 +1280,13 @@ priv fn patch_codex_toml_text(
             if (try toml.parse(patched)) is .Ok(doc) {
                 if doc.get_table("mcp_servers") is .Some(ms)
                     && ms.get_table("linetap") is .Some(hg)
-                    && hg.get_table("http_headers") is .Some(.Table { entries })
+                    && hg.get_table(headers_key) is .Some(.Table { entries })
                     && entries.is_empty()
                 {
                     patched = try {
-                        toml.delete_path_with(patched, "mcp_servers.linetap.http_headers", true, .V1_1)?
+                        toml.delete_path_with(patched, "mcp_servers.linetap.$headers_key", true, .V1_1)?
                     } catch {
-                        e => fail sync_err("failed to prune empty http_headers table in Codex TOML: $e")
+                        e => fail sync_err("failed to prune empty $headers_key table in $label TOML: $e")
                     }
                 }
             }
@@ -1249,7 +1295,7 @@ priv fn patch_codex_toml_text(
 
     // Validation gate.
     if (try toml.parse(patched)).is_err() {
-        fail sync_err("patched Codex TOML failed validation; aborting write")
+        fail sync_err("patched $label TOML failed validation; aborting write")
     }
     patched
 }
@@ -1293,7 +1339,7 @@ priv fn resolve_jsonc_container_path(client: ClientKind, raw: str, target_path: 
     }
 }
 
-/// Pure text-to-text surgical patcher for any of the 9 supported AI clients (JSONC or TOML).
+/// Pure text-to-text surgical patcher for any of the 10 supported AI clients (JSONC or TOML).
 pub fn patch_client_config_text(
     client: ClientKind,
     raw_text: str,
@@ -1302,7 +1348,7 @@ pub fn patch_client_config_text(
     opts: ClientSyncOptions,
 ) -> str fails { ClientSyncError } {
     if client.config_format() == .Toml {
-        return patch_codex_toml_text(raw_text, remove_ids, opts)?
+        return patch_toml_client_text(client, raw_text, remove_ids, opts)?
     }
     let container = resolve_jsonc_container_path(client, raw_text, target_path)
     let upsert: Option<(str, str)> = if opts.mode == .Disconnect {
@@ -1494,7 +1540,7 @@ pub fn preview_client_sync(
             target_path = p.clone()
         }
         _ => {
-            let candidates = client_candidate_paths(opts.client, home_dir, opts.workspace_dir, opts.codex_home)
+            let candidates = client_candidate_paths(opts.client, home_dir, opts.workspace_dir, opts.codex_home, opts.grok_home)
             let picked_with_mcp = false
             let picked_any = false
             for cand in candidates {
@@ -1530,7 +1576,7 @@ pub fn preview_client_sync(
                 }
             }
             if !picked_any {
-                target_path = default_client_target_path(opts.client, home_dir, opts.workspace_dir, opts.scope, opts.codex_home)
+                target_path = default_client_target_path(opts.client, home_dir, opts.workspace_dir, opts.scope, opts.codex_home, opts.grok_home)
                 scope = opts.scope
             }
         }
@@ -1652,6 +1698,10 @@ pub fn preview_client_sync(
                     migrated_server_ids.push(srv.id.clone())
                     migrated_servers.push(srv.clone_val())
                 }
+                for (rid, reason) in parsed.retained_servers.entries() {
+                    skipped_server_ids.push(rid.clone())
+                    warnings.push("Kept '$rid' in '$target_path' because it $reason, which Linetap does not support.")
+                }
                 for managed_id in parsed.client_managed_ids {
                     skipped_server_ids.push(managed_id.clone())
                     warnings.push("Kept '$managed_id' in '$target_path' because it requires the ${opts.client.label()} host runtime and cannot run in Linetap.")
@@ -1701,7 +1751,7 @@ pub fn preview_client_sync(
     }
 }
 
-/// Convenience wrapper for `preview_client_sync` reading `$HOME` (and optional `$CODEX_HOME`) from the environment.
+/// Convenience wrapper for `preview_client_sync` reading `$HOME` (and optional `$CODEX_HOME` / `$GROK_HOME`) from the environment.
 pub fn preview_client_sync_from_env(
     opts: ClientSyncOptions,
 ) -> ClientSyncPlan needs { std.sys.Env, std.sys.Fs } fails { ClientSyncError } {
@@ -1723,6 +1773,7 @@ pub fn preview_client_sync_from_env(
         migrate_server_ids: opts.migrate_server_ids.clone()
         workspace_dir: opts.workspace_dir.clone()
         codex_home: if opts.codex_home.is_some() { opts.codex_home.clone() } else { codex_home_from_env() }
+        grok_home: if opts.grok_home.is_some() { opts.grok_home.clone() } else { grok_home_from_env() }
     }
     preview_client_sync(eff_opts, home)?
 }
@@ -2000,6 +2051,7 @@ priv fn sync_is_known_workspace_config_path(client: ClientKind, path: str) -> bo
         .VsCode => path.ends_with("/.vscode/mcp.json")
         .Codex => path.ends_with("/.codex/config.toml")
         .Zed => path.ends_with("/.zed/settings.json")
+        .GrokBuild => path.ends_with("/.grok/config.toml")
         _ => false
     }
 }
@@ -2021,6 +2073,7 @@ priv fn sync_is_known_global_config_suffix(client: ClientKind, path: str) -> boo
         .Zed => path.ends_with("/.config/zed/settings.json")
         .Antigravity => path.ends_with("/.gemini/antigravity/mcp_config.json")
             || path.ends_with("/.gemini/config/mcp_config.json")
+        .GrokBuild => path.ends_with("/.grok/config.toml")
     }
 }
 
@@ -2076,6 +2129,7 @@ pub fn restore_client_sync(
     home_dir: Option<str> = .None,
     workspace_dir: Option<str> = .None,
     codex_home: Option<str> = .None,
+    grok_home: Option<str> = .None,
 ) -> ClientRestoreResult needs { std.sys.Fs, ProcessMetricsSys } fails { ClientSyncError } {
     let clean_backup = backup_path.trim().clone()
     if sync_has_invalid_path_segments(clean_backup) {
@@ -2160,7 +2214,7 @@ pub fn restore_client_sync(
 
     let matches_known_candidate = false
     if home_dir is .Some(h) && !h.trim().is_empty() {
-        let cands = client_candidate_paths(client, h, workspace_dir, codex_home)
+        let cands = client_candidate_paths(client, h, workspace_dir, codex_home, grok_home)
         for cand in cands {
             if sync_canonical_path(cand.path) == .Some(canon_target.clone()) {
                 matches_known_candidate = true

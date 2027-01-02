@@ -48,7 +48,7 @@ COMMANDS:
   doctor       Diagnose config, permissions, OAuth store, PATH, CLI symlink, and AI clients
   logs         Show recent structured daemon/debug log lines
   restart      Restart the running daemon cleanly for this config directory
-  clients      Inspect, connect/migrate, disconnect, recover, or restore AI client configs (9 clients)
+  clients      Inspect, connect/migrate, disconnect, recover, or restore AI client configs (10 clients)
   import       Import MCP servers from OpenCode, Claude, Cursor, VS Code, Codex, Windsurf, Zed, Antigravity
   auth         Manage OAuth 2.1 authentication (status | login <id> | logout <id>)
   inspect      Show configured servers and RSS without starting them (add --connect to probe)
@@ -60,6 +60,7 @@ GLOBAL OPTIONS (accepted before or after subcommand; --flag=value supported):
   --host HOST       Override bind host (e.g. 127.0.0.1, ::1, or 0.0.0.0 with bearer token)
   --port PORT       Override bind port (default: 7420)
   --profile NAME    Select a named client profile for stdio / clients connect
+  --client SLUG     With stdio, adapt tool names for a client (e.g. grok-build)
   --web             Opt-in browser Control UI (prints tokenized http://127.0.0.1:<port>/?token=... URL)
   --require-auth    Require Authorization: Bearer <token> even on loopback HTTP
   --standalone      Run `stdio` as an isolated in-process gateway instead of bridging to the daemon
@@ -731,7 +732,11 @@ priv fn cli_handle_ipc_connection(
                 DaemonIpcSys.close_fd(client_fd)
                 return
             }
-            cli_serve_unix_mcp_session(eng, client_fd, profile, active_stdio, daemon_cleaned_up, auto_daemon)
+            let client: Option<str> = match root.get("client") {
+                .Some(v) => v.as_str()
+                .None => .None
+            }
+            cli_serve_unix_mcp_session(eng, client_fd, client_bridge_key(profile, client), active_stdio, daemon_cleaned_up, auto_daemon)
         }
         _ => {
             let _ = cli_write_line(client_fd, "{\"ok\":false,\"error\":\"unknown command\"}")
@@ -1868,7 +1873,7 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
         }
         let bpath = parsed.positionals[2].clone()
         let bdir = default_client_backup_dir(home)
-        match try restore_client_sync(bpath, .None, .Some(bdir), .Some(home), .Some("."), codex_home_from_env()) {
+        match try restore_client_sync(bpath, .None, .Some(bdir), .Some(home), .Some("."), codex_home_from_env(), grok_home_from_env()) {
             .Ok(res) => {
                 std.sys.Stdio.eprintln("restored ${res.target_path} (${res.restored_bytes} bytes)")
                 return 0u8
@@ -1891,7 +1896,7 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
             return 2u8
         }
         let .Some(client) = ClientKind.from_slug(slug) else {
-            std.sys.Stdio.eprintln("linetap clients: unknown client '$slug' (e.g. claude-desktop, claude-code, cursor, vscode, opencode, codex, windsurf, zed, antigravity)")
+            std.sys.Stdio.eprintln("linetap clients: unknown client '$slug' (e.g. claude-desktop, claude-code, cursor, vscode, opencode, codex, windsurf, zed, antigravity, grok-build)")
             return 2u8
         }
         let mode: SyncMode = if action == "disconnect" { .Disconnect } else { .ConnectAndMigrate }
@@ -1906,6 +1911,7 @@ priv fn cmd_clients(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs
             launcher_path: cli_self_executable()
             config_path: parsed.config.clone()
             codex_home: codex_home_from_env()
+            grok_home: grok_home_from_env()
         }
         let plan = match try preview_client_sync_from_env(opts) {
             .Ok(p) => p
@@ -2323,6 +2329,7 @@ priv fn cli_try_connect_stdio_bridge(
     sock_path: str,
     cfg_path: str,
     profile: Option<str>,
+    client: Option<str> = .None,
 ) -> StdioHandshakeResult needs { DaemonIpcSys } {
     let sb: [u8] = sock_path
     let fd = DaemonIpcSys.connect_unix(sb)
@@ -2335,6 +2342,10 @@ priv fn cli_try_connect_stdio_bridge(
     if profile is .Some(p) && !p.trim().is_empty() {
         req.push_str(",\"profile\":")
         std.json.push_str(mut req, p.trim())
+    }
+    if client is .Some(c) && !c.trim().is_empty() {
+        req.push_str(",\"client\":")
+        std.json.push_str(mut req, c.trim())
     }
     req.push_str("}\n")
     if DaemonIpcSys.write_all(fd, req.view_of()) != 0i32 {
@@ -2411,7 +2422,8 @@ priv fn cmd_stdio_standalone(parsed: CliParsedArgs, cfg_path: str) -> u8 needs {
     if dbg_on {
         eng.flush_debug_sink()
     }
-    let rc = if watch { serve_watched_stdio(eng, cfg_path, parsed.profile) } else { serve_gateway_stdio(eng, .None, parsed.profile) }
+    let bridge_key = client_bridge_key(parsed.profile, parsed.client)
+    let rc = if watch { serve_watched_stdio(eng, cfg_path, bridge_key) } else { serve_gateway_stdio(eng, .None, bridge_key) }
     eng.request_stop()
     eng.shutdown_stdio_all()
     if dbg_on {
@@ -2434,7 +2446,7 @@ priv fn cmd_stdio(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
     }
 
     let sock_path = daemon_socket_path_for(cfg_path)
-    match cli_try_connect_stdio_bridge(sock_path, cfg_path, parsed.profile) {
+    match cli_try_connect_stdio_bridge(sock_path, cfg_path, parsed.profile, parsed.client) {
         .Connected { fd } => {
             let rc = DaemonIpcSys.bridge_stdio(fd)
             DaemonIpcSys.close_fd(fd)
@@ -2455,7 +2467,7 @@ priv fn cmd_stdio(parsed: CliParsedArgs) -> u8 needs { std.sys.Env, std.sys.Fs, 
     if cli_spawn_background_daemon(cfg_path, parsed, true) {
         let waited: u64 = 0u64
         while waited < 3000u64 {
-            match cli_try_connect_stdio_bridge(sock_path, cfg_path, parsed.profile) {
+            match cli_try_connect_stdio_bridge(sock_path, cfg_path, parsed.profile, parsed.client) {
                 .Connected { fd } => {
                     let rc = DaemonIpcSys.bridge_stdio(fd)
                     DaemonIpcSys.close_fd(fd)

@@ -1,0 +1,228 @@
+namespace linetap
+
+test "Grok Build import reads native headers, OAuth settings, and top-level disabled state" {
+    let raw = r#"disabled_mcp_servers = ["paused"]
+
+[disabled_mcp_tools]
+api = ["delete_all"]
+
+[mcp_servers.api]
+url = "https://api.example/mcp"
+enabled = true
+oauth = { clientId = "cid", clientSecretEnvVar = "API_SECRET", scopes = ["read"], callbackPort = 33419 }
+
+[mcp_servers.api.headers]
+X-Team = "core"
+
+[mcp_servers.paused]
+command = "npx"
+args = ["-y", "paused-mcp"]
+cwd = "/srv"
+env = { MODE = "ro" }
+
+[mcp_servers.legacy]
+url = "https://legacy.example/mcp"
+bearer_token_env_var = "LEGACY_TOKEN"
+oauth_client_id = "old"
+oauth = { clientId = "ignored", callbackPort = 4000 }
+"#
+    assert ClientKind.from_slug("grok") == .Some(.GrokBuild)
+    let res = parse_client_config(.GrokBuild, raw, "config.toml")
+    assert res.warnings.is_empty()
+    assert res.servers.len() == 3
+
+    let api = res.servers[0]
+    assert api.enabled
+    assert api.filters.disabled_tools == ["delete_all"]
+    assert api.oauth_redirect_port == .Some(33419u16)
+    match api.transport {
+        .Http { headers, oauth_client_id, oauth_client_secret_env, oauth_scopes, .. } => {
+            assert headers.lookup("X-Team") == .Some("core")
+            assert oauth_client_id == .Some("cid")
+            assert oauth_client_secret_env == .Some("API_SECRET")
+            assert oauth_scopes == ["read"]
+        }
+        .Stdio { .. } => assert false
+    }
+
+    assert !res.servers[1].enabled
+    match res.servers[1].transport {
+        .Stdio { command, cwd, env, .. } => {
+            assert command == "npx"
+            assert cwd == .Some("/srv")
+            assert env.lookup("MODE") == .Some("ro")
+        }
+        .Http { .. } => assert false
+    }
+
+    assert res.servers[2].oauth_redirect_port.is_none()
+    match res.servers[2].transport {
+        .Http { bearer_env, oauth_client_id, .. } => {
+            assert bearer_env == .Some("LEGACY_TOKEN")
+            assert oauth_client_id == .Some("old")
+        }
+        .Stdio { .. } => assert false
+    }
+
+    // A settings-only config is the common case and must not surface a warning.
+    assert parse_client_config(.GrokBuild, "[ui]\ntheme = \"dark\"\n", "config.toml").warnings.is_empty()
+}
+
+test "Grok Build sync keeps unsupported servers, re-enables Linetap, and honors GROK_HOME" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("linetap_grok_sync")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let grok_home = "${dir.path()}/custom-grok"
+        let backup_dir = "${dir.path()}/backups"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(grok_home)?
+        let path = "$grok_home/config.toml"
+        let original = r#"disabled_mcp_servers = ["linetap", "paused", "from-claude"]
+
+[ui]
+theme = "dark" # keep me
+
+[mcp_servers.linetap]
+url = "http://127.0.0.1:7420/mcp"
+type = "sse"
+enabled = false
+
+[mcp_servers.paused]
+command = "paused-mcp"
+enabled = false
+
+[mcp_servers.rotating]
+url = "https://rotating.example/mcp"
+bearer_token_file = "~/.token"
+
+[mcp_servers.helper]
+url = "https://helper.example/mcp"
+headersHelper = "~/bin/mint"
+
+[mcp_servers.session]
+url = "https://session.example/mcp"
+headers = { "x-session" = "{{session_id}}" }
+
+[mcp_servers.fallback]
+command = "fallback-mcp"
+env = { REGION = "${REGION:-us}" }
+
+[mcp_servers.templated]
+urlTemplate = "https://{tenant}.example/mcp"
+"#
+        std.sys.write_text(path, original)?
+
+        let opts = ClientSyncOptions {
+            client: .GrokBuild
+            profile: .Some("work")
+            bearer_token: .Some("tok")
+            grok_home: .Some(grok_home.clone())
+        }
+        let plan = preview_client_sync(opts, home)?
+        assert plan.target_path == path
+        assert plan.migrated_server_ids == ["paused"]
+        assert plan.skipped_server_ids.len() == 5
+        assert plan.warnings.len() == 5
+        assert plan.patched_text.contains("theme = \"dark\" # keep me")
+
+        let doc = toml.parse(plan.patched_text)?
+        assert imp_toml_str_array(doc, "disabled_mcp_servers") == ["from-claude"]
+        let assert .Some(servers) = doc.get_table("mcp_servers")
+        for id in ["rotating", "helper", "session", "fallback", "templated"] {
+            assert servers.get_table(id).is_some()
+        }
+        let assert .Some(entry) = servers.get_table("linetap")
+        assert entry.get_str("url") == .Some("http://127.0.0.1:7420/mcp/work?client=grok-build")
+        assert entry.get_bool("enabled") == .Some(true)
+        assert entry.get("type").is_none()
+        assert entry.get("http_headers").is_none()
+        let assert .Some(headers) = entry.get_table("headers")
+        assert headers.get_str("Authorization") == .Some("Bearer tok")
+
+        let applied = apply_client_sync(plan, backup_dir)?
+        assert !preview_client_sync(opts, home)?.changed
+
+        let stdio = patch_client_config_text(.GrokBuild, plan.patched_text, path, [], ClientSyncOptions {
+            client: .GrokBuild
+            use_stdio: true
+        })?
+        let sdoc = toml.parse(stdio)?
+        let assert .Some(sservers) = sdoc.get_table("mcp_servers")
+        let assert .Some(sentry) = sservers.get_table("linetap")
+        assert sentry.get("url").is_none() && sentry.get("headers").is_none()
+        assert imp_toml_str_array(sentry, "args") == ["stdio", "--client", "grok-build"]
+
+        let assert .Some(bak) = applied.backup_path
+        let _ = restore_client_sync(bak, .None, .Some(backup_dir), .Some(home), .None, .None, .Some(grok_home))?
+        assert std.sys.Fs.read_text(path)? == original
+    }
+}
+
+test "Grok Build tool aliases satisfy admission rules without collisions" {
+    assert grok_safe_tool_name("github__list_issues") == "github_list_issues"
+    assert grok_safe_tool_name("__ns::do.thing_") == "ns_do_thing"
+    assert grok_safe_tool_name("gh-list") == "gh-list"
+    assert grok_safe_tool_name("___") == "tool"
+    let long = ""
+    for _ in 0..300 { long.push("a") }
+    assert grok_safe_tool_name(long).len() <= 240
+
+    let routes = RouteTable {}
+    for name in ["a__b", "a_b", "a.b", "linetap__call_tool"] {
+        routes.tool_list.push(ToolRoute {
+            public_name: name.clone()
+            server_id: "s"
+            upstream_name: name.clone()
+            description: ""
+            enabled: true
+            schema_bytes: 0
+            est_tokens: 0
+            input_schema_json: "{}"
+        })
+    }
+    let aliases = build_grok_tool_aliases(routes)
+    assert aliases.lookup("a_b") == .Some("a_b")
+    assert aliases.lookup("a_b_2") == .Some("a__b")
+    assert aliases.lookup("a_b_3") == .Some("a.b")
+    assert aliases.lookup("linetap_call_tool_2") == .Some("linetap__call_tool")
+
+    assert client_bridge_key(.Some("work"), .Some("cursor")) == .Some("work")
+    assert bridge_key_profile(client_bridge_key(.None, .Some("grok-build"))).is_none()
+    assert bridge_key_profile(client_bridge_key(.Some("work"), .Some("grok-build"))) == .Some("work")
+    assert bridge_session_client_name(client_bridge_key(.None, .Some("grok")), "cursor-vscode") == "Grok Build (cursor-vscode)"
+}
+
+test "Grok Build bridge advertises aliases and dispatches them to canonical routes" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let cfg = GatewayConfig {}
+        cfg.servers.push(ServerConfig { id: "gh", name: "gh", transport: .Http { url: "https://gh.example/mcp" } })
+        cfg.profiles.push(ProfileConfig { name: "work", disabled_tools: ["hidden"] })
+        cfg.profiles.push(ProfileConfig { name: "compact", mode: .Dynamic })
+        let eng = GatewayEngine.new(cfg, .None)?
+        defer eng.release()
+        let key = client_bridge_key(.Some("work"), .Some("grok-build"))
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.inventories.insert("gh", ServerInventory {
+                tools: [test_make_tool("list_prs", "List PRs"), test_make_tool("hidden", "Hidden")]
+            })
+            st.rebuild_catalog()?
+        }
+
+        let aliased = eng.take_profile_catalog(key)?
+        assert aliased.tools().len() == 1
+        assert aliased.tools()[0].name == "gh_list_prs"
+        let plain = eng.take_profile_catalog(.Some("work"))?
+        assert plain.tools()[0].name == "gh__list_prs"
+
+        // The canonical disabled-route error proves the alias was translated before dispatch.
+        let res = eng.dispatch_profile_tool_call_checked(.Http, key, "gh_hidden", "{}")?
+        let text = match res.content[0] { .Text { text } => text.clone(), _ => "" }
+        assert text.contains("Tool 'gh__hidden' is disabled in profile 'work'")
+
+        let dyn_key = client_bridge_key(.Some("compact"), .Some("grok-build"))
+        let found = eng.dispatch_profile_tool_call_checked(.Http, dyn_key, DYNAMIC_SEARCH_TOOL, "{}")?
+        let found_text = match found.content[0] { .Text { text } => text.clone(), _ => "" }
+        assert found_text.contains("gh__list_prs")
+    }
+}

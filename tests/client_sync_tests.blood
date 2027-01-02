@@ -919,7 +919,7 @@ test "apply_client_sync creates 0600 backup, is idempotent, detects concurrent e
     }
 }
 
-test "End-to-end Connect, Migrate, Stage Disabled, Status, and Restore across all 9 AI clients" {
+test "End-to-end Connect, Migrate, Stage Disabled, Status, and Restore across all 10 AI clients" {
     provide { std.sys.Host, ProcessMetricsSys } {
         let dir = std.r#test.TempDir.with_prefix("linetap_sync_all9")?
         defer dir.close_quiet()
@@ -933,8 +933,9 @@ test "End-to-end Connect, Migrate, Stage Disabled, Status, and Restore across al
         std.sys.Fs.make_dir_all("$home/.codeium/windsurf")?
         std.sys.Fs.make_dir_all("$home/.config/zed")?
         std.sys.Fs.make_dir_all("$home/.gemini/antigravity")?
+        std.sys.Fs.make_dir_all("$home/.grok")?
 
-        // Seed realistic configs for all 9 clients with unrelated settings/comments + 1 standalone server each.
+        // Seed realistic configs for all 10 clients with unrelated settings/comments + 1 standalone server each.
         let seeded: Vec<(ClientKind, str, str)> = [
             (.OpenCode, "$home/.config/opencode/opencode.json", "{\n  \"theme\": \"dark\",\n  \"mcp\": {\n    \"srv_oc\": {\n      \"type\": \"remote\",\n      \"url\": \"https://mcp.oc.example/mcp\"\n    }\n  }\n}\n"),
             (.ClaudeDesktop, "$home/Library/Application Support/Claude/claude_desktop_config.json", "{\n  \"preferences\": { \"keep\": true },\n  \"mcpServers\": {\n    \"srv_cd\": { \"command\": \"npx\", \"args\": [\"cd\"] }\n  }\n}\n"),
@@ -945,6 +946,7 @@ test "End-to-end Connect, Migrate, Stage Disabled, Status, and Restore across al
             (.Windsurf, "$home/.codeium/windsurf/mcp_config.json", "{\n  \"mcpServers\": {\n    \"srv_ws\": { \"serverUrl\": \"https://mcp.ws.example/mcp\" }\n  }\n}\n"),
             (.Zed, "$home/.config/zed/settings.json", "{\n  \"vim_mode\": true,\n  \"context_servers\": {\n    \"srv_zed\": { \"url\": \"https://mcp.zed.example/mcp\" }\n  }\n}\n"),
             (.Antigravity, "$home/.gemini/antigravity/mcp_config.json", "{\n  \"mcpServers\": {\n    \"srv_ag\": { \"serverUrl\": \"https://mcp.ag.example/mcp\" }\n  }\n}\n"),
+            (.GrokBuild, "$home/.grok/config.toml", "# Grok\n[ui]\ntheme = \"dark\"\n\n[mcp_servers.srv_grok]\nurl = \"https://mcp.grok.example/mcp\"\nenabled = true\n"),
         ]
 
         let gw_cfg = GatewayConfig {}
@@ -982,13 +984,13 @@ test "End-to-end Connect, Migrate, Stage Disabled, Status, and Restore across al
             assert std.sys.Fs.read_text(path)? == orig
         }
 
-        // All 9 migrated servers were staged disabled, and all 9 backups are listed!
-        assert gw_cfg.servers.len() == 9
+        // All 10 migrated servers were staged disabled, and all 10 backups are listed!
+        assert gw_cfg.servers.len() == 10
         for s in gw_cfg.servers {
             assert !s.enabled
         }
         let all_backups = list_client_backups(backup_dir, .None)?
-        assert all_backups.len() == 9
+        assert all_backups.len() == 10
     }
 }
 

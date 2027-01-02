@@ -76,7 +76,8 @@ export type ClientSlug =
   | 'codex'
   | 'windsurf'
   | 'zed'
-  | 'antigravity';
+  | 'antigravity'
+  | 'grok-build';
 
 export type ClientStatus = 'not_found' | 'connected' | 'standalone' | 'mixed' | 'empty';
 export type ProfileMode = 'explicit' | 'dynamic';

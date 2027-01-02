@@ -250,7 +250,7 @@ test "generate_client_snippet emits pretty valid JSON for all legacy clients and
     }
 }
 
-test "generate_snippet_for_client covers all 9 clients with profile and bearer_token" {
+test "generate_snippet_for_client covers all 10 clients with profile and bearer_token" {
     for client in ClientKind.all() {
         let http_snip = generate_snippet_for_client(
             client,
@@ -274,7 +274,7 @@ test "generate_snippet_for_client covers all 9 clients with profile and bearer_t
             .Some("work"),
             .None,
         )
-        if client == .Codex {
+        if client.config_format() == .Toml {
             assert (try toml.parse(http_snip)).is_ok()
             assert http_snip.contains("[mcp_servers.linetap]")
             assert http_snip.contains("http://127.0.0.1:7420/mcp/work")
@@ -296,7 +296,7 @@ test "generate_snippet_for_client covers all 9 clients with profile and bearer_t
                 assert http_snip.contains("stdio") && !http_snip.contains("http://")
             }
         }
-        // Round-trip invariant: every generated snippet across all 9 clients is caught by the self-loop guard!
+        // Round-trip invariant: every generated snippet across all 10 clients is caught by the self-loop guard!
         let p_http = parse_client_config(client, http_snip, "snippet")
         assert p_http.servers.is_empty()
         assert p_http.linetap_ids == ["linetap"]
@@ -812,7 +812,7 @@ url = "https://mcp.linear.app/mcp"
     }
 }
 
-test "discover_all_clients merges all candidate paths across all 9 clients and theme-only opencode.jsonc does not hide opencode.json" {
+test "discover_all_clients merges all candidate paths across all 10 clients and theme-only opencode.jsonc does not hide opencode.json" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("linetap_imp_all9")?
         defer dir.close_quiet()
@@ -861,10 +861,14 @@ test "discover_all_clients merges all candidate paths across all 9 clients and t
         // 9. Antigravity
         std.sys.write_text("$home/.gemini/antigravity/mcp_config.json", r#"{"mcpServers":{"ag_srv":{"serverUrl":"https://mcp.ag.example/mcp"}}}"#)?
 
-        let all = discover_all_clients(home, .Some(ws.clone()))
-        assert all.len() == 9
+        // 10. Grok Build
+        std.sys.Fs.make_dir_all("$home/.grok")?
+        std.sys.write_text("$home/.grok/config.toml", "[mcp_servers.grok_srv]\nurl = \"https://mcp.grok.example/mcp\"\n")?
 
-        // Every single one of the 9 clients is discovered!
+        let all = discover_all_clients(home, .Some(ws.clone()))
+        assert all.len() == 10
+
+        // Every single one of the 10 clients is discovered!
         for d in all {
             assert d.found
             assert !d.servers.is_empty()

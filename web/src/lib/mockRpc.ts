@@ -202,6 +202,9 @@ function buildManualSnippet(slug: ClientSlug, mcpUrl: string, profile: string | 
   if (slug === 'codex') {
     return `[mcp_servers.linetap]\nurl = "${url}"\n`;
   }
+  if (slug === 'grok-build') {
+    return `[mcp_servers.linetap]\nurl = "${url}?client=grok-build"\nenabled = true\n`;
+  }
   if (slug === 'opencode') {
     return prettyJson(
       JSON.stringify({
@@ -1219,6 +1222,35 @@ export function createMockRpcTransport(): MockRpcHandle {
       importable_servers: [],
       warnings: [],
       manual_snippet: buildManualSnippet('antigravity', 'http://127.0.0.1:7420/mcp', 'default'),
+      backups: [],
+    },
+    {
+      slug: 'grok-build',
+      label: 'Grok Build',
+      config_format: 'toml',
+      supports_http: true,
+      default_stdio: false,
+      found: true,
+      status: 'empty',
+      primary_path: '~/.grok/config.toml',
+      primary_scope: 'global',
+      assigned_profile: null,
+      live_sessions: [],
+      files: [
+        {
+          path: '~/.grok/config.toml',
+          scope: 'global',
+          has_linetap: false,
+          linetap_ids: [],
+          server_count: 0,
+          server_ids: [],
+          workspace_scoped_server_ids: [],
+          warnings: [],
+        },
+      ],
+      importable_servers: [],
+      warnings: [],
+      manual_snippet: buildManualSnippet('grok-build', 'http://127.0.0.1:7420/mcp', null),
       backups: [],
     },
   ];

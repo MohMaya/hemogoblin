@@ -46,7 +46,7 @@ pub enum ConfigScope {
     Workspace
 }
 
-/// Full set of 9 supported AI clients for discovery, import, snippet generation, and bidirectional sync.
+/// Full set of 10 supported AI clients for discovery, import, snippet generation, and bidirectional sync.
 @derive(Copy, Eq, Show)
 pub enum ClientKind {
     OpenCode
@@ -58,9 +58,10 @@ pub enum ClientKind {
     Windsurf
     Zed
     Antigravity
+    GrokBuild
 }
 
-/// Returns all 9 supported AI clients in canonical display order.
+/// Returns all 10 supported AI clients in canonical display order.
 pub fn ClientKind.all() -> Vec<ClientKind> {
     [
         .OpenCode,
@@ -72,6 +73,7 @@ pub fn ClientKind.all() -> Vec<ClientKind> {
         .Windsurf,
         .Zed,
         .Antigravity,
+        .GrokBuild,
     ]
 }
 
@@ -87,6 +89,7 @@ pub fn ClientKind.label(client: ClientKind) -> str {
         .Windsurf => "Windsurf"
         .Zed => "Zed"
         .Antigravity => "Antigravity"
+        .GrokBuild => "Grok Build"
     }
 }
 
@@ -102,6 +105,7 @@ pub fn ClientKind.slug(client: ClientKind) -> str {
         .Windsurf => "windsurf"
         .Zed => "zed"
         .Antigravity => "antigravity"
+        .GrokBuild => "grok-build"
     }
 }
 
@@ -117,6 +121,7 @@ pub fn ClientKind.from_slug(raw: str) -> Option<ClientKind> {
         "windsurf" | "codeium" => .Some(.Windsurf)
         "zed" => .Some(.Zed)
         "antigravity" | "gemini" => .Some(.Antigravity)
+        "grok-build" | "grok_build" | "grokbuild" | "grok" => .Some(.GrokBuild)
         _ => .None
     }
 }
@@ -140,14 +145,14 @@ pub fn ClientKind.to_import_source(client: ClientKind) -> Option<ImportSource> {
         .Cursor => .Some(.Cursor)
         .VsCode => .Some(.VsCode)
         .Antigravity => .Some(.Antigravity)
-        .ClaudeCode | .Codex | .Windsurf | .Zed => .None
+        .ClaudeCode | .Codex | .Windsurf | .Zed | .GrokBuild => .None
     }
 }
 
 /// Returns the native configuration file format (`Jsonc` or `Toml`) for `client`.
 pub fn ClientKind.config_format(client: ClientKind) -> ClientConfigFormat {
     match client {
-        .Codex => .Toml
+        .Codex | .GrokBuild => .Toml
         _ => .Jsonc
     }
 }
@@ -182,7 +187,7 @@ pub struct ImportResult {
     pub matched_paths: Vec<str> = []
 }
 
-/// Result of parsing one configuration file for any of the 9 supported `ClientKind`s.
+/// Result of parsing one configuration file for any of the 10 supported `ClientKind`s.
 pub struct ClientImportResult {
     pub client: ClientKind
     pub source_path: str
@@ -192,6 +197,8 @@ pub struct ClientImportResult {
     pub warnings: Vec<str> = []
     pub linetap_ids: Vec<str> = []
     pub client_managed_ids: Vec<str> = []
+    /// Server ID -> reason it must stay in the client file (features Linetap cannot reproduce).
+    pub retained_servers: Map<str, str> = Map.new()
     pub missing_container: bool = false
 }
 
@@ -943,7 +950,16 @@ priv fn push_unique_str_ignore_case(mut out: Vec<str>, candidate: str) {
 
 /// Reads `CODEX_HOME` from the environment, trimmed without trailing slashes (`.None` when unset/empty).
 pub fn codex_home_from_env() -> Option<str> needs { std.sys.Env } {
-    let raw = std.sys.Env.var("CODEX_HOME") ?? return .None
+    imp_home_override_from_env("CODEX_HOME")
+}
+
+/// Reads `GROK_HOME` from the environment, trimmed without trailing slashes (`.None` when unset/empty).
+pub fn grok_home_from_env() -> Option<str> needs { std.sys.Env } {
+    imp_home_override_from_env("GROK_HOME")
+}
+
+priv fn imp_home_override_from_env(name: str) -> Option<str> needs { std.sys.Env } {
+    let raw = std.sys.Env.var(name) ?? return .None
     let clean = raw.trim().clone()
     while clean.len() > 1u64 && clean.ends_with("/") {
         clean = clean[0..clean.len() - 1u64].clone()
@@ -1385,6 +1401,152 @@ priv fn parse_codex_raw(
     res
 }
 
+priv fn imp_toml_nonempty_str(tbl: toml.Value, key: str) -> Option<str> {
+    match tbl.get_str(key) {
+        .Some(v) if !v.trim().is_empty() => .Some(v.trim().clone())
+        _ => .None
+    }
+}
+
+/// Returns why a Grok Build `[mcp_servers.<id>]` entry cannot be reproduced by Linetap, if anything.
+priv fn grok_retained_reason(tbl: toml.Value) -> Option<str> {
+    if imp_toml_nonempty_str(tbl, "bearer_token_file").is_some() {
+        return .Some("uses 'bearer_token_file'")
+    }
+    if imp_toml_nonempty_str(tbl, "headers_helper").is_some() || imp_toml_nonempty_str(tbl, "headersHelper").is_some() {
+        return .Some("uses 'headers_helper'")
+    }
+    if tbl.get("setup").is_some() || tbl.get("urlTemplate").is_some() {
+        return .Some("uses a Grok Build setup template")
+    }
+    if tbl.get_str("oauth_client_id").is_none() && tbl.get_table("oauth") is .Some(oauth) {
+        if imp_toml_nonempty_str(oauth, "redirectHost") is .Some(host) && host != "127.0.0.1" {
+            return .Some("pins OAuth redirectHost '$host'")
+        }
+    }
+    .None
+}
+
+priv fn grok_retained_value_reason(srv: ServerConfig) -> Option<str> {
+    for s in collect_server_strings(srv) {
+        if s.contains("{{") && s.contains("}}") {
+            return .Some("uses a Grok Build '{{...}}' template")
+        }
+        let from: u64 = 0u64
+        while (try s.find_from(r"${", from)) is .Ok(open) {
+            let .Ok(close) = try s.find_from("}", open) else { break }
+            if s[open..close].contains(":-") {
+                let pat = r"${VAR:-default}"
+                return .Some("uses '$pat' expansion")
+            }
+            from = close
+        }
+    }
+    .None
+}
+
+priv fn parse_grok_raw(text: str, source_path: str, scope: ConfigScope) -> ClientImportResult {
+    let res = ClientImportResult { client: .GrokBuild, source_path: source_path.clone(), scope }
+    let doc = match try toml.parse(text) {
+        .Ok(d) => d
+        .Err(e) => {
+            res.warnings.push("Grok Build: invalid TOML ($e)")
+            return res
+        }
+    }
+    // Most `~/.grok/config.toml` files only hold editor settings, so an absent table is not worth a warning.
+    let .Some(.Table { entries }) = doc.get_table("mcp_servers") else {
+        res.missing_container = true
+        return res
+    }
+    let disabled_ids = imp_toml_str_array(doc, "disabled_mcp_servers")
+    let disabled_tools = doc.get_table("disabled_mcp_tools")
+    for ent in entries {
+        let id = ent.key
+        if !(ent.value is .Table { .. }) {
+            res.warnings.push("Grok Build: skipping '$id' (entry is not a table)")
+            continue
+        }
+        let tbl = ent.value
+        let enabled = (tbl.get_bool("enabled") ?? true) && !disabled_ids.contains(id)
+        let filters = match disabled_tools {
+            .Some(dt) => FilterConfig { disabled_tools: imp_toml_str_array(dt, id) }
+            .None => FilterConfig {}
+        }
+        let retained = grok_retained_reason(tbl)
+        let raw_type = std.text.ascii_lower_str((tbl.get_str("type") ?? "").trim())
+        let url_opt = tbl.get_str("url")
+        let cmd_opt = tbl.get_str("command")
+
+        let sc = if !is_explicit_stdio_type(raw_type) && (is_explicit_http_type(raw_type) || url_opt.is_some()) {
+            let .Some(url) = url_opt else {
+                res.warnings.push("Grok Build: skipping '$id' (missing url for HTTP transport)")
+                continue
+            }
+            let u = url.trim()
+            if !u.starts_with("http://") && !u.starts_with("https://") {
+                res.warnings.push("Grok Build: skipping '$id' (invalid url '$url')")
+                continue
+            }
+            // Grok lets the legacy top-level `oauth_client_id` replace the whole `oauth` table.
+            let oauth_client_id = imp_toml_nonempty_str(tbl, "oauth_client_id")
+            let oauth_client_secret_env = imp_toml_nonempty_str(tbl, "oauth_client_secret_env_var")
+            let oauth_scopes = imp_toml_str_array(tbl, "oauth_scopes")
+            let redirect_port: Option<u16> = .None
+            if oauth_client_id.is_none() && tbl.get_table("oauth") is .Some(oauth) {
+                oauth_client_id = imp_toml_nonempty_str(oauth, "clientId")
+                oauth_client_secret_env = imp_toml_nonempty_str(oauth, "clientSecretEnvVar")
+                oauth_scopes = imp_toml_str_array(oauth, "scopes")
+                if oauth.get_int("callbackPort") is .Some(p) && p > 0 && p <= 65535 {
+                    redirect_port = .Some(p.to_u64().to_u16())
+                }
+            }
+            ServerConfig {
+                id: id.clone()
+                name: id.clone()
+                enabled
+                filters
+                oauth_redirect_port: redirect_port
+                transport: .Http {
+                    url: u
+                    headers: imp_toml_str_map(tbl, "headers")
+                    bearer_env: imp_toml_nonempty_str(tbl, "bearer_token_env_var")
+                    oauth_client_id
+                    oauth_client_secret_env
+                    oauth_scopes
+                }
+            }
+        } else if cmd_opt is .Some(cmd) && !cmd.trim().is_empty() {
+            ServerConfig {
+                id: id.clone()
+                name: id.clone()
+                enabled
+                filters
+                transport: .Stdio {
+                    command: cmd
+                    args: imp_toml_str_array(tbl, "args")
+                    cwd: tbl.get_str("cwd")
+                    env: imp_toml_str_map(tbl, "env")
+                }
+            }
+        } else {
+            match retained {
+                .Some(reason) => res.retained_servers.insert(id.clone(), move reason)
+                .None => res.warnings.push("Grok Build: skipping '$id' (missing command or url)")
+            }
+            continue
+        }
+        match retained {
+            .Some(reason) => res.retained_servers.insert(id.clone(), move reason)
+            .None => if grok_retained_value_reason(sc) is .Some(reason) {
+                res.retained_servers.insert(id.clone(), move reason)
+            }
+        }
+        res.servers.push(move sc)
+    }
+    res
+}
+
 priv fn basename_of_command(cmd: str) -> str {
     let trimmed = cmd.trim()
     let last_sep: u64 = 0u64
@@ -1501,15 +1663,16 @@ priv fn filter_self_loops(
     for srv in res.servers {
         if is_linetap_server_entry(srv, gateway_host, gateway_port, gateway_endpoint) {
             res.linetap_ids.push(srv.id.clone())
+            let _ = res.retained_servers.remove(srv.id)
             res.warnings.push("Skipped '${srv.id}' because it points back to the gateway.")
-        } else {
+        } else if !res.retained_servers.contains(srv.id) {
             kept.push(srv.clone_val())
         }
     }
     res.servers = move kept
 }
 
-/// Parses configuration text for any of the 9 supported `ClientKind`s, applying self-loop protection.
+/// Parses configuration text for any of the 10 supported `ClientKind`s, applying self-loop protection.
 pub fn parse_client_config(
     client: ClientKind,
     text: str,
@@ -1530,6 +1693,7 @@ pub fn parse_client_config(
         .Windsurf => parse_mcp_servers_client_raw(text, .Windsurf, source_path, scope)
         .Zed => parse_zed_raw(text, source_path, scope)
         .Antigravity => parse_mcp_servers_client_raw(text, .Antigravity, source_path, scope)
+        .GrokBuild => parse_grok_raw(text, source_path, scope)
     }
     filter_self_loops(mut res, gateway_host, gateway_port, gateway_endpoint)
     res
@@ -1620,6 +1784,7 @@ pub fn client_candidate_paths(
     home_dir: str,
     workspace_dir: Option<str> = .None,
     codex_home: Option<str> = .None,
+    grok_home: Option<str> = .None,
 ) -> Vec<CandidatePath> {
     let out: Vec<CandidatePath> = []
     let has_home = !home_dir.trim().is_empty()
@@ -1717,6 +1882,16 @@ pub fn client_candidate_paths(
                 out.push(CandidatePath { path: join_base_rel(home_dir, ".gemini/config/mcp_config.json"), scope: .Global })
             }
         }
+        .GrokBuild => {
+            if workspace_dir is .Some(ws) && !ws.trim().is_empty() {
+                out.push(CandidatePath { path: join_base_rel(ws, ".grok/config.toml"), scope: .Workspace })
+            }
+            if grok_home is .Some(gh) && !gh.trim().is_empty() {
+                out.push(CandidatePath { path: join_base_rel(gh.trim(), "config.toml"), scope: .Global })
+            } else if has_home {
+                out.push(CandidatePath { path: join_base_rel(home_dir, ".grok/config.toml"), scope: .Global })
+            }
+        }
     }
     out
 }
@@ -1728,6 +1903,7 @@ pub fn default_client_target_path(
     workspace_dir: Option<str> = .None,
     scope: ConfigScope = .Global,
     codex_home: Option<str> = .None,
+    grok_home: Option<str> = .None,
 ) -> str {
     let is_macos = std.os.target() is .MacOs
     if scope == .Workspace {
@@ -1739,7 +1915,8 @@ pub fn default_client_target_path(
             .VsCode => join_base_rel(ws, ".vscode/mcp.json")
             .Codex => join_base_rel(ws, ".codex/config.toml")
             .Zed => join_base_rel(ws, ".zed/settings.json")
-            _ => default_client_target_path(client, home_dir, workspace_dir, .Global, codex_home)
+            .GrokBuild => join_base_rel(ws, ".grok/config.toml")
+            _ => default_client_target_path(client, home_dir, workspace_dir, .Global, codex_home, grok_home)
         }
     }
     match client {
@@ -1763,6 +1940,10 @@ pub fn default_client_target_path(
         .Windsurf => join_base_rel(home_dir, ".codeium/windsurf/mcp_config.json")
         .Zed => join_base_rel(home_dir, ".config/zed/settings.json")
         .Antigravity => join_base_rel(home_dir, ".gemini/antigravity/mcp_config.json")
+        .GrokBuild => match grok_home {
+            .Some(gh) if !gh.trim().is_empty() => join_base_rel(gh.trim(), "config.toml")
+            _ => join_base_rel(home_dir, ".grok/config.toml")
+        }
     }
 }
 
@@ -1821,11 +2002,12 @@ priv fn probe_client(
     gateway_port: u16,
     gateway_endpoint: str,
     codex_home: Option<str> = .None,
+    grok_home: Option<str> = .None,
 ) -> ClientDiscovery needs { std.sys.Fs } {
-    let candidates = client_candidate_paths(client, home_dir, workspace_dir, codex_home)
+    let candidates = client_candidate_paths(client, home_dir, workspace_dir, codex_home, grok_home)
     let disc = ClientDiscovery {
         client
-        primary_path: default_client_target_path(client, home_dir, workspace_dir, .Global, codex_home)
+        primary_path: default_client_target_path(client, home_dir, workspace_dir, .Global, codex_home, grok_home)
         primary_scope: .Global
     }
     let seen_server_from: Map<str, str> = Map.new()
@@ -1967,7 +2149,7 @@ priv fn probe_client(
     disc
 }
 
-/// Scans and merges all candidate config paths across all 9 AI clients using explicit isolated directories.
+/// Scans and merges all candidate config paths across all 10 AI clients using explicit isolated directories.
 pub fn discover_all_clients(
     home_dir: str,
     workspace_dir: Option<str> = .None,
@@ -1975,15 +2157,16 @@ pub fn discover_all_clients(
     gateway_port: u16 = 7420u16,
     gateway_endpoint: str = "/mcp",
     codex_home: Option<str> = .None,
+    grok_home: Option<str> = .None,
 ) -> Vec<ClientDiscovery> needs { std.sys.Fs } {
     let out: Vec<ClientDiscovery> = []
     for client in ClientKind.all() {
-        out.push(probe_client(client, home_dir, workspace_dir, gateway_host, gateway_port, gateway_endpoint, codex_home))
+        out.push(probe_client(client, home_dir, workspace_dir, gateway_host, gateway_port, gateway_endpoint, codex_home, grok_home))
     }
     out
 }
 
-/// Scans all 9 AI clients using `$HOME` (and optional `$CODEX_HOME`) from the environment and an optional workspace directory.
+/// Scans all 10 AI clients using `$HOME` (and optional `$CODEX_HOME` / `$GROK_HOME`) from the environment and an optional workspace directory.
 pub fn discover_all_clients_from_env(
     workspace_dir: Option<str> = .Some("."),
     gateway_host: str = "127.0.0.1",
@@ -1992,7 +2175,7 @@ pub fn discover_all_clients_from_env(
 ) -> Vec<ClientDiscovery> needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? ""
     let codex_home = codex_home_from_env()
-    discover_all_clients(home, workspace_dir, gateway_host, gateway_port, gateway_endpoint, codex_home)
+    discover_all_clients(home, workspace_dir, gateway_host, gateway_port, gateway_endpoint, codex_home, grok_home_from_env())
 }
 
 /// Isolated, testable discovery for the legacy 5 `ImportSource` clients (merges all existing candidate files).
@@ -2075,7 +2258,7 @@ pub fn stage_import(mut cfg: GatewayConfig, preview: ImportResult, server_id: Op
     merge_imported_servers(mut cfg, incoming, false)
 }
 
-/// Stages servers discovered or migrated from any of the 9 clients with `enabled = false` for safety.
+/// Stages servers discovered or migrated from any of the 10 clients with `enabled = false` for safety.
 pub fn stage_client_servers(
     mut cfg: GatewayConfig,
     servers: [ServerConfig],
@@ -2117,6 +2300,27 @@ pub fn build_stdio_launcher_args(config_path: Option<str> = .None, profile: Opti
     args
 }
 
+/// Gateway URL written into `client`'s config. Grok Build opts into its compatible tool names.
+pub fn client_gateway_url(client: ClientKind, host: str, port: u16, endpoint: str, profile: Option<str> = .None) -> str {
+    let base = effective_gateway_url(host, port, endpoint, profile)
+    if client == .GrokBuild { "$base?client=${client.slug()}" } else { base }
+}
+
+/// Stdio launcher arguments written into `client`'s config.
+pub fn client_stdio_launcher_args(client: ClientKind, config_path: Option<str> = .None, profile: Option<str> = .None) -> Vec<str> {
+    let args = build_stdio_launcher_args(config_path, profile)
+    if client == .GrokBuild {
+        args.push("--client")
+        args.push(client.slug())
+    }
+    args
+}
+
+/// Key holding HTTP headers inside a `[mcp_servers.<id>]` TOML table.
+pub fn client_toml_headers_key(client: ClientKind) -> str {
+    if client == .GrokBuild { "headers" } else { "http_headers" }
+}
+
 /// Formats a single compact JSON entry object body for `"linetap"` in `client`'s native schema.
 pub fn build_client_json_entry_body(
     client: ClientKind,
@@ -2131,7 +2335,7 @@ pub fn build_client_json_entry_body(
 ) -> str {
     let force_stdio = use_stdio || !client.supports_http()
     if force_stdio {
-        let args = build_stdio_launcher_args(config_path, profile)
+        let args = client_stdio_launcher_args(client, config_path, profile)
         let cmd_json = std.json.encode(executable)
         let args_json = std.json.encode(args)
         return match client {
@@ -2147,7 +2351,7 @@ pub fn build_client_json_entry_body(
         }
     }
 
-    let url = effective_gateway_url(host, port, endpoint, profile)
+    let url = client_gateway_url(client, host, port, endpoint, profile)
     let url_json = std.json.encode(url)
     let headers_part = match bearer_token {
         .Some(tok) if !tok.trim().is_empty() => {
@@ -2161,11 +2365,11 @@ pub fn build_client_json_entry_body(
         .ClaudeCode | .VsCode => "{\"type\":\"http\",\"url\":$url_json$headers_part}"
         .Windsurf | .Antigravity => "{\"serverUrl\":$url_json$headers_part}"
         .Cursor | .Zed => "{\"url\":$url_json$headers_part}"
-        .ClaudeDesktop | .Codex => "{\"url\":$url_json$headers_part}"
+        .ClaudeDesktop | .Codex | .GrokBuild => "{\"url\":$url_json$headers_part}"
     }
 }
 
-/// Generates a pretty-formatted JSON (or TOML for Codex) entry snippet for any of the 9 AI clients.
+/// Generates a pretty-formatted JSON (or TOML for Codex and Grok Build) entry snippet for any of the 10 AI clients.
 pub fn generate_snippet_for_client(
     client: ClientKind,
     host: str,
@@ -2177,11 +2381,11 @@ pub fn generate_snippet_for_client(
     profile: Option<str> = .None,
     bearer_token: Option<str> = .None,
 ) -> str {
-    if client == .Codex {
+    if client.config_format() == .Toml {
         let out = std.bytes.Bytes.new()
         out.push_str("[mcp_servers.linetap]\n")
         if use_stdio {
-            let args = build_stdio_launcher_args(config_path, profile)
+            let args = client_stdio_launcher_args(client, config_path, profile)
             out.push_str("command = ")
             toml.write_toml_basic_str(mut out, executable)
             out.push_str("\nargs = [")
@@ -2190,13 +2394,15 @@ pub fn generate_snippet_for_client(
                 toml.write_toml_basic_str(mut out, args[i])
             }
             out.push_str("]\n")
+            if client == .GrokBuild { out.push_str("enabled = true\n") }
         } else {
-            let url = effective_gateway_url(host, port, endpoint, profile)
+            let url = client_gateway_url(client, host, port, endpoint, profile)
             out.push_str("url = ")
             toml.write_toml_basic_str(mut out, url)
             out.push_byte('\n')
+            if client == .GrokBuild { out.push_str("enabled = true\n") }
             if bearer_token is .Some(tok) && !tok.trim().is_empty() {
-                out.push_str("\n[mcp_servers.linetap.http_headers]\nAuthorization = ")
+                out.push_str("\n[mcp_servers.linetap.${client_toml_headers_key(client)}]\nAuthorization = ")
                 toml.write_toml_basic_str(mut out, "Bearer ${tok.trim()}")
                 out.push_byte('\n')
             }
