@@ -81,7 +81,7 @@ COMMANDS:
   doctor       Diagnose config, 0600 permissions, OAuth store, PATH, CLI symlink, and AI clients
   logs         Show recent structured daemon/debug log lines (--lines N, default 50)
   restart      Restart the running daemon cleanly for this config directory
-  clients      Inspect, connect/migrate, disconnect, list backups, or restore AI client configs (9 clients)
+  clients      Inspect, connect/migrate, disconnect, list backups, or restore AI client configs (10 clients)
   import       Import MCP servers from OpenCode, Claude, Cursor, VS Code, Codex, Windsurf, Zed, Antigravity
   auth         Manage OAuth 2.1 authentication (status | login <id> | logout <id> | refresh <id>)
   inspect      Show configured servers and RSS offline (add --connect to probe live upstreams)
@@ -93,6 +93,7 @@ OPTIONS (accepted before or after subcommand; --flag=value supported):
   --host HOST       Override bind host (127.0.0.1, ::1, or 0.0.0.0 with bearer token)
   --port PORT       Override bind port (default: 7420)
   --profile NAME    Select a named client profile for `stdio` or `clients connect`
+  --client SLUG     With `stdio`, adapt tool names for a client (e.g. `grok-build`)
   --web             Opt-in browser Control UI (prints tokenized http://127.0.0.1:<port>/?token=... URL)
   --require-auth    Require Authorization: Bearer <token> even on loopback HTTP
   --standalone      Run `stdio` as an isolated in-process gateway instead of bridging to the daemon
@@ -128,7 +129,7 @@ OPTIONS (accepted before or after subcommand; --flag=value supported):
 
 ## Manual Client Setup
 
-In most cases use **Clients → Connect & migrate** in the desktop app or `linetap clients connect <slug> --write` (supported slugs: `opencode`, `claude-desktop`, `claude-code`, `cursor`, `vscode`, `codex`, `windsurf`, `zed`, `antigravity`).
+In most cases use **Clients → Connect & migrate** in the desktop app or `linetap clients connect <slug> --write` (supported slugs: `opencode`, `claude-desktop`, `claude-code`, `cursor`, `vscode`, `codex`, `windsurf`, `zed`, `antigravity`, `grok-build`).
 
 For manual edits, point HTTP clients at `http://127.0.0.1:7420/mcp` (append `/<profile>` for a named profile) and `stdio` clients at `linetap stdio` (add `"--profile", "<name>"` to bind a profile):
 
@@ -154,6 +155,28 @@ For manual edits, point HTTP clients at `http://127.0.0.1:7420/mcp` (append `/<p
   }
 }
 ```
+
+### Grok Build
+
+Linetap edits `$GROK_HOME/config.toml` (default `~/.grok/config.toml`) and also discovers `<repo>/.grok/config.toml`.
+
+```toml
+[mcp_servers.linetap]
+url = "http://127.0.0.1:7420/mcp?client=grok-build"
+enabled = true
+```
+
+Grok Build drops tools whose names contain `__`, so keep the `?client=grok-build` query (or pass `--client grok-build` to `linetap stdio`). With it, Linetap advertises compatible names such as `fs_read_file` for `fs__read_file` and routes calls back to the original tool. Other clients keep their usual names.
+
+Migration honors `enabled = false`, `disabled_mcp_servers`, and `disabled_mcp_tools` (including user-level settings that apply to project servers), and carries over OAuth settings. Linetap leaves other names in `disabled_mcp_servers`, because Grok Build also applies that list to same-named servers from Claude, Cursor, and plugin configs.
+
+Grok Build matches permission rules against `<server>__<tool>`, so a server covered by a `deny` or `ask` rule (an MCP rule, or a rule with no tool name) in Grok, Claude, or Cursor settings stays in `config.toml`. The same goes for a server with a remembered "never allow" answer, for a server that an administrator's `managed_config.toml` or `requirements.toml` configures, for every server while an MCP allow or deny list is in effect, and for a server whose ID Linetap already uses without the same restrictions.
+
+For the user config, Linetap checks project rules in the current directory and in every project Grok Build has a record of: trusted folders, active sessions, and session history under `$GROK_HOME`. It reads the rules from each of those folders up to the repository root, plus the main checkout of a linked git worktree.
+
+Linetap cannot see every restriction. It does not inspect hooks, rules passed on the command line, device-management (MDM) policy, `GROK_CONFIG` overlays, settings sent by Grok's servers, or project rules in folders Grok Build has no record of, such as a project you have not opened yet or a subdirectory below the one it recorded. Before migrating a server that depends on one of these, add a matching `deny` or `ask` rule to `~/.grok/config.toml` to keep that server in place.
+
+Servers that rely on Grok-only features (`bearer_token_file`, `headers_helper`, setup templates, custom OAuth redirect hosts, or `${VAR:-default}` expansion) stay in `config.toml`.
 
 ## Configuration (`linetap.toml`)
 

@@ -527,7 +527,7 @@ test "probe_url derives catalog metadata and test_server_connection classifies m
 }
 
 // ============================================================================
-// 4. Clients & Sync (All 9 Clients, Preview, Connect, Backup, Disconnect, Restore)
+// 4. Clients & Sync (All 10 Clients, Preview, Connect, Backup, Disconnect, Restore)
 // ============================================================================
 
 test "list_clients, preview_client_sync, connect_client, disconnect_client, and restore_client_backup" {
@@ -547,11 +547,11 @@ test "list_clients, preview_client_sync, connect_client, disconnect_client, and 
         let eng = GatewayEngine.new(cfg, .Some(cfg_path.clone()))?
         defer eng.release()
 
-        // 1. list_clients returns all 9 supported AI apps & detects Cursor's global file.
+        // 1. list_clients returns all 10 supported AI apps & detects Cursor's global file.
         let list_raw = test_ctrl_raw(eng, rt, "list_clients")
         let list_doc = std.json.Doc.parse(list_raw)?
         let clients = jget(jget(list_doc.root(), "result")?, "clients")?
-        assert clients.len() == 9u64
+        assert clients.len() == 10u64
         let saw_cursor = false
         for i in 0..clients.len() {
             let c = jat(clients, i)?

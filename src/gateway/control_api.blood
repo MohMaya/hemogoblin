@@ -64,6 +64,7 @@ pub struct ControlRuntime {
     pub native_ui: bool = false
     pub allow_network_probe: bool = true
     pub codex_home: Option<str> = .None
+    pub grok_home: Option<str> = .None
 }
 
 /// Builds a `ControlRuntime` from the live process environment on the main thread.
@@ -79,6 +80,7 @@ pub fn ControlRuntime.from_env(executable_path: str, native_ui: bool) -> Control
         native_ui
         allow_network_probe: true
         codex_home: codex_home_from_env()
+        grok_home: grok_home_from_env()
     }
 }
 
@@ -93,6 +95,7 @@ pub fn ControlRuntime.clone_val(r: ControlRuntime) -> ControlRuntime {
         native_ui: r.native_ui
         allow_network_probe: r.allow_network_probe
         codex_home: r.codex_home.clone()
+        grok_home: r.grok_home.clone()
     }
 }
 
@@ -762,12 +765,13 @@ priv fn ctrl_session_matches_client(client: ClientKind, sess: ClientSession) -> 
         .OpenCode => low.contains("opencode")
         .ClaudeDesktop => low.contains("claude-ai") || low.contains("claude desktop") || low == "claude"
         .ClaudeCode => low.contains("claude-code") || low.contains("claude code")
-        .Cursor => low.contains("cursor")
+        .Cursor => low.contains("cursor") && !low.contains("grok")
         .VsCode => low.contains("vscode") || low.contains("vs code") || low.contains("visual studio code") || low.contains("copilot")
         .Codex => low.contains("codex")
         .Windsurf => low.contains("windsurf") || low.contains("codeium")
         .Zed => low.contains("zed")
         .Antigravity => low.contains("antigravity") || low.contains("gemini")
+        .GrokBuild => low.contains("grok")
     }
 }
 
@@ -1017,7 +1021,7 @@ priv fn rpc_get_bootstrap(
     let (cli_installed, cli_symlink_path) = ctrl_cli_symlink_status(runtime)
     let in_apps = ctrl_is_in_applications(runtime)
 
-    let discovered = if !runtime.home_dir.is_empty() || runtime.codex_home.is_some() {
+    let discovered = if !runtime.home_dir.is_empty() || runtime.codex_home.is_some() || runtime.grok_home.is_some() {
         discover_all_clients(
             runtime.home_dir,
             runtime.workspace_dir,
@@ -1025,6 +1029,7 @@ priv fn rpc_get_bootstrap(
             snap.bound_port,
             snap.client_path(),
             runtime.codex_home,
+            runtime.grok_home,
         )
     } else {
         []
@@ -1301,7 +1306,7 @@ priv fn rpc_list_clients(
     let host = snap.client_host()
     let port = if snap.bound_port > 0u16 { snap.bound_port } else { snap.config.gateway.port }
     let ep = snap.client_path()
-    let discovered = discover_all_clients(runtime.home_dir, ws_dir, host, port, ep, runtime.codex_home)
+    let discovered = discover_all_clients(runtime.home_dir, ws_dir, host, port, ep, runtime.codex_home, runtime.grok_home)
     let all_backups: Vec<ClientBackupInfo> = if !runtime.backup_dir.is_empty() {
         match try list_client_backups(runtime.backup_dir, .None) {
             .Ok(b) => b
@@ -1548,6 +1553,14 @@ priv fn ctrl_build_sync_options(
         migrate_server_ids: migrate_ids
         workspace_dir: ws_dir
         codex_home: runtime.codex_home.clone()
+        grok_home: runtime.grok_home.clone()
+        existing_servers: {
+            let cp: Vec<ServerConfig> = []
+            if client == .GrokBuild {
+                for s in snap.config.servers { cp.push(s.clone_val()) }
+            }
+            cp
+        }
     })
 }
 
@@ -1720,6 +1733,7 @@ priv fn rpc_restore_client_backup(
         .Some(runtime.home_dir.clone()),
         runtime.workspace_dir,
         runtime.codex_home,
+        runtime.grok_home,
     ) {
         .Ok(r) => r
         .Err(e) => {
@@ -1891,7 +1905,7 @@ priv fn rpc_import_client_servers(
     let enable = ctrl_param_bool(params, "enable") ?? false
     let snap = eng.snapshot_for_http()
     let port = if snap.bound_port > 0u16 { snap.bound_port } else { snap.config.gateway.port }
-    let disc = probe_client(client, runtime.home_dir, ws_dir, snap.client_host(), port, snap.client_path(), runtime.codex_home)
+    let disc = probe_client(client, runtime.home_dir, ws_dir, snap.client_host(), port, snap.client_path(), runtime.codex_home, runtime.grok_home, true)
 
     let prev_cfg = snap.config.clone_val()
     let candidate = prev_cfg.clone_val()

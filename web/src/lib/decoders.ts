@@ -228,6 +228,7 @@ const CLIENT_SLUGS: readonly ClientSlug[] = [
   'windsurf',
   'zed',
   'antigravity',
+  'grok-build',
 ];
 const CLIENT_STATUSES: readonly ClientStatus[] = ['not_found', 'connected', 'standalone', 'mixed', 'empty'];
 const PROFILE_MODES: readonly ProfileMode[] = ['explicit', 'dynamic'];

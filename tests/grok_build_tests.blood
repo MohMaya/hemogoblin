@@ -1,0 +1,391 @@
+namespace linetap
+
+test "Grok Build import reads native headers, OAuth settings, and top-level disabled state" {
+    let raw = r#"disabled_mcp_servers = ["paused"]
+
+[disabled_mcp_tools]
+api = ["delete_all"]
+
+[mcp_servers.api]
+url = "https://api.example/mcp"
+enabled = true
+oauth = { clientId = "cid", clientSecretEnvVar = "API_SECRET", scopes = ["read"], callbackPort = 33419 }
+
+[mcp_servers.api.headers]
+X-Team = "core"
+
+[mcp_servers.paused]
+command = "npx"
+args = ["-y", "paused-mcp"]
+cwd = "/srv"
+env = { MODE = "ro" }
+
+[mcp_servers.legacy]
+url = "https://legacy.example/mcp"
+bearer_token_env_var = "LEGACY_TOKEN"
+oauth_client_id = "old"
+oauth = { clientId = "ignored", callbackPort = 4000 }
+"#
+    assert ClientKind.from_slug("grok") == .Some(.GrokBuild)
+    let res = parse_client_config(.GrokBuild, raw, "config.toml")
+    assert res.warnings.is_empty()
+    assert res.servers.len() == 3
+
+    let api = res.servers[0]
+    assert api.enabled
+    assert api.filters.disabled_tools == ["delete_all"]
+    assert api.oauth_redirect_port == .Some(33419u16)
+    match api.transport {
+        .Http { headers, oauth_client_id, oauth_client_secret_env, oauth_scopes, .. } => {
+            assert headers.lookup("X-Team") == .Some("core")
+            assert oauth_client_id == .Some("cid")
+            assert oauth_client_secret_env == .Some("API_SECRET")
+            assert oauth_scopes == ["read"]
+        }
+        .Stdio { .. } => assert false
+    }
+
+    assert !res.servers[1].enabled
+    match res.servers[1].transport {
+        .Stdio { command, cwd, env, .. } => {
+            assert command == "npx"
+            assert cwd == .Some("/srv")
+            assert env.lookup("MODE") == .Some("ro")
+        }
+        .Http { .. } => assert false
+    }
+
+    assert res.servers[2].oauth_redirect_port.is_none()
+    match res.servers[2].transport {
+        .Http { bearer_env, oauth_client_id, .. } => {
+            assert bearer_env == .Some("LEGACY_TOKEN")
+            assert oauth_client_id == .Some("old")
+        }
+        .Stdio { .. } => assert false
+    }
+
+    // A settings-only config is the common case and must not surface a warning.
+    assert parse_client_config(.GrokBuild, "[ui]\ntheme = \"dark\"\n", "config.toml").warnings.is_empty()
+}
+
+test "Grok Build sync keeps unsupported servers, re-enables Linetap, and honors GROK_HOME" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("linetap_grok_sync")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let grok_home = "${dir.path()}/custom-grok"
+        let backup_dir = "${dir.path()}/backups"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(grok_home)?
+        let path = "$grok_home/config.toml"
+        let original = r#"disabled_mcp_servers = ["linetap", "paused", "from-claude"]
+
+[ui]
+theme = "dark" # keep me
+
+[mcp_servers.linetap]
+url = "http://127.0.0.1:7420/mcp"
+type = "sse"
+enabled = false
+
+[mcp_servers.paused]
+command = "paused-mcp"
+enabled = false
+
+[mcp_servers.rotating]
+url = "https://rotating.example/mcp"
+bearer_token_file = "~/.token"
+
+[mcp_servers.helper]
+url = "https://helper.example/mcp"
+headersHelper = "~/bin/mint"
+
+[mcp_servers.session]
+url = "https://session.example/mcp"
+headers = { "x-session" = "{{session_id}}" }
+
+[mcp_servers.fallback]
+command = "fallback-mcp"
+env = { REGION = "${REGION:-us}" }
+
+[mcp_servers.templated]
+urlTemplate = "https://{tenant}.example/mcp"
+"#
+        std.sys.write_text(path, original)?
+
+        let opts = ClientSyncOptions {
+            client: .GrokBuild
+            profile: .Some("work")
+            bearer_token: .Some("tok")
+            grok_home: .Some(grok_home.clone())
+        }
+        let plan = preview_client_sync(opts, home)?
+        assert plan.target_path == path
+        assert plan.migrated_server_ids == ["paused"]
+        assert plan.skipped_server_ids.len() == 5
+        assert plan.warnings.len() == 5
+        assert plan.patched_text.contains("theme = \"dark\" # keep me")
+
+        let doc = toml.parse(plan.patched_text)?
+        assert imp_toml_str_array(doc, "disabled_mcp_servers") == ["paused", "from-claude"]
+        let assert .Some(servers) = doc.get_table("mcp_servers")
+        for id in ["rotating", "helper", "session", "fallback", "templated"] {
+            assert servers.get_table(id).is_some()
+        }
+        let assert .Some(entry) = servers.get_table("linetap")
+        assert entry.get_str("url") == .Some("http://127.0.0.1:7420/mcp/work?client=grok-build")
+        assert entry.get_bool("enabled") == .Some(true)
+        assert entry.get("type").is_none()
+        assert entry.get("http_headers").is_none()
+        let assert .Some(headers) = entry.get_table("headers")
+        assert headers.get_str("Authorization") == .Some("Bearer tok")
+
+        let applied = apply_client_sync(plan, backup_dir)?
+        assert !preview_client_sync(opts, home)?.changed
+
+        let stdio = patch_client_config_text(.GrokBuild, plan.patched_text, path, [], ClientSyncOptions {
+            client: .GrokBuild
+            use_stdio: true
+        })?
+        let sdoc = toml.parse(stdio)?
+        let assert .Some(sservers) = sdoc.get_table("mcp_servers")
+        let assert .Some(sentry) = sservers.get_table("linetap")
+        assert sentry.get("url").is_none() && sentry.get("headers").is_none()
+        assert imp_toml_str_array(sentry, "args") == ["stdio", "--client", "grok-build"]
+
+        let assert .Some(bak) = applied.backup_path
+        let _ = restore_client_sync(bak, .None, .Some(backup_dir), .Some(home), .None, .None, .Some(grok_home))?
+        assert std.sys.Fs.read_text(path)? == original
+    }
+}
+
+test "Grok Build migration honors user-level restrictions for project servers" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("linetap_grok_project")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let repo = "${dir.path()}/repo"
+        std.sys.Fs.make_dir_all("$home/.grok")?
+        std.sys.Fs.make_dir_all("$repo/.grok")?
+        let user = "$home/.grok/config.toml"
+        let project = "$repo/.grok/config.toml"
+        std.sys.write_text(user, "disabled_mcp_servers = [\"off\"]\n[disabled_mcp_tools]\nproj = [\"delete_all\"]\n")?
+        std.sys.write_text(project, "[mcp_servers.off]\nurl = \"https://off.example/mcp\"\n[mcp_servers.proj]\nurl = \"https://proj.example/mcp\"\n")?
+
+        let disc = probe_client(.GrokBuild, home, .Some(repo.clone()), "127.0.0.1", 7420u16, "/mcp")
+        assert disc.servers.len() == 2
+        assert !disc.servers[0].enabled
+        assert disc.servers[1].filters.disabled_tools == ["delete_all"]
+
+        let opts = ClientSyncOptions { client: .GrokBuild, target_path: .Some(project.clone()) }
+        let plan = preview_client_sync(opts, home)?
+        assert plan.migrated_server_ids == ["off", "proj"]
+        assert !plan.migrated_servers[0].enabled
+        assert plan.migrated_servers[1].filters.disabled_tools == ["delete_all"]
+
+        // An existing Linetap server with the same ID would win the merge and drop the filter.
+        let clash = ServerConfig { id: "proj", name: "proj", transport: .Http { url: "https://proj.example/mcp" } }
+        let clash_plan = preview_client_sync(ClientSyncOptions {
+            client: .GrokBuild
+            target_path: .Some(project.clone())
+            existing_servers: [clash]
+        }, home)?
+        assert clash_plan.migrated_server_ids == ["off"]
+        assert clash_plan.skipped_server_ids == ["proj"]
+
+        // Disconnecting leaves the user's disabled list alone.
+        let off_text = "disabled_mcp_servers = [\"linetap\"]\n[mcp_servers.linetap]\nurl = \"http://127.0.0.1:7420/mcp\"\n"
+        let gone = patch_client_config_text(.GrokBuild, off_text, user, ["linetap"], ClientSyncOptions { client: .GrokBuild, mode: .Disconnect })?
+        assert imp_toml_str_array(toml.parse(gone)?, "disabled_mcp_servers") == ["linetap"]
+        std.sys.write_text(user, off_text)?
+        let off_disc = probe_client(.GrokBuild, home, .None, "127.0.0.1", 7420u16, "/mcp")
+        assert off_disc.warnings.len() == 2
+        assert off_disc.warnings[1].contains("grok mcp enable linetap")
+    }
+}
+
+test "Grok Build migration keeps servers protected by permission rules or MCP policy" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("linetap_grok_rules")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let repo = "${dir.path()}/repo"
+        let sub = "$repo/sub"
+        for d in ["$home/.grok", "$home/.claude", "$repo/.git", "$repo/.grok", "$sub/.cursor"] {
+            std.sys.Fs.make_dir_all(d)?
+        }
+        let cfg = r#"[permission]
+deny = ["Bash(rm *)", "MCPTool(sales__delete_*)", "MCPTool(*__purge)", "mcp__*"]
+rules = [{ action = "ask", tool = "mcp", pattern = "ops__*" }]
+"#
+        for id in ["sales", "ops", "gh", "db", "team", "free"] {
+            cfg.push("\n[mcp_servers.$id]\nurl = \"https://$id.example/mcp\"\n")
+        }
+        let path = "$home/.grok/config.toml"
+        std.sys.write_text(path, cfg)?
+        std.sys.write_text("$home/.claude/settings.json", r#"{"permissions":{"deny":["mcp__gh"]}}"#)?
+        std.sys.write_text("$repo/.grok/config.toml", "[permission]\nask = [\"MCPTool(team__*)\"]\n")?
+        std.sys.write_text("$sub/.cursor/cli.json", r#"{"permissions":{"deny":["Mcp(db:drop)"]}}"#)?
+
+        let opts = ClientSyncOptions { client: .GrokBuild, workspace_dir: .Some(sub.clone()) }
+        // A cross-server rule such as `*__purge` protects every server.
+        assert preview_client_sync(opts, home)?.migrated_server_ids.is_empty()
+
+        std.sys.write_text(path, cfg.replace(", \"MCPTool(*__purge)\"", ""))?
+        let plan = preview_client_sync(opts, home)?
+        assert plan.migrated_server_ids == ["free"]
+        assert plan.skipped_server_ids.len() == 5
+        assert std.text.join(plan.warnings, "\n").contains("MCPTool(sales__delete_*)")
+
+        std.sys.write_text("$home/.grok/requirements.toml", "[[denied_mcp_servers]]\nserver_name = \"free\"\n")?
+        assert preview_client_sync(opts, home)?.migrated_server_ids.is_empty()
+    }
+}
+
+test "Grok Build migration reads rules from projects it knows when started outside them" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("linetap_grok_known")?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/home"
+        let g = "$home/.grok"
+        let cfg = ""
+        for id in ["trusted", "sess", "long", "live", "daemon", "never", "never2", "wt", "free"] {
+            cfg.push("[mcp_servers.$id]\nurl = \"https://$id.example/mcp\"\n")
+        }
+        std.sys.Fs.make_dir_all(g)?
+        std.sys.write_text("$g/config.toml", cfg)?
+        for id in ["trusted", "sess", "long", "live", "daemon", "wt"] {
+            std.sys.Fs.make_dir_all("${dir.path()}/$id/.grok")?
+            std.sys.write_text("${dir.path()}/$id/.grok/config.toml", "[permission]\ndeny = [\"MCPTool(${id}__*)\"]\n")?
+        }
+        let base = dir.path().clone()
+        std.sys.write_text("$g/trusted_folders.toml", "[folders.\"$base/trusted\"]\ntrusted = true\n[folders.\"$base/gone\"]\ntrusted = true\n[folders.\"$base/broken\"]\ntrusted = true\n")?
+        std.sys.Fs.make_dir_all("$base/broken/.claude")?
+        std.sys.write_text("$base/broken/.claude/settings.json", "{ not json")?
+
+        let group = "$g/sessions/${base.replace("/", "%2F")}%2Fsess"
+        std.sys.Fs.make_dir_all(group)?
+        std.sys.write_text("$group/permission.toml", "disallowed_mcp_tools = [\"never__drop\"]\n")?
+        std.sys.write_text("$group/permission_tui.toml", "disallowed_mcp_tools = [\"never2__drop\"]\nallowed_mcp_tools = [\"free__get\"]\n")?
+        std.sys.Fs.make_dir_all("$g/sessions/slug-0123abcd")?
+        std.sys.write_text("$g/sessions/slug-0123abcd/.cwd", "$base/long")?
+        std.sys.write_text("$g/active_sessions.json", "[{\"cwd\":\"$base/live\"}]")?
+        std.sys.Fs.make_dir_all("$g/agent-host/sessions/s1")?
+        std.sys.write_text("$g/agent-host/sessions/s1/meta.json", "{\"workspacePaths\":[\"$base/daemon\",\"$base/linked\"]}")?
+
+        // A linked worktree inherits its main checkout's rules.
+        std.sys.Fs.make_dir_all("$base/wt/.git/worktrees/linked")?
+        std.sys.write_text("$base/wt/.git/worktrees/linked/commondir", "../..\n")?
+        std.sys.Fs.make_dir_all("$base/linked")?
+        std.sys.write_text("$base/linked/.git", "gitdir: $base/wt/.git/worktrees/linked\n")?
+
+        let opts = ClientSyncOptions { client: .GrokBuild, workspace_dir: .Some("/") }
+        let plan = preview_client_sync(opts, home)?
+        assert plan.migrated_server_ids == ["free"]
+        assert plan.skipped_server_ids.len() == 8
+        assert std.text.join(plan.warnings, "\n").contains("never allow never__drop")
+
+        // Importing without migrating applies the same checks.
+        let disc = probe_client(.GrokBuild, home, .Some("/"), "127.0.0.1", 7420u16, "/mcp", .None, .None, true)
+        assert disc.servers.len() == 1
+        assert disc.servers[0].id == "free"
+    }
+}
+
+test "Grok Build migration honors rules with no tool name and explains kept servers" {
+    provide { std.sys.Host, ProcessMetricsSys } {
+        let dir = std.r#test.TempDir.with_prefix("linetap_grok_any")?
+        defer dir.close_quiet()
+        let home = dir.path().clone()
+        std.sys.Fs.make_dir_all("$home/.grok")?
+        let cfg = r#"[permission]
+deny = ["c__x", "**/d__x", "Read", "rm -rf *", "**/.env", "/srv/[ab]*"]
+rules = [{ action = "deny", pattern = "n__x" }, { action = "ask", tool = "any", pattern = "[o]__x" }]
+"#
+        for id in ["c", "d", "n", "o"] {
+            cfg.push("\n[mcp_servers.$id]\nurl = \"https://$id.example/mcp\"\n")
+        }
+        std.sys.write_text("$home/.grok/config.toml", cfg)?
+
+        let plan = preview_client_sync(ClientSyncOptions { client: .GrokBuild }, home)?
+        assert plan.migrated_server_ids.is_empty()
+        assert plan.skipped_server_ids.len() == 4
+
+        let disc = probe_client(.GrokBuild, home, .None, "127.0.0.1", 7420u16, "/mcp")
+        assert disc.warnings.len() == 4
+        assert std.text.join(disc.warnings, "\n").contains("'c__x'")
+        let only = preview_client_sync(ClientSyncOptions { client: .GrokBuild, mode: .ConnectOnly }, home)?
+        assert only.warnings.len() == 4
+
+        std.sys.write_text("$home/.grok/config.toml", "$cfg\n[mcp_servers.free]\nurl = \"https://free.example/mcp\"\n")?
+        assert preview_client_sync(ClientSyncOptions { client: .GrokBuild }, home)?.migrated_server_ids == ["free"]
+    }
+}
+
+test "Grok Build tool aliases satisfy admission rules without collisions" {
+    assert grok_safe_tool_name("github__list_issues") == "github_list_issues"
+    assert grok_safe_tool_name("__ns::do.thing_") == "ns_do_thing"
+    assert grok_safe_tool_name("gh-list") == "gh-list"
+    assert grok_safe_tool_name("___") == "tool"
+    let long = ""
+    for _ in 0..300 { long.push("a") }
+    assert grok_safe_tool_name(long).len() <= 240
+
+    let routes = RouteTable {}
+    for name in ["a__b", "a_b", "a.b", "linetap__call_tool"] {
+        routes.tool_list.push(ToolRoute {
+            public_name: name.clone()
+            server_id: "s"
+            upstream_name: name.clone()
+            description: ""
+            enabled: true
+            schema_bytes: 0
+            est_tokens: 0
+            input_schema_json: "{}"
+        })
+    }
+    let aliases = build_grok_tool_aliases(routes)
+    assert aliases.lookup("a_b") == .Some("a_b")
+    assert aliases.lookup("a_b_2") == .Some("a__b")
+    assert aliases.lookup("a_b_3") == .Some("a.b")
+    assert aliases.lookup("linetap_call_tool_2") == .Some("linetap__call_tool")
+
+    assert client_bridge_key(.Some("work"), .Some("cursor")) == .Some("work")
+    assert bridge_key_profile(client_bridge_key(.None, .Some("grok-build"))).is_none()
+    assert bridge_key_profile(client_bridge_key(.Some("work"), .Some("grok-build"))) == .Some("work")
+    assert bridge_session_client_name(client_bridge_key(.None, .Some("grok")), "cursor-vscode") == "Grok Build (cursor-vscode)"
+}
+
+test "Grok Build bridge advertises aliases and dispatches them to canonical routes" {
+    provide { std.sys.Host, std.sys.Threads.Live, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, SafeHttpClientFetch, ProcessMetricsSys, DaemonIpcSys, WebViewSys } {
+        let cfg = GatewayConfig {}
+        cfg.servers.push(ServerConfig { id: "gh", name: "gh", transport: .Http { url: "https://gh.example/mcp" } })
+        cfg.profiles.push(ProfileConfig { name: "work", disabled_tools: ["hidden"] })
+        cfg.profiles.push(ProfileConfig { name: "compact", mode: .Dynamic })
+        let eng = GatewayEngine.new(cfg, .None)?
+        defer eng.release()
+        let key = client_bridge_key(.Some("work"), .Some("grok-build"))
+        std.sync.Shared.with_mutex(eng.state) { mut st =>
+            st.inventories.insert("gh", ServerInventory {
+                tools: [test_make_tool("list_prs", "List PRs"), test_make_tool("hidden", "Hidden")]
+            })
+            st.rebuild_catalog()?
+        }
+
+        let aliased = eng.take_profile_catalog(key)?
+        assert aliased.tools().len() == 1
+        assert aliased.tools()[0].name == "gh_list_prs"
+        let plain = eng.take_profile_catalog(.Some("work"))?
+        assert plain.tools()[0].name == "gh__list_prs"
+
+        // The canonical disabled-route error proves the alias was translated before dispatch.
+        let res = eng.dispatch_profile_tool_call_checked(.Http, key, "gh_hidden", "{}")?
+        let text = match res.content[0] { .Text { text } => text.clone(), _ => "" }
+        assert text.contains("Tool 'gh__hidden' is disabled in profile 'work'")
+
+        let dyn_key = client_bridge_key(.Some("compact"), .Some("grok-build"))
+        let found = eng.dispatch_profile_tool_call_checked(.Http, dyn_key, DYNAMIC_SEARCH_TOOL, "{}")?
+        let found_text = match found.content[0] { .Text { text } => text.clone(), _ => "" }
+        assert found_text.contains("gh__list_prs")
+    }
+}

@@ -4,8 +4,8 @@ Linetap is a native macOS desktop app and CLI MCP gateway built in [Blood](https
 
 ```mermaid
 flowchart LR
-  subgraph Clients["9 Supported AI Clients"]
-    HTTPClients["OpenCode · Cursor · VS Code · Codex · Windsurf · Zed · Antigravity · Claude Code"]
+  subgraph Clients["10 Supported AI Clients"]
+    HTTPClients["OpenCode · Cursor · VS Code · Codex · Windsurf · Zed · Antigravity · Grok Build · Claude Code"]
     StdioClients["Claude Desktop · CLI stdio"]
   end
 
@@ -50,11 +50,13 @@ flowchart LR
 | --- | --- | --- |
 | CLI | `src/main.blood` | Subcommands (`ui`, `serve`, `stdio`, `status`, `doctor`, `logs`, `restart`, `clients`, `import`, `auth`, `inspect`, `init`, `install-cli`). |
 | Config & Client Sync | `src/config/config.blood` | `schema_version = 1` TOML/JSON parsing, validation, profiles, diffing, atomic `0600` persistence. |
-| | `src/config/importer.blood` | JSONC/TOML discovery and parsing across 9 AI clients. |
+| | `src/config/importer.blood` | JSONC/TOML discovery and parsing across 10 AI clients. |
+| | `src/config/grok_policy.blood` | Collects Grok Build restrictions from user, project, managed, and compatibility configs so migration preserves them. |
 | | `src/config/client_sync.blood` | Comment-preserving bidirectional patching, workspace-bound server detection, `0600` `.bak` backups, and restore. |
 | Gateway Engine | `src/gateway/engine.blood` | `GatewayEngine` state, `catalog_revision` / `event_revision` / `ui_state_revision` counters, `profile_cache`, `http_resolved_configs`, `snapshot_meta()`, and hot reload. |
 | | `src/gateway/router.blood` | Single `build_route_table_inner` path for both full `mcp.Catalog` builds and route-only projections: glob filters, collision disambiguation, SHA-256 rug-pull hashes, and token accounting. |
 | | `src/gateway/profiles.blood` | `CachedProfileView`, `build_search_index` (pre-lowercased names, pre-encoded JSON fragments), and `execute_dynamic_search_indexed` reading live `tool_usage`. |
+| | `src/gateway/tool_aliases.blood` | Client-specific tool-name aliases (Grok Build) carried as an internal bridge key through `CachedProfileView`; calls map back to canonical routes. |
 | | `src/gateway/dispatch.blood` | Bounded per-server HTTP client pool (`HTTP_CLIENT_POOL_MAX_PER_SERVER = 4`), `connection`-guarded `http_in_flight` accounting, fail-closed `ResolvedHttpClientTemplate` scale-out, and OAuth 401 singleflight refresh. |
 | | `src/gateway/oauth.blood` | OAuth 2.1 (RFC 9728, DCR, PKCE, CIMD, fixed callback port, singleflight refresh) and `SafePooledHttpClient` backed by `http.ClientReactorCore` + retryable cached `tls.TrustStore`. |
 | | `src/gateway/oauth_worker.blood` | Background browser OAuth worker with generation guards. |

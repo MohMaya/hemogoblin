@@ -1,0 +1,600 @@
+namespace linetap
+
+// Grok Build applies restrictions from several files to every MCP server it loads, whichever file
+// defines that server. Migration has to read the same layers, or moving a server into Linetap
+// would silently lift them.
+
+/// One `deny` or `ask` permission rule that names MCP tools.
+priv struct GrokMcpRule {
+    pub rule: str
+    pub pattern: str
+    pub source: str
+}
+
+/// Union of the MCP restrictions Grok Build enforces for one config file.
+priv struct GrokPolicy {
+    pub disabled_servers: Vec<str> = []
+    pub disabled_tools: Map<str, Vec<str>> = Map.new()
+    pub rules: Vec<GrokMcpRule> = []
+    /// Servers an administrator's layer defines or overrides.
+    pub managed_servers: Map<str, str> = Map.new()
+    /// Reason no server may leave Grok Build (MCP allow/deny policy, or an unreadable layer).
+    pub lockdown: Option<str> = .None
+    /// Whether `linetap` is disabled by a layer other than the file being edited.
+    pub linetap_disabled_elsewhere: bool = false
+    /// Set when some of the projects Grok Build knows about were left unchecked.
+    pub scan_note: Option<str> = .None
+}
+
+/// Upper bounds on the project history read from Grok Build's state directory.
+priv const GROK_MAX_KNOWN_PROJECTS: u64 = 500u64
+priv const GROK_MAX_SESSION_RECORDS: u64 = 2000u64
+priv const GROK_MAX_STATE_BYTES: u64 = 1_048_576u64
+
+priv fn grok_push_unique(mut out: Vec<str>, v: str) {
+    if !out.contains(v) { out.push(v.clone()) }
+}
+
+priv fn grok_only_stars(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if s.byte(i) != '*' { return false }
+    }
+    true
+}
+
+/// Records `pattern` (in `server__tool` form) unless it also covers Linetap's own tools unchanged.
+priv fn grok_add_rule(mut pol: GrokPolicy, rule: str, pattern: str, source: str) {
+    let p = std.text.ascii_lower_str(pattern.trim())
+    if p.is_empty() || grok_only_stars(p) { return }
+    if (try p.find_from("__", 0u64)) is .Ok(sep) && grok_only_stars(p[0..sep]) && grok_only_stars(p[sep + 2u64..p.len()]) {
+        return
+    }
+    pol.rules.push(GrokMcpRule { rule: rule.clone(), pattern: p, source: source.clone() })
+}
+
+/// Records a rule with no tool class, which Grok Build also matches against `<server>__<tool>`.
+priv fn grok_add_any_rule(mut pol: GrokPolicy, rule: str, pattern: str, source: str) {
+    let p = pattern.trim().clone()
+    while p.starts_with("**/") { p = p[3u64..p.len()].clone() }
+    // Commands and paths cannot name an MCP tool.
+    if p.contains(" ") || p.contains("\t") { return }
+    if p.contains("/") && !p.contains("__") { return }
+    // Grok Build reads braces and `$` literally.
+    for ch in ["{", "}", "$"] {
+        if p.contains(ch) { return }
+    }
+    // A character class stands for one byte.
+    while (try p.find_from("[", 0u64)) is .Ok(open) && (try p.find_from("]", open)) is .Ok(close) {
+        p = "${p[0..open]}?${p[close + 1u64..p.len()]}"
+    }
+    grok_add_rule(mut pol, rule, p, source)
+}
+
+priv fn grok_add_compact_rule(mut pol: GrokPolicy, raw: str, source: str) {
+    let rule = raw.trim()
+    let low = std.text.ascii_lower_str(rule)
+    if low.starts_with("mcp__") {
+        let rest = low[5u64..low.len()]
+        let pattern = if rest.contains("__") || grok_only_stars(rest) { rest.clone() } else { "${rest}__*" }
+        grok_add_rule(mut pol, rule, pattern, source)
+        return
+    }
+    let .Ok(open) = try low.find_from("(", 0u64) else {
+        grok_add_any_rule(mut pol, rule, low, source)
+        return
+    }
+    if !low.ends_with(")") || open + 1u64 > low.len() - 1u64 { return }
+    let name = low[0..open].trim()
+    let body = low[open + 1u64..low.len() - 1u64].trim()
+    if name == "mcptool" {
+        let pattern = if body.starts_with("domain:") { body[7u64..body.len()].clone() } else { body.clone() }
+        grok_add_rule(mut pol, rule, pattern, source)
+    } else if name == "mcp" {
+        // Cursor's `Mcp(server:tool)` form.
+        let pattern = match try body.find_from(":", 0u64) {
+            .Ok(c) => "${body[0..c]}__${body[c + 1u64..body.len()]}"
+            .Err(_) => "${body}__*"
+        }
+        grok_add_rule(mut pol, rule, pattern, source)
+    }
+}
+
+/// Returns whether `pattern` could match some `<server>__<tool>` name.
+priv fn grok_rule_may_cover(pattern: str, server: str) -> bool {
+    for ch in ["[", "]", "{", "}", "\\", "$"] {
+        if pattern.contains(ch) { return true }
+    }
+    let id = std.text.ascii_lower_str(server)
+    if pattern == id { return true }
+    let prefix = "${id}__"
+    let plen = pattern.len()
+    // live[i]: the first i pattern bytes can consume the prefix read so far.
+    let live: Vec<bool> = []
+    for _ in 0..plen + 1u64 { live.push(false) }
+    live[0u64] = true
+    for i in 0..plen {
+        if live[i] && pattern.byte(i) == '*' { live[i + 1u64] = true }
+    }
+    for t in 0..prefix.len() {
+        let next: Vec<bool> = []
+        for _ in 0..plen + 1u64 { next.push(false) }
+        for i in 0..plen {
+            if !live[i] { continue }
+            let b = pattern.byte(i)
+            if b == '*' {
+                next[i] = true
+            } else if b == '?' || b == prefix.byte(t) {
+                next[i + 1u64] = true
+            }
+        }
+        for i in 0..plen {
+            if next[i] && pattern.byte(i) == '*' { next[i + 1u64] = true }
+        }
+        live = move next
+    }
+    for i in 0..plen {
+        if live[i] { return true }
+    }
+    false
+}
+
+priv fn grok_disable_tools(mut pol: GrokPolicy, id: str, tools: Vec<str>) {
+    let merged: Vec<str> = pol.disabled_tools.remove(id) ?? []
+    for t in tools { grok_push_unique(mut merged, t) }
+    pol.disabled_tools.insert(id.clone(), move merged)
+}
+
+priv fn grok_read_toml_rules(mut pol: GrokPolicy, doc: toml.Value, source: str) {
+    let .Some(perm) = doc.get_table("permission") else { return }
+    for action in ["deny", "ask"] {
+        for rule in imp_toml_str_array(perm, action) {
+            grok_add_compact_rule(mut pol, rule, source)
+        }
+    }
+    let .Some(items) = perm.get_array("rules") else { return }
+    for item in items {
+        if !(item is .Table { .. }) { continue }
+        let action = std.text.ascii_lower_str((item.get_str("action") ?? "").trim())
+        if action != "deny" && action != "ask" { continue }
+        let tool = std.text.ascii_lower_str((item.get_str("tool") ?? "").trim())
+        let pattern = item.get_str("pattern") ?? ""
+        if tool == "mcp" || tool == "mcptool" {
+            grok_add_rule(mut pol, "$action MCPTool($pattern)", pattern, source)
+        } else if tool.is_empty() || tool == "any" {
+            grok_add_any_rule(mut pol, "$action $pattern", pattern, source)
+        }
+    }
+}
+
+/// Reads restrictions from one TOML table. `admin` marks managed and requirements layers.
+priv fn grok_read_toml_layer(mut pol: GrokPolicy, doc: toml.Value, source: str, admin: bool, own: bool) {
+    if !(doc is .Table { .. }) { return }
+    for id in imp_toml_str_array(doc, "disabled_mcp_servers") {
+        if id == "linetap" && !own { pol.linetap_disabled_elsewhere = true }
+        grok_push_unique(mut pol.disabled_servers, id)
+    }
+    if doc.get_table("disabled_mcp_tools") is .Some(.Table { entries }) {
+        let .Some(dt) = doc.get_table("disabled_mcp_tools") else { return }
+        for ent in entries {
+            grok_disable_tools(mut pol, ent.key, imp_toml_str_array(dt, ent.key))
+        }
+    }
+    for key in ["allowed_mcp_servers", "allowedMcpServers", "denied_mcp_servers", "deniedMcpServers"] {
+        if doc.get(key).is_some() {
+            pol.lockdown = .Some("'$source' sets an MCP allow or deny list")
+        }
+    }
+    for key in ["allow_managed_mcp_servers_only", "allowManagedMcpServersOnly"] {
+        if doc.get_bool(key) == .Some(true) {
+            pol.lockdown = .Some("'$source' only allows managed MCP servers")
+        }
+    }
+    for key in ["enable_all_project_mcp_servers", "enableAllProjectMcpServers"] {
+        if doc.get_bool(key) == .Some(false) {
+            pol.lockdown = .Some("'$source' blocks project MCP servers")
+        }
+    }
+    if admin {
+        if doc.get_bool("cloud_services") == .Some(false) {
+            pol.lockdown = .Some("'$source' only allows managed MCP servers")
+        }
+        if doc.get_table("mcp_servers") is .Some(.Table { entries }) {
+            for ent in entries {
+                pol.managed_servers.insert(ent.key.clone(), source.clone())
+            }
+        }
+    }
+    grok_read_toml_rules(mut pol, doc, source)
+    // Campaigns, experiments, and version overrides patch the same keys.
+    for key in ["campaigns", "experiments", "version_overrides"] {
+        if doc.get_array(key) is .Some(items) {
+            for item in items { grok_read_toml_patch(mut pol, item, source, admin) }
+        }
+    }
+}
+
+priv fn grok_read_toml_patch(mut pol: GrokPolicy, v: toml.Value, source: str, admin: bool) {
+    match v {
+        .Table { entries } => {
+            grok_read_toml_layer(mut pol, v, source, admin, false)
+            for ent in entries {
+                if ent.key == "permission" || ent.key == "mcp_servers" || ent.key == "disabled_mcp_tools" { continue }
+                grok_read_toml_patch(mut pol, ent.value, source, admin)
+            }
+        }
+        .Array { items } => {
+            for item in items { grok_read_toml_patch(mut pol, item, source, admin) }
+        }
+        _ => {}
+    }
+}
+
+priv fn grok_read_toml_text(mut pol: GrokPolicy, text: str, source: str, admin: bool, own: bool) {
+    if text.trim().is_empty() { return }
+    match try toml.parse(text) {
+        .Ok(doc) => grok_read_toml_layer(mut pol, doc, source, admin, own)
+        .Err(_) => pol.lockdown = .Some("'$source' could not be parsed")
+    }
+}
+
+priv fn grok_read_json_text(mut pol: GrokPolicy, text: str, source: str, admin: bool) {
+    if text.trim().is_empty() { return }
+    let doc = match try std.json.Doc.parse(strip_jsonc(text)) {
+        .Ok(d) => d
+        .Err(_) => {
+            pol.lockdown = .Some("'$source' could not be parsed")
+            return
+        }
+    }
+    let root = doc.root()
+    if !root.is_object() { return }
+    if root.get("permissions") is .Some(perm) && perm.is_object() {
+        for action in ["deny", "ask"] {
+            for rule in imp_str_array(perm, action) {
+                grok_add_compact_rule(mut pol, rule, source)
+            }
+        }
+    }
+    if admin {
+        for key in ["allowedMcpServers", "deniedMcpServers", "allowManagedMcpServersOnly"] {
+            if root.get(key) is .Some(v) && (v.as_bool() ?? true) {
+                pol.lockdown = .Some("'$source' sets an MCP allow or deny list")
+            }
+        }
+    }
+}
+
+/// Size of the regular file at `path`, following symlinks. Opening a FIFO would block.
+priv fn grok_file_len(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat(path) else { return .None }
+    if st.kind == .File { return .Some(st.len) }
+    if st.kind != .Symlink { return .None }
+    let .Ok(real) = try std.path.resolve(path) else { return .None }
+    let .Ok(rst) = try std.sys.Fs.stat(real) else { return .None }
+    if rst.kind == .File { .Some(rst.len) } else { .None }
+}
+
+priv fn grok_read_file(mut pol: GrokPolicy, path: str, admin: bool) needs { std.sys.Fs } {
+    if grok_file_len(path).is_none() { return }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = text_opt else {
+        pol.lockdown = .Some("'$path' could not be read")
+        return
+    }
+    if path.ends_with(".json") {
+        grok_read_json_text(mut pol, text, path, admin)
+    } else {
+        grok_read_toml_text(mut pol, text, path, admin, false)
+    }
+}
+
+priv fn grok_canon(path: str) -> str needs { std.sys.Fs } {
+    sync_canonical_path(path) ?? path.clone()
+}
+
+/// Directories from `start` up to its git root (only `start` outside a repository).
+priv fn grok_project_dirs(start: str, home: str) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    let cur = start.clone()
+    loop {
+        if cur == home { break }
+        dirs.push(cur.clone())
+        if std.sys.Fs.exists(join_base_rel(cur, ".git")) ?? false { return dirs }
+        let .Ok(parent) = try std.path.parent(cur) else { break }
+        if parent.is_empty() || parent == cur { break }
+        cur = parent
+    }
+    [start.clone()]
+}
+
+/// Reads a small regular file; anything else (missing, oversized, a FIFO) yields `.None`.
+priv fn grok_read_small(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(len) = grok_file_len(path) else { return .None }
+    if len > GROK_MAX_STATE_BYTES { return .None }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text
+}
+
+/// The main checkout of the linked git worktree rooted at `root`.
+priv fn grok_main_checkout(root: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(link) = grok_read_small(join_base_rel(root, ".git")) else { return .None }
+    let .Ok(raw) = try std.text.strip_prefix(link.trim(), "gitdir:") else { return .None }
+    let rel = raw.trim()
+    let gitdir = if rel.starts_with("/") { rel.clone() } else { join_base_rel(root, rel) }
+    let .Some(common) = grok_read_small(join_base_rel(gitdir, "commondir")) else { return .None }
+    let c = common.trim()
+    let joined = if c.starts_with("/") { c.clone() } else { join_base_rel(gitdir, c) }
+    let .Ok(common_dir) = try std.path.resolve(joined) else { return .None }
+    if !common_dir.ends_with("/.git") { return .None }
+    let main_root: Option<str> = try std.path.parent(common_dir)
+    main_root
+}
+
+/// `grok_project_dirs` plus the matching directories of a worktree's main checkout, whose
+/// `deny` and `ask` rules Grok Build also applies.
+priv fn grok_rule_dirs(start: str, home: str) -> Vec<str> needs { std.sys.Fs } {
+    let dirs = grok_project_dirs(start, home)
+    let root = dirs[dirs.len() - 1u64].clone()
+    if grok_main_checkout(root) is .Some(main_root) {
+        let n = dirs.len()
+        for i in 0..n {
+            let d = dirs[i]
+            dirs.push("$main_root${d[root.len()..d.len()]}")
+        }
+    }
+    dirs
+}
+
+priv fn grok_project_files(dir: str) -> Vec<str> {
+    [
+        join_base_rel(dir, ".grok/config.toml"),
+        join_base_rel(dir, ".claude/settings.json"),
+        join_base_rel(dir, ".claude/settings.local.json"),
+        join_base_rel(dir, ".cursor/cli.json"),
+    ]
+}
+
+/// Reads only the permission rules of a project file. Grok Build enforces no name-bound rule
+/// from a file it cannot parse, so one stale project does not block migration.
+priv fn grok_read_known_project_file(mut pol: GrokPolicy, path: str) needs { std.sys.Fs } {
+    let .Some(text) = grok_read_small(path) else { return }
+    if text.trim().is_empty() { return }
+    if path.ends_with(".json") {
+        let scratch = GrokPolicy {}
+        grok_read_json_text(mut scratch, text, path, false)
+        for r in scratch.rules {
+            pol.rules.push(GrokMcpRule { rule: r.rule.clone(), pattern: r.pattern.clone(), source: r.source.clone() })
+        }
+    } else if (try toml.parse(text)) is .Ok(doc) && doc is .Table { .. } {
+        grok_read_toml_rules(mut pol, doc, path)
+    }
+}
+
+priv fn grok_subdir_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return out }
+    for ent in entries {
+        if ent.kind == .Dir { out.push(ent.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// Working directory a `sessions/<group>` directory stands for.
+priv fn grok_session_cwd(group: str, name: str) -> str needs { std.sys.Fs } {
+    let cwd = ""
+    std.enc.push_percent_decode_lossy(mut cwd, name)
+    if cwd.starts_with("/") { return cwd }
+    (grok_read_small(join_base_rel(group, ".cwd")) ?? "").trim().clone()
+}
+
+/// Collects the "never allow" answers Grok Build remembers for MCP tools and returns the
+/// projects it has records of.
+priv fn grok_read_state(mut pol: GrokPolicy, gdir: str, want_projects: bool) -> Vec<str> needs { std.sys.Fs } {
+    let projects: Vec<str> = []
+    let known: Map<str, bool> = Map.new()
+
+    if want_projects {
+        if grok_read_small(join_base_rel(gdir, "active_sessions.json")) is .Some(text) {
+            if (try std.json.Doc.parse(text)) is .Ok(doc) && doc.root().is_array() {
+                let root = doc.root()
+                let it = root.elems()
+                while it.next(root) is .Some(el) {
+                    if el.is_object() && el.get("cwd") is .Some(c) && c.as_str() is .Some(cwd) {
+                        grok_note_project(mut projects, mut known, cwd)
+                    }
+                }
+            }
+        }
+        if grok_read_small(join_base_rel(gdir, "trusted_folders.toml")) is .Some(text) {
+            if (try toml.parse(text)) is .Ok(doc) && doc is .Table { .. } {
+                if doc.get_table("folders") is .Some(.Table { entries }) {
+                    for ent in entries { grok_note_project(mut projects, mut known, ent.key) }
+                }
+            }
+        }
+    }
+
+    let sessions = join_base_rel(gdir, "sessions")
+    for name in grok_subdir_names(sessions) {
+        let group = join_base_rel(sessions, name)
+        if want_projects { grok_note_project(mut projects, mut known, grok_session_cwd(group, name)) }
+        let .Ok(entries) = try std.sys.Fs.list(group) else { continue }
+        for ent in entries {
+            if !ent.name.starts_with("permission") || !ent.name.ends_with(".toml") { continue }
+            let path = join_base_rel(group, ent.name)
+            let .Some(text) = grok_read_small(path) else {
+                pol.lockdown = .Some("'$path' could not be read")
+                continue
+            }
+            if !text.contains("disallowed_mcp_tools") { continue }
+            match try toml.parse(text) {
+                .Ok(doc) => {
+                    for tool in imp_toml_str_array(doc, "disallowed_mcp_tools") {
+                        grok_add_rule(mut pol, "never allow $tool", tool, path)
+                    }
+                }
+                .Err(_) => pol.lockdown = .Some("'$path' could not be parsed")
+            }
+        }
+    }
+
+    if want_projects {
+        // Grok Build's background service keeps one record per session, named by time-ordered ID.
+        let records = join_base_rel(gdir, "agent-host/sessions")
+        let names = grok_subdir_names(records)
+        names.reverse()
+        let read: u64 = 0u64
+        for name in names {
+            if read >= GROK_MAX_SESSION_RECORDS {
+                pol.scan_note = .Some(grok_scan_note())
+                break
+            }
+            read += 1u64
+            let .Some(text) = grok_read_small(join_base_rel(join_base_rel(records, name), "meta.json")) else { continue }
+            if (try std.json.Doc.parse(text)) is .Ok(doc) && doc.root().is_object() {
+                for cwd in imp_str_array(doc.root(), "workspacePaths") {
+                    grok_note_project(mut projects, mut known, cwd)
+                }
+            }
+        }
+    }
+    projects
+}
+
+priv fn grok_scan_note() -> str {
+    "Linetap checked only part of your Grok Build project history for permission rules. Make sure no project rule restricts the servers you migrate."
+}
+
+priv fn grok_note_project(mut projects: Vec<str>, mut known: Map<str, bool>, path: str) {
+    if !path.starts_with("/") || known.contains(path) { return }
+    known.insert(path.clone(), true)
+    projects.push(path.clone())
+}
+
+/// Collects every restriction that applies to servers defined in `target_path`.
+/// `scan_state` also reads Grok Build's remembered answers and, for the user config, the rules
+/// of every project it knows. Listing clients skips that work; migration must not.
+priv fn load_grok_policy(
+    target_path: str,
+    target_text: str,
+    home_dir: str,
+    workspace_dir: Option<str>,
+    grok_home: Option<str>,
+    scan_state: bool = false,
+) -> GrokPolicy needs { std.sys.Fs } {
+    let pol = GrokPolicy {}
+    grok_read_toml_text(mut pol, target_text, target_path, false, true)
+    let target = grok_canon(target_path)
+    let has_home = !home_dir.trim().is_empty()
+    let user_path = default_client_target_path(.GrokBuild, home_dir, .None, .Global, .None, grok_home)
+    let user = grok_canon(user_path)
+    let known: Vec<str> = []
+
+    if has_home || grok_home.is_some() {
+        if user != target { grok_read_file(mut pol, user_path, false) }
+        if (try std.path.parent(user_path)) is .Ok(gdir) {
+            grok_read_file(mut pol, join_base_rel(gdir, "managed_config.toml"), true)
+            grok_read_file(mut pol, join_base_rel(gdir, "requirements.toml"), true)
+            if scan_state { known = grok_read_state(mut pol, gdir, target == user) }
+        }
+    }
+    grok_read_file(mut pol, "/etc/grok/managed_config.toml", true)
+    grok_read_file(mut pol, "/etc/grok/requirements.toml", true)
+    let claude_managed = if std.os.target() is .MacOs {
+        "/Library/Application Support/ClaudeCode/managed-settings.json"
+    } else {
+        "/etc/claude-code/managed-settings.json"
+    }
+    grok_read_file(mut pol, claude_managed, true)
+
+    let home = if has_home { grok_canon(home_dir) } else { "" }
+    if has_home {
+        grok_read_file(mut pol, join_base_rel(home_dir, ".claude/settings.json"), false)
+        grok_read_file(mut pol, join_base_rel(home_dir, ".claude/settings.local.json"), false)
+    }
+
+    let starts: Vec<str> = []
+    if target != user {
+        if (try std.path.parent(target)) is .Ok(gdir) && (try std.path.parent(gdir)) is .Ok(root) {
+            starts.push(root)
+        }
+    }
+    if workspace_dir is .Some(ws) && !ws.trim().is_empty() {
+        grok_push_unique(mut starts, grok_canon(ws.trim()))
+    }
+    let seen: Map<str, bool> = Map.new()
+    for start in starts {
+        for dir in grok_rule_dirs(start, home) {
+            if dir == home || seen.contains(dir) { continue }
+            seen.insert(dir.clone(), true)
+            for f in grok_project_files(dir) {
+                if f != target && f != user { grok_read_file(mut pol, f, false) }
+            }
+        }
+    }
+
+    let scanned: u64 = 0u64
+    for project in known {
+        let .Ok(start) = try std.path.resolve(project) else { continue }
+        if start == home || seen.contains(start) { continue }
+        if scanned >= GROK_MAX_KNOWN_PROJECTS {
+            pol.scan_note = .Some(grok_scan_note())
+            break
+        }
+        scanned += 1u64
+        for dir in grok_rule_dirs(start, home) {
+            if dir == home || seen.contains(dir) { continue }
+            seen.insert(dir.clone(), true)
+            for f in grok_project_files(dir) {
+                if f != target && f != user { grok_read_known_project_file(mut pol, f) }
+            }
+        }
+    }
+    pol
+}
+
+/// Applies `pol` to a parsed Grok Build file: carries over disabled state and keeps servers in
+/// Grok Build when a name-bound rule protects them.
+priv fn apply_grok_policy(mut res: ClientImportResult, pol: GrokPolicy) {
+    let kept: Vec<ServerConfig> = []
+    for srv in res.servers {
+        let reason: Option<str> = pol.lockdown.clone()
+        if reason.is_none() && pol.managed_servers.lookup(srv.id) is .Some(src) {
+            reason = .Some("'$src' also configures it")
+        }
+        if reason.is_none() {
+            for r in pol.rules {
+                if grok_rule_may_cover(r.pattern, srv.id) {
+                    reason = .Some("the permission rule '${r.rule}' in '${r.source}' restricts it")
+                    break
+                }
+            }
+        }
+        if reason is .Some(why) {
+            res.guarded_servers.insert(srv.id.clone(), why)
+            continue
+        }
+        let next = srv.clone_val()
+        if pol.disabled_servers.contains(srv.id) { next.enabled = false }
+        if pol.disabled_tools.lookup(srv.id) is .Some(tools) {
+            for t in tools { grok_push_unique(mut next.filters.disabled_tools, t) }
+        }
+        kept.push(move next)
+    }
+    res.servers = move kept
+}
+
+/// Returns whether merging `incoming` into an existing server of the same ID would drop restrictions.
+priv fn grok_merge_drops_restrictions(existing: [ServerConfig], incoming: ServerConfig) -> bool {
+    for cur in existing {
+        if cur.id != incoming.id { continue }
+        if !incoming.enabled && cur.enabled { return true }
+        for t in incoming.filters.disabled_tools {
+            let (visible, _) = tool_visibility(cur.filters, t)
+            if visible { return true }
+        }
+    }
+    false
+}
